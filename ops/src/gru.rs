@@ -161,6 +161,7 @@ use std::arch::x86_64::*;
 /// # Safety
 /// The CPU must support AVX.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx")]
 pub fn exp8(x: __m256) -> __m256 {
     let x = _mm256_min_ps(
@@ -191,6 +192,7 @@ pub fn exp8(x: __m256) -> __m256 {
 /// # Safety
 /// The CPU must support AVX.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx")]
 pub fn sigmoid8(x: __m256) -> __m256 {
     let e = exp8(_mm256_sub_ps(_mm256_setzero_ps(), x));
@@ -202,6 +204,7 @@ pub fn sigmoid8(x: __m256) -> __m256 {
 /// # Safety
 /// The CPU must support AVX.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx")]
 pub fn tanh8(x: __m256) -> __m256 {
     let s = sigmoid8(_mm256_mul_ps(x, _mm256_set1_ps(2.0)));
