@@ -157,9 +157,12 @@ use std::arch::x86_64::*;
 /// `|f| <= ln2/2`. The input is clamped so `r` stays in [-126, 127] and `2^r` is a
 /// normal number, built in the exponent field with 128-bit integer shifts so AVX
 /// suffices.
+///
+/// # Safety
+/// The CPU must support AVX.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
-fn exp8(x: __m256) -> __m256 {
+pub fn exp8(x: __m256) -> __m256 {
     let x = _mm256_min_ps(
         _mm256_max_ps(x, _mm256_set1_ps(-87.0)),
         _mm256_set1_ps(88.0),
@@ -183,16 +186,24 @@ fn exp8(x: __m256) -> __m256 {
     )
 }
 
+/// `1 / (1 + exp8(-x))`.
+///
+/// # Safety
+/// The CPU must support AVX.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
-fn sigmoid8(x: __m256) -> __m256 {
+pub fn sigmoid8(x: __m256) -> __m256 {
     let e = exp8(_mm256_sub_ps(_mm256_setzero_ps(), x));
     _mm256_div_ps(_mm256_set1_ps(1.0), _mm256_add_ps(_mm256_set1_ps(1.0), e))
 }
 
+/// `2 · sigmoid8(2x) - 1`.
+///
+/// # Safety
+/// The CPU must support AVX.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
-fn tanh8(x: __m256) -> __m256 {
+pub fn tanh8(x: __m256) -> __m256 {
     let s = sigmoid8(_mm256_mul_ps(x, _mm256_set1_ps(2.0)));
     _mm256_sub_ps(_mm256_mul_ps(s, _mm256_set1_ps(2.0)), _mm256_set1_ps(1.0))
 }

@@ -43,6 +43,65 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
     scalar(y, w, s, q, sx, rows, cols);
 }
 
+/// [`matvec`] over `sx.len()` vectors: vector `n` is `q[n·qs..][..cols]` and
+/// its `rows` outputs go to `y[n·ys..]`, scaled by `sx[n]`. Each vector gives
+/// [`matvec`]'s bits. The AVX2 and AVX-VNNI tiles share each weight load among
+/// 4 or 6 vectors and each activation load among 16 rows.
+pub fn matmul(
+    y: &mut [f32],
+    ys: usize,
+    w: &[i8],
+    s: &[f32],
+    q: &[i16],
+    qs: usize,
+    sx: &[f32],
+    rows: usize,
+    cols: usize,
+) {
+    let n = sx.len();
+    assert!(
+        rows > 0 && rows.is_multiple_of(8) && cols > 0 && cols.is_multiple_of(2) && cols <= 1024
+    );
+    assert!(ys >= rows && qs >= cols && s.len() >= rows && w.len() >= rows * cols);
+    if n == 0 {
+        return;
+    }
+    assert!(y.len() >= (n - 1) * ys + rows && q.len() >= (n - 1) * qs + cols);
+    #[cfg(target_arch = "x86_64")]
+    if !cfg!(feature = "force-sse41")
+        && !cfg!(feature = "force-avx1")
+        && std::is_x86_feature_detected!("avx2")
+        && (cols <= 511
+            || (0..n).all(|v| {
+                q[v * qs..v * qs + cols]
+                    .iter()
+                    .fold(0u64, |a, &x| a.saturating_add(i64::from(x).unsigned_abs()))
+                    <= i32::MAX as u64 / 128
+            }))
+    {
+        if std::is_x86_feature_detected!("avxvnni") {
+            // SAFETY: AVX2 and AVX-VNNI were just detected; the asserts above give
+            // the shapes.
+            unsafe { vnni_many(y, ys, w, s, q, qs, sx, rows, cols) };
+        } else {
+            // SAFETY: AVX2 was just detected; the asserts above give the shapes.
+            unsafe { avx2_many(y, ys, w, s, q, qs, sx, rows, cols) };
+        }
+        return;
+    }
+    for v in 0..n {
+        matvec(
+            &mut y[v * ys..v * ys + rows],
+            w,
+            s,
+            &q[v * qs..v * qs + cols],
+            sx[v],
+            rows,
+            cols,
+        );
+    }
+}
+
 fn scalar(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usize, cols: usize) {
     for r in 0..rows {
         // At most 1024 · 128 · 32768 = 2^32 in magnitude.
@@ -489,6 +548,184 @@ unsafe fn vex_one(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! madd_add {
+    ($acc:expr, $w:expr, $x:expr) => {
+        _mm256_add_epi32($acc, _mm256_madd_epi16($w, $x))
+    };
+}
+
+/// `vpdpwssd` through `asm!`: LLVM splits the intrinsic back into `vpmaddwd` and
+/// `vpaddd` when it tunes for baseline x86-64, which puts the multiply and the add
+/// on the same three ports again.
+#[cfg(target_arch = "x86_64")]
+macro_rules! dpwssd {
+    ($acc:expr, $w:expr, $x:expr) => {{
+        let mut acc: __m256i = $acc;
+        std::arch::asm!(
+            "{{vex}} vpdpwssd {acc}, {w}, {x}",
+            acc = inout(ymm_reg) acc,
+            w = in(ymm_reg) $w,
+            x = in(ymm_reg) $x,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        acc
+    }};
+}
+
+/// Rows `r0..r0 + 8·RB` of vectors `v0..v0 + NV` of [`matmul`]. `$dot` adds the
+/// pair products of its last two operands to the first, wrapping as both
+/// instructions do; the sums stay within `i32`, so they are exact.
+#[cfg(target_arch = "x86_64")]
+macro_rules! tile_body {
+    ($dot:ident, $rb:ident, $nv:ident, $y:ident, $ys:ident, $w:ident, $s:ident, $q:ident, $qs:ident, $sx:ident, $r0:ident, $v0:ident, $cols:ident) => {{
+        let mut acc = [[_mm256_setzero_si256(); $nv]; $rb];
+        let wp = $w.as_ptr().add($r0 * $cols);
+        let qp = $q.as_ptr().add($v0 * $qs);
+        for j in (0..$cols).step_by(2) {
+            let mut wv = [_mm256_setzero_si256(); $rb];
+            for b in 0..$rb {
+                wv[b] = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp.add(b * 8 * $cols + j * 8).cast()));
+            }
+            for v in 0..$nv {
+                let x =
+                    _mm256_set1_epi32(std::ptr::read_unaligned(qp.add(v * $qs + j).cast::<i32>()));
+                for b in 0..$rb {
+                    acc[b][v] = $dot!(acc[b][v], wv[b], x);
+                }
+            }
+        }
+        for v in 0..$nv {
+            let xs = _mm256_set1_ps($sx[$v0 + v]);
+            for b in 0..$rb {
+                let r = $r0 + 8 * b;
+                let ws = _mm256_loadu_ps($s.as_ptr().add(r));
+                _mm256_storeu_ps(
+                    $y.as_mut_ptr().add(($v0 + v) * $ys + r),
+                    _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(acc[b][v]), ws), xs),
+                );
+            }
+        }
+    }};
+}
+
+/// Walks [`matmul`] in tiles of 16 rows by `$wide` vectors, with smaller tiles at
+/// the edges. AVX2 takes 4 vectors, limited by its multiply and add ports.
+/// AVX-VNNI takes 6: its fused multiply-add has a 5-cycle latency, so it needs 12
+/// accumulators to fill two ports. A 24 × 4 tile has 12 too, but with its three
+/// weight registers LLVM spills one of them.
+#[cfg(target_arch = "x86_64")]
+macro_rules! many_body {
+    ($tile:ident, $wide:literal, $y:ident, $ys:ident, $w:ident, $s:ident, $q:ident, $qs:ident, $sx:ident, $rows:ident, $cols:ident) => {{
+        let n = $sx.len();
+        let mut r0 = 0;
+        while r0 < $rows {
+            let rb = if $rows - r0 >= 16 { 2 } else { 1 };
+            let mut v0 = 0;
+            while v0 < n {
+                let nv = if n - v0 >= $wide {
+                    $wide
+                } else {
+                    (n - v0).min(4)
+                };
+                let args = (&mut *$y, $ys, $w, $s, $q, $qs, $sx, r0, v0, $cols);
+                match (rb, nv) {
+                    (2, 6) => $tile::<2, 6>(args),
+                    (2, 4) => $tile::<2, 4>(args),
+                    (2, 3) => $tile::<2, 3>(args),
+                    (2, 2) => $tile::<2, 2>(args),
+                    (2, _) => $tile::<2, 1>(args),
+                    (_, 6) => $tile::<1, 6>(args),
+                    (_, 4) => $tile::<1, 4>(args),
+                    (_, 3) => $tile::<1, 3>(args),
+                    (_, 2) => $tile::<1, 2>(args),
+                    _ => $tile::<1, 1>(args),
+                }
+                v0 += nv;
+            }
+            r0 += 8 * rb;
+        }
+    }};
+}
+
+/// `y, ys, w, s, q, qs, sx, r0, v0, cols` of one tile.
+#[cfg(target_arch = "x86_64")]
+type TileArgs<'a> = (
+    &'a mut [f32],
+    usize,
+    &'a [i8],
+    &'a [f32],
+    &'a [i16],
+    usize,
+    &'a [f32],
+    usize,
+    usize,
+    usize,
+);
+
+/// # Safety
+/// The CPU must support AVX2. The tile's rows and vectors must lie inside the
+/// shapes [`matmul`] asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_tile<const RB: usize, const NV: usize>(a: TileArgs) {
+    let (y, ys, w, s, q, qs, sx, r0, v0, cols) = a;
+    // SAFETY: the tile reads `8·RB` packed rows from `w[r0*cols..]`, pairs below
+    // `cols` of vectors `v0..v0 + NV` of `q`, and writes those rows of the same
+    // vectors of `y`, inside the lengths `matmul` asserts.
+    unsafe { tile_body!(madd_add, RB, NV, y, ys, w, s, q, qs, sx, r0, v0, cols) }
+}
+
+/// # Safety
+/// The CPU must support AVX2 and AVX-VNNI. The tile's rows and vectors must lie
+/// inside the shapes [`matmul`] asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vnni_tile<const RB: usize, const NV: usize>(a: TileArgs) {
+    let (y, ys, w, s, q, qs, sx, r0, v0, cols) = a;
+    // SAFETY: as in `avx2_tile`.
+    unsafe { tile_body!(dpwssd, RB, NV, y, ys, w, s, q, qs, sx, r0, v0, cols) }
+}
+
+/// # Safety
+/// The CPU must support AVX2; the shapes must pass [`matmul`]'s asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_many(
+    y: &mut [f32],
+    ys: usize,
+    w: &[i8],
+    s: &[f32],
+    q: &[i16],
+    qs: usize,
+    sx: &[f32],
+    rows: usize,
+    cols: usize,
+) {
+    // SAFETY: every tile lies inside `rows` and `sx.len()` vectors.
+    unsafe { many_body!(avx2_tile, 4, y, ys, w, s, q, qs, sx, rows, cols) }
+}
+
+/// # Safety
+/// The CPU must support AVX2 and AVX-VNNI; the shapes must pass [`matmul`]'s
+/// asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vnni_many(
+    y: &mut [f32],
+    ys: usize,
+    w: &[i8],
+    s: &[f32],
+    q: &[i16],
+    qs: usize,
+    sx: &[f32],
+    rows: usize,
+    cols: usize,
+) {
+    // SAFETY: every tile lies inside `rows` and `sx.len()` vectors.
+    unsafe { many_body!(vnni_tile, 6, y, ys, w, s, q, qs, sx, rows, cols) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +804,57 @@ mod tests {
                 // SAFETY: SSE4.1 was just detected; shapes as above.
                 unsafe { sse_one(&mut got, &w, &s, &q, 0.004, rows, cols) };
                 assert_eq!(bits(&got), bits(&want), "sse4.1 {rows}x{cols}");
+            }
+        }
+    }
+
+    // Each vector of a batch, at any stride and tile edge, gives the scalar
+    // product's bits.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn batched_tiers_match_scalar_product() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for (rows, cols, n) in [
+            (8, 2, 1),
+            (16, 6, 3),
+            (24, 128, 5),
+            (136, 256, 9),
+            (1024, 128, 32),
+            (64, 1024, 6),
+        ] {
+            let (ys, qs) = (rows + 8, cols + 4);
+            let w: Vec<i8> = (0..rows * cols).map(|_| next() as i8).collect();
+            let s: Vec<f32> = (0..rows).map(|i| 0.001 * (i % 9 + 1) as f32).collect();
+            let q: Vec<i16> = (0..n * qs)
+                .map(|_| (next() % 32767) as i16 - 16383)
+                .collect();
+            let sx: Vec<f32> = (0..n).map(|v| 0.004 + 0.001 * v as f32).collect();
+            let mut want = vec![0.0; n * ys];
+            for v in 0..n {
+                let q = &q[v * qs..v * qs + cols];
+                scalar(&mut want[v * ys..], &w, &s, q, sx[v], rows, cols);
+            }
+            let bits = |y: &[f32]| y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let mut got = vec![0.0; n * ys];
+            matmul(&mut got, ys, &w, &s, &q, qs, &sx, rows, cols);
+            assert_eq!(bits(&got), bits(&want), "dispatch {rows}x{cols}x{n}");
+            if is_x86_feature_detected!("avx2") {
+                got.fill(0.0);
+                // SAFETY: AVX2 was just detected; the shapes pass `matmul`'s asserts.
+                unsafe { avx2_many(&mut got, ys, &w, &s, &q, qs, &sx, rows, cols) };
+                assert_eq!(bits(&got), bits(&want), "avx2 {rows}x{cols}x{n}");
+            }
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni") {
+                got.fill(0.0);
+                // SAFETY: AVX2 and AVX-VNNI were just detected; shapes as above.
+                unsafe { vnni_many(&mut got, ys, &w, &s, &q, qs, &sx, rows, cols) };
+                assert_eq!(bits(&got), bits(&want), "avx-vnni {rows}x{cols}x{n}");
             }
         }
     }
