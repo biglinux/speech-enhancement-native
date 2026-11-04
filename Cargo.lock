@@ -354,6 +354,7 @@ dependencies = [
  "ops",
  "realfft",
  "serde_json",
+ "silero-vad",
 ]
 
 [[package]]

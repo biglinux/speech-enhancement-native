@@ -18,6 +18,9 @@ struct Entry {
 pub struct Tensors {
     data: Vec<u8>,
     index: HashMap<String, Entry>,
+    /// Test weights: any name gives deterministic values scaled to its fan-in.
+    #[cfg(test)]
+    synthetic: bool,
 }
 
 impl Tensors {
@@ -85,11 +88,46 @@ impl Tensors {
             );
         }
         bytes.drain(..8 + n);
-        Ok(Self { data: bytes, index })
+        Ok(Self {
+            data: bytes,
+            index,
+            #[cfg(test)]
+            synthetic: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn synthetic() -> Self {
+        Self {
+            data: Vec::new(),
+            index: HashMap::new(),
+            synthetic: true,
+        }
     }
 
     /// The f32 tensor `name`, which must have exactly `shape`.
     pub fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
+        #[cfg(test)]
+        if self.synthetic {
+            let mut seed = name.bytes().fold(0x811c_9dc5_u32, |h, b| {
+                (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+            });
+            let fan_in = shape[1..].iter().product::<usize>().max(1) as f32;
+            return Ok((0..shape.iter().product::<usize>())
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let u = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
+                    // Batch-norm variances must be positive.
+                    if name.ends_with("running_var") {
+                        0.5 + u.abs()
+                    } else {
+                        u / fan_in.sqrt()
+                    }
+                })
+                .collect());
+        }
         let e = self
             .index
             .get(name)

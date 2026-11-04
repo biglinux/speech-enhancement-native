@@ -273,10 +273,9 @@ fn attend(q: &[f32], voice: &Voice, head: usize, scores: &mut [f32], out: &mut [
     }
 }
 
-/// One speaker's stream through the separator.
-pub struct Separator<'a> {
-    model: &'a Model,
-    voice: &'a Voice,
+/// The state and buffers of one stream through the separator. It borrows no
+/// model or voice, so the voice can arrive after the stream starts.
+pub struct Separator {
     /// Time-LSTM state, `[block][band][hidden]`.
     h: Vec<f32>,
     c: Vec<f32>,
@@ -314,12 +313,10 @@ pub struct Separator<'a> {
     mask: Vec<f32>,
 }
 
-impl<'a> Separator<'a> {
-    pub fn new(model: &'a Model, voice: &'a Voice) -> Self {
+impl Separator {
+    pub fn new(model: &Model) -> Self {
         let state = BLOCKS * BANDS * HIDDEN;
         Self {
-            model,
-            voice,
             h: vec![0.0; state],
             c: vec![0.0; state],
             work: Work::new(VECTORS),
@@ -349,25 +346,30 @@ impl<'a> Separator<'a> {
         }
     }
 
-    /// Separates `out.len() / 512` consecutive frames, at most [`MAX_FRAMES`]:
-    /// `wav` holds them at a hop of 128 samples of the padded call, and `out`
-    /// receives each Hann-windowed output frame to overlap-add.
-    pub fn frames(&mut self, wav: &[f32], out: &mut [f32]) {
+    /// Forgets the stream: the time LSTMs start again from zero.
+    pub fn reset(&mut self) {
+        self.h.fill(0.0);
+        self.c.fill(0.0);
+    }
+
+    /// Separates `out.len() / 512` consecutive frames, at most [`MAX_FRAMES`], for
+    /// `voice`: `wav` holds them at a hop of 128 samples, and `out` receives each
+    /// Hann-windowed output frame to overlap-add.
+    pub fn frames(&mut self, model: &Model, voice: &Voice, wav: &[f32], out: &mut [f32]) {
         let k = out.len() / N_FFT;
         assert!(
             (1..=MAX_FRAMES).contains(&k)
                 && out.len() == k * N_FFT
                 && wav.len() == (k - 1) * HOP + N_FFT
         );
-        // SAFETY: a `Separator` borrows a `Model`, and `Model::load` refuses CPUs
-        // without AVX2 and FMA.
-        unsafe { self.run(k, wav, out) }
+        // SAFETY: a `Model` exists, and `Model::load` refuses CPUs without AVX2
+        // and FMA.
+        unsafe { self.run(model, voice, k, wav, out) }
     }
 
     #[target_feature(enable = "avx2,fma")]
-    fn run(&mut self, k: usize, wav: &[f32], out: &mut [f32]) {
+    fn run(&mut self, model: &Model, voice: &Voice, k: usize, wav: &[f32], out: &mut [f32]) {
         let _denormals = ops::DenormalGuard::new();
-        let (model, voice) = (self.model, self.voice);
         let w = &model.sep;
         let fft = &model.fft;
         let n = k * BANDS;
@@ -386,7 +388,7 @@ impl<'a> Separator<'a> {
                 (self.re[t * N_FREQ + f], self.im[t * N_FREQ + f]) = (c.re, c.im);
                 self.mag[f] = (c.re * c.re + c.im * c.im).sqrt();
             }
-            self.tf_map(t);
+            self.tf_map(voice, t);
         }
 
         // Band features, then cross-attention to the speaker per band.
@@ -624,8 +626,7 @@ impl<'a> Separator<'a> {
     /// sample's frames, scaled to the mixture's projection on it. The loops run
     /// along the contiguous axis and keep the scalar sums' order and bits.
     #[target_feature(enable = "avx2,fma")]
-    fn tf_map(&mut self, t: usize) {
-        let voice = self.voice;
+    fn tf_map(&mut self, voice: &Voice, t: usize) {
         let norm = self
             .mag
             .iter()

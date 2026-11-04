@@ -152,6 +152,46 @@ take about two thirds of the cycles. Each call streams the weights it uses
 from memory once, the masker's 10.6 MB among them, so fewer frames per call cost
 more.
 
+## Plugin
+
+`libvoxlock.so` is a LADSPA plugin, label `voxlock_native`, for 48 kHz mono.
+Build it with `cargo build --profile release-unwind -p voxlock`: unwinding lets
+it catch a panic at the C ABI and report a failed `instantiate`, as DPDFNet
+does, and costs it nothing measurable. It resamples to 16 kHz, streams through
+the separator one hop to `MAX_FRAMES` frames per run, and resamples back, so the
+output stops at 7.6 kHz.
+
+| Port | Direction | Meaning |
+|---|---|---|
+| 0 `Input`, 1 `Output` | audio | |
+| 2 `latency` | control out | 1725 samples (35.9 ms): 511 at 16 kHz for the overlap-add and the hop, and 96 for each resampler |
+| 3 `Processing fault` | control out | 1 after a panic or a non-finite output: silence until the next `activate` |
+| 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through, as late as the separated output |
+
+The model is `$VOXLOCK_NATIVE_MODEL`, else
+`/usr/share/voxlock-native/model.safetensors`; `instantiate` fails without it.
+The voice is `$VOXLOCK_NATIVE_VOICE`, else
+`$XDG_DATA_HOME/voxlock-native/voice.f32` (`~/.local/share/...`): 3 to 30 s of
+the speaker, raw f32 little-endian 16 kHz mono, the format `voxlock-isolate
+--voice` reads. A voice file that exists but does not enroll fails
+`instantiate`. Without the default file, the plugin enrolls the first 6 s of
+speech it hears, the 512-sample chunks Silero VAD scores at 0.5 or more; a
+worker thread keeps the loudest 3 s and enrolls them, and run() only hands it the
+samples. That voice lasts as long as the instance.
+
+```text
+filter.graph = {
+    nodes = [ { type = ladspa name = voxlock
+                plugin = /usr/lib/ladspa/libvoxlock.so label = voxlock_native } ]
+}
+```
+
+Under `applyplugin` the plugin takes 23 s of CPU per minute of audio on an i5
+P-core. In a PipeWire filter-chain on the 5700U, with a 2048-sample quantum, it
+is busy 70–85% of each cycle, and its output matches the plugin run offline on
+the input the filter received to 38–44 dB, the difference the recurrent state
+leaves from starting at another sample.
+
 ## Tools
 
 `voxlock/tools` holds a numpy reimplementation of `chunk.onnx` built from

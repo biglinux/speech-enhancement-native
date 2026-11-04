@@ -76,8 +76,8 @@ firered-vad/      FireRedVAD: the AED behind dpdfnet-enhance --speech-only and t
 limiter-ladspa/   peak limiter
 dpdfnet/          DPDFNet engine, model bundle, export tools
 gtcrn-aec/        GTCRN-AEC engine, PipeWire SPA plugin, model, evaluation harness
-voxlock/          VoxLock target-speaker extraction engine, whole-call CLI and its
-                  numpy reference and scorer (not packaged yet)
+voxlock/          VoxLock target-speaker extraction engine, LADSPA plugin, whole-call
+                  CLI, numpy reference and scorer (not packaged yet)
 pkgbuild/         Arch/BigLinux split package
 testdata/         synthetic speech and the allocation counter shared by the tests
 docs/             design notes per engine and performance method

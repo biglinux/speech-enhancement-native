@@ -7,10 +7,14 @@ license.workspace = true
 description = "VoxLock target-speaker extraction engine (W8A16, AVX2)"
 publish.workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 ops = { path = "../ops" }
 realfft = "3.5"
 serde_json = "1"
+silero-vad = { path = "../silero-vad" }
 
 [lints]
 workspace = true

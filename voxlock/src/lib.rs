@@ -4,14 +4,18 @@
 //! [`Model::load`] reads the release checkpoint (`model.safetensors` of
 //! `arbazsiddiqui/voxlock`) and quantizes its separator to W8A16 (see
 //! `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
-//! [`Separator`] runs the network frame by frame and [`isolate`] a whole call.
+//! [`Separator`] runs the network a few frames at a time and [`isolate`] a whole
+//! call. The cdylib is also the LADSPA plugin, which streams 48 kHz audio
+//! through it.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 
 mod enroll;
+mod ladspa;
 mod linear;
 mod math;
 mod separator;
+mod stream;
 mod tensors;
 
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -61,11 +65,14 @@ impl Model {
         if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
             return Err("VoxLock needs a CPU with AVX2 and FMA".into());
         }
-        let t = tensors::Tensors::read(path)?;
+        Self::from_tensors(&tensors::Tensors::read(path)?)
+    }
+
+    fn from_tensors(t: &tensors::Tensors) -> Result<Self, String> {
         let mut planner = RealFftPlanner::new();
         Ok(Self {
-            sep: separator::Weights::load(&t)?,
-            enroll: enroll::Weights::load(&t)?,
+            sep: separator::Weights::load(t)?,
+            enroll: enroll::Weights::load(t)?,
             fft: Fft {
                 forward: planner.plan_fft_forward(N_FFT),
                 inverse: planner.plan_fft_inverse(N_FFT),
@@ -143,13 +150,18 @@ pub fn isolate(model: &Model, voice: &Voice, audio: &[f32]) -> Result<Vec<f32>, 
     let frames = 1 + (x.len() - N_FFT) / HOP;
     let mut sum = vec![0.0f32; x.len()];
     let mut env = vec![0.0f32; x.len()];
-    let mut sep = Separator::new(model, voice);
+    let mut sep = Separator::new(model);
     let mut out = vec![0.0; MAX_FRAMES * N_FFT];
     let mut f = 0;
     while f < frames {
         let k = (frames - f).min(MAX_FRAMES);
         let at = f * HOP;
-        sep.frames(&x[at..at + (k - 1) * HOP + N_FFT], &mut out[..k * N_FFT]);
+        sep.frames(
+            model,
+            voice,
+            &x[at..at + (k - 1) * HOP + N_FFT],
+            &mut out[..k * N_FFT],
+        );
         for (t, frame) in out[..k * N_FFT].as_chunks::<N_FFT>().0.iter().enumerate() {
             let at = at + t * HOP;
             for n in 0..N_FFT {
@@ -162,4 +174,33 @@ pub fn isolate(model: &Model, voice: &Voice, audio: &[f32]) -> Result<Vec<f32>, 
     Ok((PAD..PAD + audio.len())
         .map(|i| sum[i] / if env[i] > 1e-11 { env[i] } else { 1.0 } * GAIN)
         .collect())
+}
+
+#[cfg(test)]
+#[path = "../../testdata/heap_calls.rs"]
+mod heap_calls;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model of deterministic weights the shape of the release checkpoint's.
+    pub fn synthetic_model() -> Model {
+        Model::from_tensors(&tensors::Tensors::synthetic()).unwrap()
+    }
+
+    /// A voiced tone with a slow envelope over a little noise.
+    pub fn synthetic_speech(len: usize) -> Vec<f32> {
+        let mut seed = 0x1234_5679_u32;
+        (0..len)
+            .map(|n| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = n as f32 / SAMPLE_RATE as f32;
+                let tau = std::f32::consts::TAU;
+                let voiced = (tau * 150.0 * t).sin() + 0.5 * (tau * 450.0 * t).sin();
+                0.2 * voiced * (0.6 + 0.4 * (tau * 3.0 * t).sin())
+                    + 0.01 * ((seed >> 8) as f32 / 16_777_216.0 - 0.5)
+            })
+            .collect()
+    }
 }
