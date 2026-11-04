@@ -1,0 +1,16 @@
+[package]
+name = "voxlock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "VoxLock target-speaker extraction engine (W8A16, AVX2)"
+publish.workspace = true
+
+[dependencies]
+ops = { path = "../ops" }
+realfft = "3.5"
+serde_json = "1"
+
+[lints]
+workspace = true

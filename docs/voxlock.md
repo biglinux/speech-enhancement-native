@@ -1,0 +1,149 @@
+# VoxLock
+
+VoxLock extracts one speaker, given a few seconds of their voice, from a 16 kHz
+mixture. Its causal BSRNN network has 27M parameters and runs every 8 ms
+(STFT 512, hop 128) with 24 ms of algorithmic latency. An ECAPA encoder (5.1M
+parameters) turns the voice sample into attention keys and values once per
+speaker; it costs 36 ms and stays in f32.
+
+## Cost
+
+About 260M multiply-adds per frame, 32.5 G/s:
+
+| Part | MAC per frame | Share |
+|---|---|---|
+| Band BiLSTM (6 blocks, 128→256, over the 32 bands of one frame) | 151M | 58% |
+| Time LSTM (6 blocks, 128→256, one per band, state carried) | 76M | 29% |
+| Projections, attention, subband encoders | 19M | 7% |
+| Masker (32 MLPs 128→512→512→4·width) | 11M | 4% |
+
+The published ONNX `int8` (ORT dynamic quantization of the LSTMs only) costs on
+one core:
+
+| CPU | 20 ms quantum | 80 ms quantum |
+|---|---|---|
+| i5 P-core (AVX-VNNI) | 34–37 s/min | 21–22 s/min |
+| Ryzen 7 5700U (AVX2, no VNNI) | 63 s/min | 45 s/min |
+
+The 5700U does not run it in real time at 20 ms. Without VNNI, 41% of its cycles
+go to ORT's u8×s8 kernel (`vpmaddubsw`, `vpmaddwd`, `vpaddd`) and 33% to f32 FMA
+in the layers it leaves unquantized.
+
+## Numerics
+
+The engine follows the DeepFilterNet3 scheme on every matrix product: weights
+int8 per output row, activations int16 per vector, exact `i32` sums.
+
+```text
+w scale[i] = max(|w[i,:]|) / 127      q in [-127, 127]
+x scale    = max(|x|) / 16383         xq in [-16383, 16383], rounded half away from zero
+y[i]       = (Σj q[i,j] · xq[j]) · w scale[i] · x scale
+```
+
+- All linear layers are quantized this way: LSTM input and recurrent matrices,
+  projections, subband encoders, attention query and output, masker.
+- The attention keys and values are int16 per vector, with their scale folded
+  into the other operand; softmax and the weighted sum stay in f32. This halves
+  the 9.8 MB the keys and values take in f32.
+- `exp` is the polynomial of `ops/src/gru.rs` (degree 5 after range
+  reduction), also in sigmoid and tanh.
+- Biases, layer norms, group norms and the complex mask stay in f32.
+
+int16 activations, the polynomial `exp` and int16 keys and values each change
+the output by less than the weights do: alone, each matches f32 to 83–87 dB on
+the hardest recordings. All the remaining error comes from the int8 weights,
+and it is not chaotic error growing through the recurrent state.
+
+### Fidelity
+
+SNR of the output against ORT f32, on the Krisp Voice Isolation benchmark
+(265 recordings, 5.6 h, the voice sample taken from the loudest 3 s of the first
+15 s):
+
+| Numerics | Mean | 5th percentile | Minimum |
+|---|---|---|---|
+| Engine scheme | 45.7 dB | 33.4 dB | 19.5 dB |
+| Engine scheme, band BiLSTM activations int8 | 45.6 dB | 33.4 dB | 19.1 dB |
+
+On the first 60 s of 30 recordings, the engine scheme scores 43.6 dB mean and
+24.0 dB minimum against 42.0 and 22.0 for the published `int8`, 30.5 and 19.4
+for `int8-full` and 40.6 and 0.2 for `fp16`, which loses one recording
+(`phone_calls/116`) entirely. The 5700U gives the published `int8` the same
+fidelity as the i5, so the saturating u8×s8 kernel does not cost it fidelity.
+
+### Word error rate
+
+Parakeet TDT 0.6B v2 on the same 265 recordings, NeMo text normalization, corpus
+WER:
+
+| Output | WER | Leaked words/min |
+|---|---|---|
+| Mixture | 23.21% | 66.49 |
+| ORT f32 | 5.23% | 0.07 |
+| Engine scheme | 5.24% | 0.07 |
+| Engine scheme, band BiLSTM activations int8 | 5.24% | 0.07 |
+
+The model card reports 4.95% for f32 and 5.11% for the published `int8`. The
+mixture scores the same here, so the f32 gap most likely comes from the voice
+sample; the rows of this table share one and compare with each other.
+
+The band BiLSTM may take int8 activations (asymmetric u8 per vector) where an
+exact u8×s8 instruction exists (AVX-VNNI, or AVX-512 VNNI with VL); on plain
+AVX2 it stays int16, since `pmaddubsw` saturates.
+
+### Rejected
+
+- int8 activations on the time LSTM inputs: −7 dB on the worst recording.
+- f32 weights for one group of layers: at most +1.5 dB mean, and no group fixes
+  the worst recordings.
+
+## Engine
+
+The `voxlock` crate reads `model.safetensors`, checking each tensor's name,
+dtype and shape, and quantizes the separator as it loads; it refuses CPUs
+without AVX2 and FMA. `Model::enroll` takes at least 3 s of the speaker (a
+longer sample gives its loudest 3 s within the first 30 s) and computes the
+voice's spectrum, keys and values once. `Separator::frame` runs one 512-sample
+frame, and `isolate` a whole call with the reflected centre padding,
+overlap-add and gain of the Python package. `voxlock-isolate` wraps `isolate`
+for raw f32 16 kHz mono:
+
+```sh
+ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
+    voxlock-isolate --model model.safetensors | ffmpeg -f f32le -ar 16000 -i - out.flac
+```
+
+On the first 60 s of the 30 recordings, the engine matches the numpy reference
+of the same numerics to 94.6 dB mean and 71.4 dB minimum (`phone_calls/116`),
+where either one is 24 to 50 dB from f32: what separates them is float
+rounding (sum order, FFT), far below the quantization error.
+
+Each product runs one vector through `ops::matvec_w8a16` and the LSTM gates
+are scalar: 56 s of CPU per minute of audio on an i5 P-core, against 34–37 s
+for the published `int8` at a 20 ms quantum. The GEMV takes 41% of the cycles
+and the gates most of the rest.
+
+## Tools
+
+`voxlock/tools` holds a numpy reimplementation of `chunk.onnx` built from
+`model.safetensors` (`reference.py`, 127 dB against ORT f32) and the scorer
+(`fidelity.py`). They need `numpy` on OpenBLAS (netlib's reference BLAS is
+too slow), `onnxruntime`, `soundfile` and the `voxlock` Python package.
+
+```sh
+fidelity.py --snapshot ~/.cache/huggingface/hub/models--arbazsiddiqui--voxlock/snapshots/<rev> \
+    --cache out/fp32 --audio 'krisp16/*/*/mix.wav' --seconds 60 --jobs 6 \
+    --choice 'engine:weights=w8,activations=a16,exp=poly,kv=i16' \
+    --choice 'published:onnx=int8'
+```
+
+A choice is `name:key=value,...`: `weights` (`f32`, `w8`), `activations` (`f32`,
+`a16`, `a8`), `exp` (`exact`, `poly`), `kv` (`f32`, `f16`, `i16`); `a8=`, `a16=`
+and `f32=` set the activations of the layers matching `+`-joined patterns
+(`block*.band_comm.ih`), `float_weights=` keeps those layers in f32.
+`name:onnx=int8` scores a published ONNX file and `name:bin=PATH` the
+`voxlock-isolate` binary; `--against NAME` scores every choice against that one
+instead of ORT f32. `--write` saves each output next to its recording for the
+WER run. The reference sums
+dequantized values in f32, so it matches the engine to within rounding, not bit
+for bit.

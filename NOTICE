@@ -66,5 +66,17 @@ project is not affiliated with or endorsed by the upstream authors.
    weights transposed and memory filters reordered by tap, written as raw
    little-endian f32 (firered-vad/tools/export_weights.py), values unchanged.
 
+6. VoxLock
+   Arbaz Siddiqui. https://github.com/arbazsiddiqui/voxlock
+   License: Apache-2.0.
+   Checkpoint model.safetensors from https://huggingface.co/arbazsiddiqui/voxlock,
+   revision 2413b292bc2c337bfc19a9802aaf3e011e68e9c4, sha256
+   c90815e7cdd1a859029d2a7e8e9b30616b23d3abb183cbd38e4f79daab98ac42.
+   Not bundled: the voxlock crate reads the checkpoint at run time and quantizes
+   the separator's linear layers to int8 with per-row scales; the speaker
+   encoder stays in f32.
+   Architecture: BSRNN target-speaker extraction from WeSep and the ECAPA-TDNN
+   speaker encoder from WeSpeaker (both Apache-2.0).
+
 Rust dependencies keep their own licenses; `cargo deny check licenses` lists
 them.

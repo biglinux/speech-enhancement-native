@@ -4,8 +4,8 @@ Native Rust inference engines for published speech-enhancement models, built as
 LADSPA and PipeWire plugins for BigLinux.
 
 The models come from their authors: DeepFilterNet3 (Schröter et al.), DPDFNet
-(Ceva), GTCRN-AEC (LocalVQE), Silero VAD (Silero Team) and FireRedVAD
-(FireRedTeam). This repository reimplements their inference path without ONNX Runtime, OpenVINO or PyTorch.
+(Ceva), GTCRN-AEC (LocalVQE), Silero VAD (Silero Team), FireRedVAD
+(FireRedTeam) and VoxLock (Arbaz Siddiqui). This repository reimplements their inference path without ONNX Runtime, OpenVINO or PyTorch.
 Recurrent weights are int8 with int16 activations (W8A16), and the kernels are
 chosen at runtime for the CPU: scalar, SSE4.1, AVX or AVX2+FMA. The int8 matrix
 products accumulate exactly in integers, so their result does not depend on the
@@ -76,6 +76,8 @@ firered-vad/      FireRedVAD: the AED behind dpdfnet-enhance --speech-only and t
 limiter-ladspa/   peak limiter
 dpdfnet/          DPDFNet engine, model bundle, export tools
 gtcrn-aec/        GTCRN-AEC engine, PipeWire SPA plugin, model, evaluation harness
+voxlock/          VoxLock target-speaker extraction engine, whole-call CLI and its
+                  numpy reference and scorer (not packaged yet)
 pkgbuild/         Arch/BigLinux split package
 testdata/         synthetic speech and the allocation counter shared by the tests
 docs/             design notes per engine and performance method
@@ -86,6 +88,7 @@ docs/             design notes per engine and performance method
 - [DeepFilterNet3](docs/deepfilternet3.md)
 - [DPDFNet](docs/dpdfnet.md)
 - [GTCRN-AEC](docs/gtcrn-aec.md)
+- [VoxLock](docs/voxlock.md)
 - [Performance and numerical rules](docs/performance.md)
 
 ## License

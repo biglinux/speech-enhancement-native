@@ -11,6 +11,7 @@ members = [
     "gtcrn-aec/spa-aec-gtcrn",
     "silero-vad",
     "firered-vad",
+    "voxlock",
 ]
 exclude = ["deepfilternet3/dfn3-ladspa/fuzz", "deepfilternet3/dfn3ll-ladspa/fuzz"]
 resolver = "3"

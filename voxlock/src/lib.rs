@@ -1,0 +1,159 @@
+//! VoxLock target-speaker extraction: given 3 s of a speaker's voice, keeps that
+//! speaker from a 16 kHz mixture and removes everyone and everything else.
+//!
+//! [`Model::load`] reads the release checkpoint (`model.safetensors` of
+//! `arbazsiddiqui/voxlock`) and quantizes its separator to W8A16 (see
+//! `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
+//! [`Separator`] runs the network frame by frame and [`isolate`] a whole call.
+
+#![allow(clippy::needless_range_loop)] // numeric kernels index by design
+
+mod enroll;
+mod linear;
+mod math;
+mod separator;
+mod tensors;
+
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::path::Path;
+use std::sync::Arc;
+
+pub use enroll::Voice;
+pub use separator::Separator;
+
+pub const SAMPLE_RATE: usize = 16000;
+/// The voice sample the network takes: 3 s.
+pub const VOICE_LEN: usize = 3 * SAMPLE_RATE;
+pub const N_FFT: usize = 512;
+pub const HOP: usize = 128;
+/// Centre padding of the STFT, reflected at both ends of a call.
+const PAD: usize = N_FFT / 2;
+const N_FREQ: usize = N_FFT / 2 + 1;
+const BAND_WIDTHS: [usize; BANDS] = [
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 16, 16, 16, 16, 16,
+    64, 8,
+];
+const BANDS: usize = 32;
+const BLOCKS: usize = 6;
+const FEAT: usize = 128;
+const HIDDEN: usize = 256;
+const HEADS: usize = 2;
+/// The network returns the speaker at about -2x the input level (it was
+/// trained with a scale-invariant loss); this restores it.
+const GAIN: f32 = -0.5;
+
+pub(crate) struct Fft {
+    forward: Arc<dyn RealToComplex<f32>>,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+}
+
+pub struct Model {
+    sep: separator::Weights,
+    enroll: enroll::Weights,
+    fft: Fft,
+    /// Periodic Hann window of the STFT and the inverse STFT.
+    hann: Vec<f32>,
+}
+
+impl Model {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        #[cfg(target_arch = "x86_64")]
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return Err("VoxLock needs a CPU with AVX2 and FMA".into());
+        }
+        let t = tensors::Tensors::read(path)?;
+        let mut planner = RealFftPlanner::new();
+        Ok(Self {
+            sep: separator::Weights::load(&t)?,
+            enroll: enroll::Weights::load(&t)?,
+            fft: Fft {
+                forward: planner.plan_fft_forward(N_FFT),
+                inverse: planner.plan_fft_inverse(N_FFT),
+            },
+            hann: (0..N_FFT)
+                .map(|n| {
+                    (0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / N_FFT as f64).cos())
+                        as f32
+                })
+                .collect(),
+        })
+    }
+
+    /// Enrolls a speaker from at least 3 s of their voice at 16 kHz; a longer
+    /// sample gives its loudest 3 s within the first 30 s.
+    pub fn enroll(&self, sample: &[f32]) -> Result<Voice, String> {
+        if sample.len() < VOICE_LEN {
+            return Err(format!(
+                "the voice sample must be at least 3 s long, got {:.2} s",
+                sample.len() as f32 / SAMPLE_RATE as f32
+            ));
+        }
+        let sample = if sample.len() == VOICE_LEN {
+            sample
+        } else {
+            &loud_sample(sample, 30)[..VOICE_LEN]
+        };
+        Voice::enroll(&self.enroll, &self.fft, &self.hann, sample)
+    }
+}
+
+/// The loudest 3 s of `audio` in its first `within` seconds, in 10 ms steps:
+/// the voice sample VoxLock is benchmarked with (`within` = 15).
+pub fn loud_sample(audio: &[f32], within: usize) -> &[f32] {
+    let seg = &audio[..audio.len().min(within * SAMPLE_RATE)];
+    let step = SAMPLE_RATE / 100;
+    let n = seg.len() / step;
+    let w = VOICE_LEN / step;
+    if n <= w {
+        return seg;
+    }
+    let energy: Vec<f64> = seg[..n * step]
+        .chunks_exact(step)
+        .map(|c| f64::from(c.iter().map(|v| v * v).sum::<f32>() / step as f32))
+        .collect();
+    let mut best = (f64::NEG_INFINITY, 0);
+    for s in 0..=n - w {
+        let sum: f64 = energy[s..s + w].iter().sum();
+        if sum > best.0 {
+            best = (sum, s);
+        }
+    }
+    &seg[best.1 * step..best.1 * step + VOICE_LEN]
+}
+
+/// `x` with [`PAD`] samples reflected at both ends; needs more than `PAD` samples.
+fn reflect_pad(x: &[f32]) -> Vec<f32> {
+    let n = x.len();
+    let mut out = Vec::with_capacity(n + 2 * PAD);
+    out.extend((1..=PAD).rev().map(|i| x[i]));
+    out.extend_from_slice(x);
+    out.extend((n - 1 - PAD..n - 1).rev().map(|i| x[i]));
+    out
+}
+
+/// The whole call in, the speaker out, same length.
+pub fn isolate(model: &Model, voice: &Voice, audio: &[f32]) -> Result<Vec<f32>, String> {
+    if audio.len() <= PAD {
+        return Err(format!("the call must be longer than {PAD} samples"));
+    }
+    if !audio.iter().all(|v| v.is_finite()) {
+        return Err("the call holds a non-finite sample".into());
+    }
+    let x = reflect_pad(audio);
+    let frames = 1 + (x.len() - N_FFT) / HOP;
+    let mut sum = vec![0.0f32; x.len()];
+    let mut env = vec![0.0f32; x.len()];
+    let mut sep = Separator::new(model, voice);
+    let mut frame = vec![0.0; N_FFT];
+    for f in 0..frames {
+        let at = f * HOP;
+        sep.frame(&x[at..at + N_FFT], &mut frame);
+        for n in 0..N_FFT {
+            sum[at + n] += frame[n];
+            env[at + n] += model.hann[n] * model.hann[n];
+        }
+    }
+    Ok((PAD..PAD + audio.len())
+        .map(|i| sum[i] / if env[i] > 1e-11 { env[i] } else { 1.0 } * GAIN)
+        .collect())
+}
