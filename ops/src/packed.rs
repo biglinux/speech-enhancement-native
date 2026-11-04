@@ -1,18 +1,12 @@
-//! Exact W8A16 GEMV over the pair-packed matrices of DFN3 (768x256) and
-//! DFN3-LL (1536x512), laid out `[rows/8, cols/2, lane, pair member]`
-//! (see `pack_format`). AVX2 keeps 64 output accumulators per tile, SSE 32. The
-//! integer sums are exact, so every tier gives the scalar product's bits.
+//! Exact W8A16 GEMV over pair-packed int8 matrices, laid out
+//! `[rows/8, cols/2, lane, pair member]` (see `pack_format::pack_matrix`). AVX2
+//! keeps 64 output accumulators per tile, SSE 32. The integer sums are exact, so
+//! every tier gives the scalar product's bits.
 use crate::simd_tier;
 
-pub(crate) fn matvec(
-    y: &mut [f32],
-    w: &[i8],
-    s: &[f32],
-    q: &[i16],
-    sx: f32,
-    rows: usize,
-    cols: usize,
-) {
+/// `y[r] = (Σj w[r,j] · q[j]) · s[r] · sx` over a pair-packed `rows × cols`
+/// matrix: `rows` a multiple of 8, `cols` even and at most 1024.
+pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usize, cols: usize) {
     assert!(
         rows > 0 && rows.is_multiple_of(8) && cols > 0 && cols.is_multiple_of(2) && cols <= 1024
     );

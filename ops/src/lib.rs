@@ -1,5 +1,5 @@
-//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC and Silero
-//! engines: f32 and W8A16 matrix products, GRU cells, convolutions on the
+//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC, Silero and
+//! VoxLock engines: f32 and W8A16 matrix products, GRU cells, convolutions on the
 //! frequency axis, activation quantization and the 48/16 kHz resamplers.
 //!
 //! [`simd_tier`] picks each kernel once per CPU: scalar, SSE4.1, AVX or AVX2+FMA.
@@ -34,6 +34,7 @@ pub mod resample;
 pub use conv::{depthwise_1x3, dw_row_k3s1_accum, dw_row_k3s2_accum, pointwise_conv2d};
 pub use gru::{gru_cell_packed, gru_update, gru8};
 pub use matvec::{grouped_linear, matvec_t};
+pub use packed::matvec as matvec_w8a16;
 pub use quant::quantize_i16;
 
 /// Sets flush-to-zero and denormals-are-zero on the calling thread and restores
