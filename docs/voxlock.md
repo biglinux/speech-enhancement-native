@@ -22,8 +22,8 @@ one core:
 
 | CPU | 20 ms quantum | 80 ms quantum |
 |---|---|---|
-| i5 P-core (AVX-VNNI) | 34–37 s/min | 21–22 s/min |
-| Ryzen 7 5700U (AVX2, no VNNI) | 63 s/min | 45 s/min |
+| i5 P-core (AVX-VNNI) | 32–35 s/min | 20–21 s/min |
+| Ryzen 7 5700U (AVX2, no VNNI) | 64–65 s/min | 45–46 s/min |
 
 The 5700U does not run it in real time at 20 ms. Without VNNI, 41% of its cycles
 go to ORT's u8×s8 kernel (`vpmaddubsw`, `vpmaddwd`, `vpaddd`) and 33% to f32 FMA
@@ -87,9 +87,15 @@ The model card reports 4.95% for f32 and 5.11% for the published `int8`. The
 mixture scores the same here, so the f32 gap most likely comes from the voice
 sample; the rows of this table share one and compare with each other.
 
-The band BiLSTM may take int8 activations (asymmetric u8 per vector) where an
-exact u8×s8 instruction exists (AVX-VNNI, or AVX-512 VNNI with VL); on plain
-AVX2 it stays int16, since `pmaddubsw` saturates.
+On CPUs with AVX-VNNI, the engine gives the band BiLSTM's input and recurrent
+products uint8 activations, asymmetric per vector, multiplied exactly by
+`vpdpbusd`. Plain AVX2 keeps them int16, since `pmaddubsw` saturates.
+
+```text
+x scale = (max(x) - min(x)) / 255     zero = round(-min(x) / x scale)
+xq      = clamp(round(x / x scale) + zero, 0, 255)
+y[i]    = (Σj q[i,j] · xq[j] - zero · Σj q[i,j]) · w scale[i] · x scale
+```
 
 ### Rejected
 
@@ -103,25 +109,48 @@ The `voxlock` crate reads `model.safetensors`, checking each tensor's name,
 dtype and shape, and quantizes the separator as it loads; it refuses CPUs
 without AVX2 and FMA. `Model::enroll` takes at least 3 s of the speaker (a
 longer sample gives its loudest 3 s within the first 30 s) and computes the
-voice's spectrum, keys and values once. `Separator::frame` runs one 512-sample
-frame, and `isolate` a whole call with the reflected centre padding,
-overlap-add and gain of the Python package. `voxlock-isolate` wraps `isolate`
-for raw f32 16 kHz mono:
+voice's spectrum, keys and values once. `Separator::frames` runs up to
+`MAX_FRAMES` (6) consecutive 512-sample frames, and `isolate` a whole call with
+the reflected centre padding, overlap-add and gain of the Python package.
+`voxlock-isolate` wraps `isolate` for raw f32 16 kHz mono:
 
 ```sh
 ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
     voxlock-isolate --model model.safetensors | ffmpeg -f f32le -ar 16000 -i - out.flac
 ```
 
-On the first 60 s of the 30 recordings, the engine matches the numpy reference
-of the same numerics to 94.6 dB mean and 71.4 dB minimum (`phone_calls/116`),
-where either one is 24 to 50 dB from f32: what separates them is float
-rounding (sum order, FFT), far below the quantization error.
+The frames of one call share each weight load: every layer except the time
+LSTM's recurrence takes all bands of all frames as one batch
+(`ops::matmul_w8a16`, `ops::matmul_w8a8`), and the time LSTM the 32 bands of
+each frame. The integer sums are exact, so the number of frames per call does
+not change the output. The LSTM gates, softmax and masker `tanh` run 8 lanes
+wide on the polynomial `exp`.
 
-Each product runs one vector through `ops::matvec_w8a16` and the LSTM gates
-are scalar: 56 s of CPU per minute of audio on an i5 P-core, against 34–37 s
-for the published `int8` at a 20 ms quantum. The GEMV takes 41% of the cycles
-and the gates most of the rest.
+On the first 60 s of the 30 recordings, the engine on plain AVX2 matches the
+numpy reference of the same numerics to 94.6 dB mean and 71.4 dB minimum
+(`phone_calls/116`), where either one is 24 to 50 dB from f32: what separates
+them is float rounding (sum order, FFT), far below the quantization error. With
+uint8 band activations, the reference of those numerics matches the engine to
+63.9 dB mean and 44.0 dB minimum, since a float difference that moves an
+activation across a rounding boundary costs a whole uint8 step; against f32 both
+score 43.4 dB mean, 25.1 and 25.0 dB minimum.
+
+CPU time per minute of audio on one core, by frames per call:
+
+| CPU | 2 frames | 3 frames | 6 frames |
+|---|---|---|---|
+| i5 P-core (AVX-VNNI) | 25.5 s | 22.9 s | 20.2 s |
+| Ryzen 7 5700U (AVX2) | 45.0 s | 42.1 s | 40.3 s |
+
+A 20 ms quantum gives 2 to 3 frames per call. There the engine takes 21–34% less
+CPU than the published `int8` at 20 ms on the i5, and 29–35% less on the 5700U,
+where it runs in real time and `int8` does not. At 6 frames it costs what `int8`
+does at 80 ms on the i5, and 11% less on the 5700U.
+
+Loading the model and enrolling a voice take 0.15 s more. The products
+take about two thirds of the cycles. Each call streams the weights it uses
+from memory once, the masker's 10.6 MB among them, so fewer frames per call cost
+more.
 
 ## Tools
 

@@ -1,54 +1,74 @@
 //! W8A16 linear layer: int8 weights with one scale per output row, int16
 //! activations with one scale per input vector, exact i32 sums
-//! (`ops::matvec_w8a16`) and an f32 bias.
+//! (`ops::matmul_w8a16`) and an f32 bias. [`Linear::new_u8`] takes asymmetric
+//! uint8 activations instead (`ops::matmul_w8a8`, AVX-VNNI).
 
 /// Widest input and output of any layer.
 pub const MAX_DIM: usize = 1024;
 
 pub struct Linear {
-    /// Pair-packed, padded to a multiple of 8 rows and an even column count.
+    /// Padded to a multiple of 8 rows; pair-packed with an even column count,
+    /// or quad-packed with a multiple of 4 when `sums` is set.
     w: Vec<i8>,
+    /// Row sums of the int8 weights of a uint8 layer, empty otherwise.
+    sums: Vec<i32>,
     scale: Vec<f32>,
     bias: Vec<f32>,
     rows: usize,
     cols: usize,
 }
 
-/// Quantized input and padded output of one product.
+/// Quantized inputs of one batched product.
 pub struct Work {
     q: Vec<i16>,
-    y: Vec<f32>,
+    q8: Vec<u8>,
+    sx: Vec<f32>,
+    zero: Vec<f32>,
 }
 
 impl Work {
-    pub fn new() -> Self {
+    /// Room for `vectors` inputs of any layer.
+    pub fn new(vectors: usize) -> Self {
         Self {
-            q: vec![0; MAX_DIM],
-            y: vec![0.0; MAX_DIM],
+            q: vec![0; vectors * MAX_DIM],
+            q8: vec![0; vectors * MAX_DIM],
+            sx: vec![0.0; vectors],
+            zero: vec![0.0; vectors],
         }
     }
 }
 
-impl Linear {
-    /// `w` is row-major `rows × cols`.
-    pub fn new(w: &[f32], bias: Vec<f32>, rows: usize, cols: usize) -> Self {
-        assert!(w.len() == rows * cols && bias.len() == rows && rows <= MAX_DIM && cols <= MAX_DIM);
-        let (rows_p, cols_p) = (rows.next_multiple_of(8), cols.next_multiple_of(2));
-        let mut q = vec![0u8; rows_p * cols_p];
-        let mut scale = vec![1.0; rows_p];
-        for r in 0..rows {
-            let row = &w[r * cols..(r + 1) * cols];
-            let peak = row.iter().fold(0f32, |m, v| m.max(v.abs()));
-            if peak > 0.0 {
-                scale[r] = peak / 127.0;
-            }
-            for (j, &v) in row.iter().enumerate() {
-                q[r * cols_p + j] = (v / scale[r]).round().clamp(-127.0, 127.0) as i8 as u8;
-            }
+/// `w` quantized per row into a zero-padded `rows_p × cols_p` matrix, and its scales.
+fn quantize_rows(w: &[f32], rows: usize, cols: usize, cols_p: usize) -> (Vec<i8>, Vec<f32>) {
+    let rows_p = rows.next_multiple_of(8);
+    let mut q = vec![0i8; rows_p * cols_p];
+    let mut scale = vec![1.0; rows_p];
+    for r in 0..rows {
+        let row = &w[r * cols..(r + 1) * cols];
+        let peak = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if peak > 0.0 {
+            scale[r] = peak / 127.0;
         }
-        let packed = ops::pack_format::pack_matrix(&q, rows_p, cols_p).expect("padded geometry");
+        for (j, &v) in row.iter().enumerate() {
+            q[r * cols_p + j] = (v / scale[r]).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+    (q, scale)
+}
+
+impl Linear {
+    /// `w` is row-major `rows × cols`; `bias` has one value per row, or none.
+    pub fn new(w: &[f32], bias: Vec<f32>, rows: usize, cols: usize) -> Self {
+        assert!(w.len() == rows * cols && rows <= MAX_DIM && cols <= MAX_DIM);
+        assert!(bias.is_empty() || bias.len() == rows);
+        let (rows_p, cols_p) = (rows.next_multiple_of(8), cols.next_multiple_of(2));
+        let (q, scale) = quantize_rows(w, rows, cols, cols_p);
+        let bytes: Vec<u8> = q.iter().map(|&v| v as u8).collect();
+        let packed =
+            ops::pack_format::pack_matrix(&bytes, rows_p, cols_p).expect("padded geometry");
         Self {
             w: packed.into_iter().map(|b| b as i8).collect(),
+            sums: Vec::new(),
             scale,
             bias,
             rows,
@@ -56,23 +76,78 @@ impl Linear {
         }
     }
 
-    /// `y[..rows] = W·x[..cols] + bias`.
-    pub fn apply(&self, x: &[f32], y: &mut [f32], work: &mut Work) {
-        let cols_p = self.cols.next_multiple_of(2);
+    /// [`Linear::new`] taking uint8 activations; needs AVX-VNNI to be fast.
+    pub fn new_u8(w: &[f32], bias: Vec<f32>, rows: usize, cols: usize) -> Self {
+        assert!(w.len() == rows * cols && rows <= MAX_DIM && cols <= MAX_DIM);
+        assert!(bias.is_empty() || bias.len() == rows);
+        let (rows_p, cols_p) = (rows.next_multiple_of(8), cols.next_multiple_of(4));
+        let (q, scale) = quantize_rows(w, rows, cols, cols_p);
+        let sums = q
+            .chunks_exact(cols_p)
+            .map(|row| row.iter().map(|&v| i32::from(v)).sum())
+            .collect();
+        Self {
+            w: ops::pack_quads(&q, rows_p, cols_p),
+            sums,
+            scale,
+            bias,
+            rows,
+            cols,
+        }
+    }
+
+    /// `y[v·ys..][..rows] = W·x[v·xs..][..cols] + bias` for `v < n`. The rows
+    /// padded to a multiple of 8 are written too: `ys` and the end of `y` leave
+    /// room for them.
+    #[inline]
+    pub fn apply(&self, x: &[f32], xs: usize, y: &mut [f32], ys: usize, n: usize, work: &mut Work) {
         let rows_p = self.rows.next_multiple_of(8);
-        let sx = ops::quantize_i16(&x[..self.cols], &mut work.q[..self.cols]);
-        work.q[self.cols..cols_p].fill(0);
-        ops::matvec_w8a16(
-            &mut work.y,
-            &self.w,
-            &self.scale,
-            &work.q,
-            sx,
-            rows_p,
-            cols_p,
-        );
-        for r in 0..self.rows {
-            y[r] = work.y[r] + self.bias[r];
+        if self.sums.is_empty() {
+            let cols_p = self.cols.next_multiple_of(2);
+            for v in 0..n {
+                let q = &mut work.q[v * cols_p..(v + 1) * cols_p];
+                work.sx[v] = ops::quantize_i16(&x[v * xs..v * xs + self.cols], q);
+                q[self.cols..].fill(0);
+            }
+            ops::matmul_w8a16(
+                y,
+                ys,
+                &self.w,
+                &self.scale,
+                &work.q,
+                cols_p,
+                &work.sx[..n],
+                rows_p,
+                cols_p,
+            );
+        } else {
+            let cols_p = self.cols.next_multiple_of(4);
+            for v in 0..n {
+                let q = &mut work.q8[v * cols_p..(v + 1) * cols_p];
+                (work.sx[v], work.zero[v]) = ops::quantize_u8(&x[v * xs..v * xs + self.cols], q);
+                // Zero weights pad the columns, so any padding value works.
+                q[self.cols..].fill(0);
+            }
+            ops::matmul_w8a8(
+                y,
+                ys,
+                &self.w,
+                &self.sums,
+                &self.scale,
+                &work.q8,
+                cols_p,
+                &work.sx[..n],
+                &work.zero[..n],
+                rows_p,
+                cols_p,
+            );
+        }
+        if !self.bias.is_empty() {
+            for v in 0..n {
+                for (o, b) in y[v * ys..v * ys + self.rows].iter_mut().zip(&self.bias) {
+                    *o += b;
+                }
+            }
         }
     }
 }
@@ -81,27 +156,71 @@ impl Linear {
 mod tests {
     use super::*;
 
+    /// `W·x + b` in f64 over the weights and input as the layer quantizes them:
+    /// int8 per row, then int16 per vector or asymmetric uint8.
+    fn dequantized(w: &[f32], b: &[f32], x: &[f32], cols: usize, uint8: bool) -> Vec<f64> {
+        let xq: Vec<f64> = if uint8 {
+            let lo = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
+            let hi = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+            let scale = (hi - lo) / 255.0;
+            let zero = (-lo / scale).round();
+            x.iter()
+                .map(|&v| {
+                    let q = ((v / scale).round() + zero).clamp(0.0, 255.0);
+                    f64::from(q - zero) * f64::from(scale)
+                })
+                .collect()
+        } else {
+            let scale = x.iter().fold(0f32, |m, v| m.max(v.abs())) / 16383.0;
+            let inv = 1.0 / scale;
+            x.iter()
+                .map(|&v| f64::from((v * inv).round()) * f64::from(scale))
+                .collect()
+        };
+        w.chunks_exact(cols)
+            .zip(b)
+            .map(|(row, &b)| {
+                let s = row.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                let dot: f64 = row
+                    .iter()
+                    .zip(&xq)
+                    .map(|(&w, &x)| f64::from((w / s).round()) * f64::from(s) * x)
+                    .sum();
+                dot + f64::from(b)
+            })
+            .collect()
+    }
+
     #[test]
-    fn matches_f32_product_within_quantization() {
-        let (rows, cols) = (12, 9);
+    fn matches_dequantized_product() {
+        let (rows, cols, n) = (12, 9, 3);
         let w: Vec<f32> = (0..rows * cols)
             .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
             .collect();
-        let x: Vec<f32> = (0..cols).map(|i| (i as f32 - 4.0) / 3.0).collect();
+        let x: Vec<f32> = (0..n * cols)
+            .map(|i| (i as f32 - 4.0) / 3.0 * if i % 2 == 0 { 1.0 } else { -0.5 })
+            .collect();
         let bias: Vec<f32> = (0..rows).map(|r| r as f32).collect();
-        let layer = Linear::new(&w, bias.clone(), rows, cols);
-        let mut y = vec![0.0; rows];
-        layer.apply(&x, &mut y, &mut Work::new());
-        // Half an int8 step per weight (peaks are 1) over the input's L1 norm, plus
-        // the int16 rounding of the input.
-        let l1: f32 = x.iter().map(|v| v.abs()).sum();
-        for r in 0..rows {
-            let exact: f32 = (0..cols).map(|j| w[r * cols + j] * x[j]).sum::<f32>() + bias[r];
-            assert!(
-                (y[r] - exact).abs() < 0.5 / 127.0 * l1 + 1e-3,
-                "row {r}: {} vs {exact}",
-                y[r]
-            );
+        for uint8 in [false, true] {
+            let layer = if uint8 {
+                Linear::new_u8(&w, bias.clone(), rows, cols)
+            } else {
+                Linear::new(&w, bias.clone(), rows, cols)
+            };
+            let ys = 16;
+            let mut y = vec![0.0; n * ys];
+            layer.apply(&x, cols, &mut y, ys, n, &mut Work::new(n));
+            for v in 0..n {
+                let want = dequantized(&w, &bias, &x[v * cols..(v + 1) * cols], cols, uint8);
+                for r in 0..rows {
+                    let got = f64::from(y[v * ys + r]);
+                    assert!(
+                        (got - want[r]).abs() < 1e-5 * want[r].abs().max(1.0),
+                        "uint8 {uint8} vector {v} row {r}: {got} vs {}",
+                        want[r]
+                    );
+                }
+            }
         }
     }
 }

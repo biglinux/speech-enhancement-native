@@ -22,8 +22,10 @@ const BN_EPS: f32 = 1e-5;
 /// The enrolled speaker. Every vector is int16 with one scale, as the separator
 /// reads it.
 pub struct Voice {
-    /// `[frequency][frame]` normalized sample spectrum, one scale per frequency.
+    /// `[frequency][frame]` normalized sample spectrum, one scale per frequency,
+    /// and the same values `[frame][frequency]`.
     pub(crate) spec: Vec<i16>,
+    pub(crate) spec_t: Vec<i16>,
     pub(crate) spec_scale: Vec<f32>,
     /// `[band][head][d][frame]` keys, one scale per `d`.
     pub(crate) k: Vec<i16>,
@@ -452,6 +454,12 @@ impl Voice {
             }
         }
         let (spec, spec_scale) = quantize_rows(&spec, SAMPLE_FRAMES);
+        let mut spec_t = vec![0; N_FREQ * SAMPLE_FRAMES];
+        for f in 0..N_FREQ {
+            for t in 0..SAMPLE_FRAMES {
+                spec_t[t * N_FREQ + f] = spec[f * SAMPLE_FRAMES + t];
+            }
+        }
 
         // ECAPA frame features, `[t][512]`.
         let feats = fbank(w, fft, sample);
@@ -492,6 +500,7 @@ impl Voice {
         let (v, v_scale) = quantize_rows(&v, DH);
         Ok(Self {
             spec,
+            spec_t,
             spec_scale,
             k,
             k_scale,

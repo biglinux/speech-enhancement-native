@@ -1,6 +1,7 @@
-//! Scalar float math of the separator. `exp` is the polynomial of the SIMD GRU
-//! gates in `ops`, lane for lane, so a vector port gives the same bits.
+//! Float math of the separator. `exp` is `ops::exp8` lane for lane, so the
+//! 8-lane [`softmax`] and [`tanh_all`] give the scalar functions' bits.
 
+use std::arch::x86_64::*;
 use std::f32::consts::{LN_2, LOG2_E};
 
 /// `2^r · p(f)` with `r = round(x·log2 e)` and `p` the degree-5 Taylor polynomial
@@ -34,18 +35,57 @@ pub fn tanh(x: f32) -> f32 {
     2.0 * sigmoid(2.0 * x) - 1.0
 }
 
+/// Softmax in place, [`exp`] 8 lanes at a time; the sum keeps the scalar order.
+#[target_feature(enable = "avx")]
 pub fn softmax(x: &mut [f32]) {
-    let max = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-    let mut sum = 0.0;
-    for v in x.iter_mut() {
-        *v = exp(*v - max);
-        sum += *v;
+    let (chunks, tail) = x.as_chunks::<8>();
+    let mut m = _mm256_set1_ps(f32::NEG_INFINITY);
+    for c in chunks {
+        // SAFETY: `c` holds 8 values.
+        m = _mm256_max_ps(unsafe { _mm256_loadu_ps(c.as_ptr()) }, m);
     }
+    let mut lanes = [0f32; 8];
+    // SAFETY: `lanes` holds 8 values.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), m) };
+    // The maximum is order-independent: this is the scalar fold's value.
+    let max = lanes
+        .iter()
+        .chain(tail)
+        .fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let (chunks, tail) = x.as_chunks_mut::<8>();
+    for c in chunks {
+        // SAFETY: `c` holds 8 values.
+        unsafe {
+            let e = ops::exp8(_mm256_sub_ps(
+                _mm256_loadu_ps(c.as_ptr()),
+                _mm256_set1_ps(max),
+            ));
+            _mm256_storeu_ps(c.as_mut_ptr(), e);
+        }
+    }
+    for v in tail {
+        *v = exp(*v - max);
+    }
+    let sum = x.iter().fold(0.0, |s, &v| s + v);
     for v in x.iter_mut() {
         *v /= sum;
     }
 }
 
+/// [`tanh`] over a slice, 8 lanes at a time.
+#[target_feature(enable = "avx")]
+pub fn tanh_all(x: &mut [f32]) {
+    let (chunks, tail) = x.as_chunks_mut::<8>();
+    for c in chunks {
+        // SAFETY: `c` holds 8 values.
+        unsafe { _mm256_storeu_ps(c.as_mut_ptr(), ops::tanh8(_mm256_loadu_ps(c.as_ptr()))) };
+    }
+    for v in tail {
+        *v = tanh(*v);
+    }
+}
+
+#[inline]
 pub fn mean_var(x: &[f32]) -> (f32, f32) {
     let n = x.len() as f32;
     let mean = x.iter().sum::<f32>() / n;
@@ -54,6 +94,7 @@ pub fn mean_var(x: &[f32]) -> (f32, f32) {
 }
 
 /// Normalizes `x` over its whole length into `out`, with one gain and bias per value.
+#[inline]
 pub fn layer_norm(x: &[f32], g: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let (mean, var) = mean_var(x);
     let d = (var + eps).sqrt();

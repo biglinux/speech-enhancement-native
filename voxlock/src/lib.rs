@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use enroll::Voice;
-pub use separator::Separator;
+pub use separator::{MAX_FRAMES, Separator};
 
 pub const SAMPLE_RATE: usize = 16000;
 /// The voice sample the network takes: 3 s.
@@ -144,14 +144,20 @@ pub fn isolate(model: &Model, voice: &Voice, audio: &[f32]) -> Result<Vec<f32>, 
     let mut sum = vec![0.0f32; x.len()];
     let mut env = vec![0.0f32; x.len()];
     let mut sep = Separator::new(model, voice);
-    let mut frame = vec![0.0; N_FFT];
-    for f in 0..frames {
+    let mut out = vec![0.0; MAX_FRAMES * N_FFT];
+    let mut f = 0;
+    while f < frames {
+        let k = (frames - f).min(MAX_FRAMES);
         let at = f * HOP;
-        sep.frame(&x[at..at + N_FFT], &mut frame);
-        for n in 0..N_FFT {
-            sum[at + n] += frame[n];
-            env[at + n] += model.hann[n] * model.hann[n];
+        sep.frames(&x[at..at + (k - 1) * HOP + N_FFT], &mut out[..k * N_FFT]);
+        for (t, frame) in out[..k * N_FFT].as_chunks::<N_FFT>().0.iter().enumerate() {
+            let at = at + t * HOP;
+            for n in 0..N_FFT {
+                sum[at + n] += frame[n];
+                env[at + n] += model.hann[n] * model.hann[n];
+            }
         }
+        f += k;
     }
     Ok((PAD..PAD + audio.len())
         .map(|i| sum[i] / if env[i] > 1e-11 { env[i] } else { 1.0 } * GAIN)

@@ -1,17 +1,23 @@
-//! The separator, one 512-sample frame at a time: STFT, time-frequency map of
-//! the mixture against the voice sample, per-band features and cross-attention
-//! to the speaker, six blocks of a time LSTM per band and a BiLSTM across the
-//! bands, the per-band mask estimator and the windowed inverse STFT. Only the
-//! time LSTMs carry state from frame to frame.
+//! The separator, up to [`MAX_FRAMES`] 512-sample frames at a time: STFT,
+//! time-frequency map of the mixture against the voice sample, per-band features
+//! and cross-attention to the speaker, six blocks of a time LSTM per band and a
+//! BiLSTM across the bands, the per-band mask estimator and the windowed inverse
+//! STFT. Only the time LSTMs carry state from frame to frame, so every product
+//! but their recurrent one takes all bands of all frames as one batch.
 
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
 use crate::linear::{Linear, Work};
-use crate::math::{layer_norm, mean_var, sigmoid, softmax, tanh};
+use crate::math::{layer_norm, mean_var, sigmoid, softmax, tanh_all};
 use crate::tensors::Tensors;
-use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, Model, N_FFT, N_FREQ};
+use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use realfft::num_complex::Complex;
+use std::arch::x86_64::*;
 
+/// Frames per call of [`Separator::frames`].
+pub const MAX_FRAMES: usize = 6;
+const VECTORS: usize = MAX_FRAMES * BANDS;
 const DH: usize = FEAT / HEADS;
+const GATES: usize = 4 * HIDDEN;
 const MASK_HIDDEN: usize = 512;
 const MAX_BAND: usize = 64;
 
@@ -62,38 +68,30 @@ fn linear(t: &Tensors, name: &str, shape: &[usize]) -> Result<Linear, String> {
 }
 
 impl Lstm {
-    fn load(t: &Tensors, rnn: &str, suffix: &str) -> Result<Self, String> {
-        let gates = 4 * HIDDEN;
-        let b_ih = t.get(&format!("{rnn}.bias_ih_l0{suffix}"), &[gates])?;
-        let b_hh = t.get(&format!("{rnn}.bias_hh_l0{suffix}"), &[gates])?;
-        let ih = t.get(&format!("{rnn}.weight_ih_l0{suffix}"), &[gates, FEAT])?;
-        let hh = t.get(&format!("{rnn}.weight_hh_l0{suffix}"), &[gates, HIDDEN])?;
+    /// `uint8` picks [`Linear::new_u8`] for both matrices.
+    fn load(t: &Tensors, rnn: &str, suffix: &str, uint8: bool) -> Result<Self, String> {
+        let linear = if uint8 { Linear::new_u8 } else { Linear::new };
+        let b_ih = t.get(&format!("{rnn}.bias_ih_l0{suffix}"), &[GATES])?;
+        let b_hh = t.get(&format!("{rnn}.bias_hh_l0{suffix}"), &[GATES])?;
+        let ih = t.get(&format!("{rnn}.weight_ih_l0{suffix}"), &[GATES, FEAT])?;
+        let hh = t.get(&format!("{rnn}.weight_hh_l0{suffix}"), &[GATES, HIDDEN])?;
         Ok(Self {
-            ih: Linear::new(
+            ih: linear(
                 &ih,
                 b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect(),
-                gates,
+                GATES,
                 FEAT,
             ),
-            hh: Linear::new(&hh, vec![0.0; gates], gates, HIDDEN),
+            hh: linear(&hh, Vec::new(), GATES, HIDDEN),
         })
-    }
-
-    /// One step: updates `h` and `c` from input `x`.
-    fn step(&self, x: &[f32], h: &mut [f32], c: &mut [f32], s: &mut Scratch) {
-        self.ih.apply(x, &mut s.gates, &mut s.work);
-        self.hh.apply(h, &mut s.recurrent, &mut s.work);
-        for j in 0..HIDDEN {
-            let g = |k: usize| s.gates[k * HIDDEN + j] + s.recurrent[k * HIDDEN + j];
-            let (i, f, u, o) = (sigmoid(g(0)), sigmoid(g(1)), tanh(g(2)), sigmoid(g(3)));
-            c[j] = f * c[j] + i * u;
-            h[j] = o * tanh(c[j]);
-        }
     }
 }
 
 impl Weights {
     pub fn load(t: &Tensors) -> Result<Self, String> {
+        // The band BiLSTM takes uint8 activations where `vpdpbusd` multiplies them
+        // exactly; plain AVX2 has only the saturating `vpmaddubsw`.
+        let band_u8 = std::is_x86_feature_detected!("avxvnni");
         let mut bands = Vec::with_capacity(BANDS);
         let mut start = 0;
         for (i, &width) in BAND_WIDTHS.iter().enumerate() {
@@ -168,12 +166,12 @@ impl Weights {
             blocks.push(Block {
                 time_g: t.get(&format!("{p}.band_rnn.norm.weight"), &[FEAT])?,
                 time_b: t.get(&format!("{p}.band_rnn.norm.bias"), &[FEAT])?,
-                time: Lstm::load(t, &format!("{p}.band_rnn.rnn"), "")?,
+                time: Lstm::load(t, &format!("{p}.band_rnn.rnn"), "", false)?,
                 time_proj: linear(t, &format!("{p}.band_rnn.proj"), &[FEAT, HIDDEN])?,
                 band_g: t.get(&format!("{p}.band_comm.norm.weight"), &[FEAT])?,
                 band_b: t.get(&format!("{p}.band_comm.norm.bias"), &[FEAT])?,
-                forward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "")?,
-                backward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "_reverse")?,
+                forward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "", band_u8)?,
+                backward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "_reverse", band_u8)?,
                 band_proj: linear(t, &format!("{p}.band_comm.proj"), &[FEAT, 2 * HIDDEN])?,
             });
         }
@@ -186,11 +184,93 @@ impl Weights {
     }
 }
 
-/// Buffers of one frame, allocated once.
-struct Scratch {
-    work: Work,
-    gates: Vec<f32>,
-    recurrent: Vec<f32>,
+/// One LSTM step of one vector: `g` holds its input products with both biases,
+/// `r` its recurrent ones. `ops::sigmoid8` and `tanh8` give `math::sigmoid` and
+/// `tanh` lane for lane.
+#[target_feature(enable = "avx")]
+fn cell(g: &[f32], r: &[f32], h: &mut [f32], c: &mut [f32]) {
+    let (g, r) = (&g[..GATES], &r[..GATES]);
+    let (h, c) = (&mut h[..HIDDEN], &mut c[..HIDDEN]);
+    for j in (0..HIDDEN).step_by(8) {
+        // SAFETY: `j + 8 <= HIDDEN`, so every load and store stays inside the
+        // `GATES` and `HIDDEN` slices above.
+        unsafe {
+            let gp = g.as_ptr().add(j);
+            let rp = r.as_ptr().add(j);
+            let gate = [0, 1, 2, 3].map(|k| {
+                _mm256_add_ps(
+                    _mm256_loadu_ps(gp.add(k * HIDDEN)),
+                    _mm256_loadu_ps(rp.add(k * HIDDEN)),
+                )
+            });
+            let i = ops::sigmoid8(gate[0]);
+            let f = ops::sigmoid8(gate[1]);
+            let u = ops::tanh8(gate[2]);
+            let o = ops::sigmoid8(gate[3]);
+            let cn = _mm256_add_ps(
+                _mm256_mul_ps(f, _mm256_loadu_ps(c.as_ptr().add(j))),
+                _mm256_mul_ps(i, u),
+            );
+            _mm256_storeu_ps(c.as_mut_ptr().add(j), cn);
+            _mm256_storeu_ps(h.as_mut_ptr().add(j), _mm256_mul_ps(o, ops::tanh8(cn)));
+        }
+    }
+}
+
+/// One head's attention from query `q` over the voice sample's frames into `out`:
+/// keys `[d][frame]` and values `[frame][d]` of `head`, int16 with their scales.
+/// Each accumulator sums in the order of the plain loops, so the bits match them.
+#[target_feature(enable = "avx2")]
+fn attend(q: &[f32], voice: &Voice, head: usize, scores: &mut [f32], out: &mut [f32]) {
+    let k = &voice.k[head * DH * SPK_FRAMES..(head + 1) * DH * SPK_FRAMES];
+    let v = &voice.v[head * SPK_FRAMES * DH..(head + 1) * SPK_FRAMES * DH];
+    let v_scale = &voice.v_scale[head * SPK_FRAMES..(head + 1) * SPK_FRAMES];
+    let a: [f32; DH] = std::array::from_fn(|d| q[d] * voice.k_scale[head * DH + d]);
+    let att = &mut scores[..SPK_FRAMES];
+    let mut t0 = 0;
+    while t0 + 8 <= SPK_FRAMES {
+        let c = if t0 + 32 <= SPK_FRAMES { 4 } else { 1 };
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for d in 0..DH {
+            let ad = _mm256_set1_ps(a[d]);
+            for j in 0..c {
+                let row = &k[d * SPK_FRAMES + t0 + 8 * j..][..8];
+                // SAFETY: `row` holds 8 values.
+                let kv = unsafe { _mm_loadu_si128(row.as_ptr().cast()) };
+                let kv = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(kv));
+                acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(ad, kv));
+            }
+        }
+        for j in 0..c {
+            // SAFETY: `t0 + 8·c <= SPK_FRAMES`.
+            unsafe { _mm256_storeu_ps(att.as_mut_ptr().add(t0 + 8 * j), acc[j]) };
+        }
+        t0 += 8 * c;
+    }
+    for t in t0..SPK_FRAMES {
+        let mut s = 0.0;
+        for d in 0..DH {
+            s += a[d] * f32::from(k[d * SPK_FRAMES + t]);
+        }
+        att[t] = s;
+    }
+    softmax(att);
+    let mut acc = [_mm256_setzero_ps(); DH / 8];
+    for t in 0..SPK_FRAMES {
+        let p = _mm256_set1_ps(att[t] * v_scale[t]);
+        for j in 0..DH / 8 {
+            let row = &v[t * DH + 8 * j..][..8];
+            // SAFETY: `row` holds 8 values.
+            let vv = unsafe { _mm_loadu_si128(row.as_ptr().cast()) };
+            let vv = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(vv));
+            acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(p, vv));
+        }
+    }
+    for j in 0..DH / 8 {
+        let o = &mut out[8 * j..][..8];
+        // SAFETY: `o` holds 8 values.
+        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), acc[j]) };
+    }
 }
 
 /// One speaker's stream through the separator.
@@ -200,28 +280,35 @@ pub struct Separator<'a> {
     /// Time-LSTM state, `[block][band][hidden]`.
     h: Vec<f32>,
     c: Vec<f32>,
-    s: Scratch,
+    work: Work,
     signal: Vec<f32>,
+    /// Mixture, then masked, spectrum of each frame, `[frame][frequency]`.
     spec: Vec<Complex<f32>>,
     fft_scratch: Vec<Complex<f32>>,
     ifft_scratch: Vec<Complex<f32>>,
+    /// `[frame][frequency]`.
     re: Vec<f32>,
     im: Vec<f32>,
-    mag: Vec<f32>,
     tf: Vec<f32>,
+    mag: Vec<f32>,
     scores: Vec<f32>,
-    /// Band features, `[band][128]`.
+    band_in: Vec<f32>,
+    /// Band features, `[frame][band][128]`; each buffer below is indexed by the
+    /// same vector, `frame · BANDS + band`.
     x: Vec<f32>,
     normed: Vec<f32>,
-    band_in: Vec<f32>,
     query: Vec<f32>,
     attended: Vec<f32>,
     proj: Vec<f32>,
-    forward: Vec<f32>,
-    backward: Vec<f32>,
+    gates: Vec<f32>,
+    /// Both directions of the band BiLSTM.
     both: Vec<f32>,
+    /// Recurrent products of the bands of one frame, or of the frames of one band.
+    recurrent: Vec<f32>,
+    /// Band BiLSTM state, `[frame][hidden]`.
     hb: Vec<f32>,
     cb: Vec<f32>,
+    /// Masker activations, `[frame][..]`.
     hidden: Vec<f32>,
     hidden2: Vec<f32>,
     mask: Vec<f32>,
@@ -235,199 +322,309 @@ impl<'a> Separator<'a> {
             voice,
             h: vec![0.0; state],
             c: vec![0.0; state],
-            s: Scratch {
-                work: Work::new(),
-                gates: vec![0.0; 4 * HIDDEN],
-                recurrent: vec![0.0; 4 * HIDDEN],
-            },
+            work: Work::new(VECTORS),
             signal: vec![0.0; N_FFT],
-            spec: model.fft.forward.make_output_vec(),
+            spec: vec![Complex::default(); MAX_FRAMES * N_FREQ],
             fft_scratch: model.fft.forward.make_scratch_vec(),
             ifft_scratch: model.fft.inverse.make_scratch_vec(),
-            re: vec![0.0; N_FREQ],
-            im: vec![0.0; N_FREQ],
+            re: vec![0.0; MAX_FRAMES * N_FREQ],
+            im: vec![0.0; MAX_FRAMES * N_FREQ],
+            tf: vec![0.0; MAX_FRAMES * N_FREQ],
             mag: vec![0.0; N_FREQ],
-            tf: vec![0.0; N_FREQ],
             scores: vec![0.0; SAMPLE_FRAMES.max(SPK_FRAMES)],
-            x: vec![0.0; BANDS * FEAT],
-            normed: vec![0.0; BANDS * FEAT],
             band_in: vec![0.0; 3 * MAX_BAND],
-            query: vec![0.0; FEAT],
-            attended: vec![0.0; FEAT],
-            proj: vec![0.0; FEAT],
-            forward: vec![0.0; BANDS * HIDDEN],
-            backward: vec![0.0; BANDS * HIDDEN],
-            both: vec![0.0; 2 * HIDDEN],
-            hb: vec![0.0; HIDDEN],
-            cb: vec![0.0; HIDDEN],
-            hidden: vec![0.0; MASK_HIDDEN],
-            hidden2: vec![0.0; MASK_HIDDEN],
-            mask: vec![0.0; 4 * MAX_BAND],
+            x: vec![0.0; VECTORS * FEAT],
+            normed: vec![0.0; VECTORS * FEAT],
+            query: vec![0.0; VECTORS * FEAT],
+            attended: vec![0.0; VECTORS * FEAT],
+            proj: vec![0.0; VECTORS * FEAT],
+            gates: vec![0.0; VECTORS * GATES],
+            both: vec![0.0; VECTORS * 2 * HIDDEN],
+            recurrent: vec![0.0; BANDS.max(MAX_FRAMES) * GATES],
+            hb: vec![0.0; MAX_FRAMES * HIDDEN],
+            cb: vec![0.0; MAX_FRAMES * HIDDEN],
+            hidden: vec![0.0; MAX_FRAMES * MASK_HIDDEN],
+            hidden2: vec![0.0; MAX_FRAMES * MASK_HIDDEN],
+            mask: vec![0.0; MAX_FRAMES * 4 * MAX_BAND],
         }
     }
 
-    /// Separates one frame: `wav` is 512 samples of the padded call, `out` the
-    /// Hann-windowed output frame to overlap-add.
-    pub fn frame(&mut self, wav: &[f32], out: &mut [f32]) {
-        assert!(wav.len() == N_FFT && out.len() == N_FFT);
+    /// Separates `out.len() / 512` consecutive frames, at most [`MAX_FRAMES`]:
+    /// `wav` holds them at a hop of 128 samples of the padded call, and `out`
+    /// receives each Hann-windowed output frame to overlap-add.
+    pub fn frames(&mut self, wav: &[f32], out: &mut [f32]) {
+        let k = out.len() / N_FFT;
+        assert!(
+            (1..=MAX_FRAMES).contains(&k)
+                && out.len() == k * N_FFT
+                && wav.len() == (k - 1) * HOP + N_FFT
+        );
+        // SAFETY: a `Separator` borrows a `Model`, and `Model::load` refuses CPUs
+        // without AVX2 and FMA.
+        unsafe { self.run(k, wav, out) }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn run(&mut self, k: usize, wav: &[f32], out: &mut [f32]) {
         let _denormals = ops::DenormalGuard::new();
         let (model, voice) = (self.model, self.voice);
         let w = &model.sep;
         let fft = &model.fft;
+        let n = k * BANDS;
 
-        for n in 0..N_FFT {
-            self.signal[n] = wav[n] * model.hann[n];
+        for t in 0..k {
+            let wav = &wav[t * HOP..t * HOP + N_FFT];
+            for i in 0..N_FFT {
+                self.signal[i] = wav[i] * model.hann[i];
+            }
+            let spec = &mut self.spec[t * N_FREQ..(t + 1) * N_FREQ];
+            fft.forward
+                .process_with_scratch(&mut self.signal, spec, &mut self.fft_scratch)
+                .expect("FFT sizes match");
+            for f in 0..N_FREQ {
+                let c = spec[f];
+                (self.re[t * N_FREQ + f], self.im[t * N_FREQ + f]) = (c.re, c.im);
+                self.mag[f] = (c.re * c.re + c.im * c.im).sqrt();
+            }
+            self.tf_map(t);
         }
-        fft.forward
-            .process_with_scratch(&mut self.signal, &mut self.spec, &mut self.fft_scratch)
-            .expect("FFT sizes match");
-        for f in 0..N_FREQ {
-            let c = self.spec[f];
-            (self.re[f], self.im[f]) = (c.re, c.im);
-            self.mag[f] = (c.re * c.re + c.im * c.im).sqrt();
-        }
-        self.tf_map();
 
         // Band features, then cross-attention to the speaker per band.
         for (i, band) in w.bands.iter().enumerate() {
             let (s, bw) = (band.start, band.width);
-            let v = &mut self.band_in[..3 * bw];
-            v[..bw].copy_from_slice(&self.re[s..s + bw]);
-            v[bw..2 * bw].copy_from_slice(&self.im[s..s + bw]);
-            v[2 * bw..].copy_from_slice(&self.tf[s..s + bw]);
-            layer_norm(
-                v,
-                &band.norm_g,
-                &band.norm_b,
-                f32::EPSILON,
-                &mut self.normed[..3 * bw],
+            for t in 0..k {
+                let at = t * N_FREQ + s;
+                let v = &mut self.band_in[..3 * bw];
+                v[..bw].copy_from_slice(&self.re[at..at + bw]);
+                v[bw..2 * bw].copy_from_slice(&self.im[at..at + bw]);
+                v[2 * bw..].copy_from_slice(&self.tf[at..at + bw]);
+                layer_norm(
+                    v,
+                    &band.norm_g,
+                    &band.norm_b,
+                    f32::EPSILON,
+                    &mut self.normed[t * 3 * bw..(t + 1) * 3 * bw],
+                );
+            }
+            band.input.apply(
+                &self.normed,
+                3 * bw,
+                &mut self.x[i * FEAT..],
+                BANDS * FEAT,
+                k,
+                &mut self.work,
             );
-            let xi = &mut self.x[i * FEAT..(i + 1) * FEAT];
-            band.input.apply(&self.normed, xi, &mut self.s.work);
-            w.query.apply(xi, &mut self.query, &mut self.s.work);
+        }
+        w.query
+            .apply(&self.x, FEAT, &mut self.query, FEAT, n, &mut self.work);
+        // Frames inside bands, so each band's keys and values stay in cache.
+        for v in (0..BANDS).flat_map(|i| (0..k).map(move |t| t * BANDS + i)) {
             for h in 0..HEADS {
-                let att = &mut self.scores[..SPK_FRAMES];
-                att.fill(0.0);
-                for d in 0..DH {
-                    let row = (i * HEADS + h) * DH + d;
-                    let a = self.query[h * DH + d] * voice.k_scale[row];
-                    for (s, &k) in att
-                        .iter_mut()
-                        .zip(&voice.k[row * SPK_FRAMES..(row + 1) * SPK_FRAMES])
-                    {
-                        *s += a * f32::from(k);
-                    }
-                }
-                softmax(att);
-                let out = &mut self.attended[h * DH..(h + 1) * DH];
-                out.fill(0.0);
-                for (t, &p) in att.iter().enumerate() {
-                    let row = (i * HEADS + h) * SPK_FRAMES + t;
-                    let p = p * voice.v_scale[row];
-                    for (o, &v) in out.iter_mut().zip(&voice.v[row * DH..(row + 1) * DH]) {
-                        *o += p * f32::from(v);
-                    }
-                }
+                let head = (v % BANDS) * HEADS + h;
+                let at = v * FEAT + h * DH..v * FEAT + (h + 1) * DH;
+                attend(
+                    &self.query[at.clone()],
+                    voice,
+                    head,
+                    &mut self.scores,
+                    &mut self.attended[at],
+                );
             }
-            w.fuse
-                .apply(&self.attended, &mut self.proj, &mut self.s.work);
-            for (x, p) in xi.iter_mut().zip(&self.proj) {
-                *x *= p;
-            }
+        }
+        w.fuse.apply(
+            &self.attended,
+            FEAT,
+            &mut self.proj,
+            FEAT,
+            n,
+            &mut self.work,
+        );
+        for (x, p) in self.x[..n * FEAT].iter_mut().zip(&self.proj) {
+            *x *= p;
         }
 
         for (j, blk) in w.blocks.iter().enumerate() {
-            for i in 0..BANDS {
-                let xi = &mut self.x[i * FEAT..(i + 1) * FEAT];
-                layer_norm(xi, &blk.time_g, &blk.time_b, 1e-5, &mut self.normed[..FEAT]);
-                let st = (j * BANDS + i) * HIDDEN..(j * BANDS + i + 1) * HIDDEN;
-                blk.time.step(
-                    &self.normed[..FEAT],
-                    &mut self.h[st.clone()],
-                    &mut self.c[st.clone()],
-                    &mut self.s,
+            for v in 0..n {
+                let at = v * FEAT..(v + 1) * FEAT;
+                layer_norm(
+                    &self.x[at.clone()],
+                    &blk.time_g,
+                    &blk.time_b,
+                    1e-5,
+                    &mut self.normed[at],
                 );
-                blk.time_proj
-                    .apply(&self.h[st], &mut self.proj, &mut self.s.work);
-                ops::vadd(xi, &self.proj);
             }
-            // Group norm over the whole frame, then a BiLSTM across the bands.
-            let (mean, var) = mean_var(&self.x);
-            let d = (var + 1e-5).sqrt();
-            for (k, (n, &v)) in self.normed.iter_mut().zip(&self.x).enumerate() {
-                *n = (v - mean) / d * blk.band_g[k % FEAT] + blk.band_b[k % FEAT];
-            }
-            self.hb.fill(0.0);
-            self.cb.fill(0.0);
-            for i in 0..BANDS {
-                blk.forward.step(
-                    &self.normed[i * FEAT..(i + 1) * FEAT],
-                    &mut self.hb,
-                    &mut self.cb,
-                    &mut self.s,
+            blk.time.ih.apply(
+                &self.normed,
+                FEAT,
+                &mut self.gates,
+                GATES,
+                n,
+                &mut self.work,
+            );
+            let st = j * BANDS * HIDDEN..(j + 1) * BANDS * HIDDEN;
+            for t in 0..k {
+                blk.time.hh.apply(
+                    &self.h[st.clone()],
+                    HIDDEN,
+                    &mut self.recurrent,
+                    GATES,
+                    BANDS,
+                    &mut self.work,
                 );
-                self.forward[i * HIDDEN..(i + 1) * HIDDEN].copy_from_slice(&self.hb);
-            }
-            self.hb.fill(0.0);
-            self.cb.fill(0.0);
-            for i in (0..BANDS).rev() {
-                blk.backward.step(
-                    &self.normed[i * FEAT..(i + 1) * FEAT],
-                    &mut self.hb,
-                    &mut self.cb,
-                    &mut self.s,
+                for i in 0..BANDS {
+                    let v = t * BANDS + i;
+                    let at = st.start + i * HIDDEN..st.start + (i + 1) * HIDDEN;
+                    cell(
+                        &self.gates[v * GATES..],
+                        &self.recurrent[i * GATES..],
+                        &mut self.h[at.clone()],
+                        &mut self.c[at],
+                    );
+                }
+                blk.time_proj.apply(
+                    &self.h[st.clone()],
+                    HIDDEN,
+                    &mut self.proj,
+                    FEAT,
+                    BANDS,
+                    &mut self.work,
                 );
-                self.backward[i * HIDDEN..(i + 1) * HIDDEN].copy_from_slice(&self.hb);
+                let x = &mut self.x[t * BANDS * FEAT..(t + 1) * BANDS * FEAT];
+                ops::vadd(x, &self.proj[..BANDS * FEAT]);
             }
-            for i in 0..BANDS {
-                self.both[..HIDDEN].copy_from_slice(&self.forward[i * HIDDEN..(i + 1) * HIDDEN]);
-                self.both[HIDDEN..].copy_from_slice(&self.backward[i * HIDDEN..(i + 1) * HIDDEN]);
-                blk.band_proj
-                    .apply(&self.both, &mut self.proj, &mut self.s.work);
-                ops::vadd(&mut self.x[i * FEAT..(i + 1) * FEAT], &self.proj);
+
+            // Group norm over each whole frame, then a BiLSTM across the bands.
+            for t in 0..k {
+                let at = t * BANDS * FEAT..(t + 1) * BANDS * FEAT;
+                let (mean, var) = mean_var(&self.x[at.clone()]);
+                let d = (var + 1e-5).sqrt();
+                for (e, (o, &v)) in self.normed[at.clone()]
+                    .iter_mut()
+                    .zip(&self.x[at])
+                    .enumerate()
+                {
+                    *o = (v - mean) / d * blk.band_g[e % FEAT] + blk.band_b[e % FEAT];
+                }
             }
+            for (dir, lstm) in [&blk.forward, &blk.backward].into_iter().enumerate() {
+                lstm.ih.apply(
+                    &self.normed,
+                    FEAT,
+                    &mut self.gates,
+                    GATES,
+                    n,
+                    &mut self.work,
+                );
+                self.hb.fill(0.0);
+                self.cb.fill(0.0);
+                for step in 0..BANDS {
+                    let i = if dir == 0 { step } else { BANDS - 1 - step };
+                    lstm.hh.apply(
+                        &self.hb,
+                        HIDDEN,
+                        &mut self.recurrent,
+                        GATES,
+                        k,
+                        &mut self.work,
+                    );
+                    for t in 0..k {
+                        let v = t * BANDS + i;
+                        let at = t * HIDDEN..(t + 1) * HIDDEN;
+                        cell(
+                            &self.gates[v * GATES..],
+                            &self.recurrent[t * GATES..],
+                            &mut self.hb[at.clone()],
+                            &mut self.cb[at.clone()],
+                        );
+                        let o = v * 2 * HIDDEN + dir * HIDDEN;
+                        self.both[o..o + HIDDEN].copy_from_slice(&self.hb[at]);
+                    }
+                }
+            }
+            blk.band_proj.apply(
+                &self.both,
+                2 * HIDDEN,
+                &mut self.proj,
+                FEAT,
+                n,
+                &mut self.work,
+            );
+            ops::vadd(&mut self.x[..n * FEAT], &self.proj[..n * FEAT]);
         }
 
         // Complex mask per band: magnitude part times a sigmoid gate, applied to the mixture.
+        const MASK: usize = 4 * MAX_BAND;
         for (i, band) in w.bands.iter().enumerate() {
             let (s, bw) = (band.start, band.width);
-            layer_norm(
-                &self.x[i * FEAT..(i + 1) * FEAT],
-                &band.mask_g,
-                &band.mask_b,
-                f32::EPSILON,
-                &mut self.normed[..FEAT],
+            for t in 0..k {
+                let v = t * BANDS + i;
+                layer_norm(
+                    &self.x[v * FEAT..(v + 1) * FEAT],
+                    &band.mask_g,
+                    &band.mask_b,
+                    f32::EPSILON,
+                    &mut self.normed[t * FEAT..(t + 1) * FEAT],
+                );
+            }
+            band.mask1.apply(
+                &self.normed,
+                FEAT,
+                &mut self.hidden,
+                MASK_HIDDEN,
+                k,
+                &mut self.work,
             );
-            band.mask1
-                .apply(&self.normed, &mut self.hidden, &mut self.s.work);
-            self.hidden.iter_mut().for_each(|v| *v = tanh(*v));
-            band.mask2
-                .apply(&self.hidden, &mut self.hidden2, &mut self.s.work);
-            self.hidden2.iter_mut().for_each(|v| *v = tanh(*v));
-            band.mask3
-                .apply(&self.hidden2, &mut self.mask, &mut self.s.work);
-            for k in 0..bw {
-                let m_re = self.mask[k] * sigmoid(self.mask[2 * bw + k]);
-                let m_im = self.mask[bw + k] * sigmoid(self.mask[3 * bw + k]);
-                let (sr, si) = (self.re[s + k], self.im[s + k]);
-                self.spec[s + k] = Complex::new(sr * m_re - si * m_im, sr * m_im + si * m_re);
+            tanh_all(&mut self.hidden[..k * MASK_HIDDEN]);
+            band.mask2.apply(
+                &self.hidden,
+                MASK_HIDDEN,
+                &mut self.hidden2,
+                MASK_HIDDEN,
+                k,
+                &mut self.work,
+            );
+            tanh_all(&mut self.hidden2[..k * MASK_HIDDEN]);
+            band.mask3.apply(
+                &self.hidden2,
+                MASK_HIDDEN,
+                &mut self.mask,
+                MASK,
+                k,
+                &mut self.work,
+            );
+            for t in 0..k {
+                let m = &self.mask[t * MASK..(t + 1) * MASK];
+                for b in 0..bw {
+                    let m_re = m[b] * sigmoid(m[2 * bw + b]);
+                    let m_im = m[bw + b] * sigmoid(m[3 * bw + b]);
+                    let f = t * N_FREQ + s + b;
+                    let (sr, si) = (self.re[f], self.im[f]);
+                    self.spec[f] = Complex::new(sr * m_re - si * m_im, sr * m_im + si * m_re);
+                }
             }
         }
 
-        // The inverse real FFT ignores the imaginary parts of DC and Nyquist.
-        self.spec[0].im = 0.0;
-        self.spec[N_FREQ - 1].im = 0.0;
-        fft.inverse
-            .process_with_scratch(&mut self.spec, out, &mut self.ifft_scratch)
-            .expect("FFT sizes match");
-        for n in 0..N_FFT {
-            out[n] = out[n] / N_FFT as f32 * model.hann[n];
+        for t in 0..k {
+            let spec = &mut self.spec[t * N_FREQ..(t + 1) * N_FREQ];
+            // The inverse real FFT ignores the imaginary parts of DC and Nyquist.
+            spec[0].im = 0.0;
+            spec[N_FREQ - 1].im = 0.0;
+            let out = &mut out[t * N_FFT..(t + 1) * N_FFT];
+            fft.inverse
+                .process_with_scratch(spec, out, &mut self.ifft_scratch)
+                .expect("FFT sizes match");
+            for i in 0..N_FFT {
+                out[i] = out[i] / N_FFT as f32 * model.hann[i];
+            }
         }
     }
 
-    /// The mixture spectrum re-expressed by attention over the voice sample's
-    /// frames, scaled to the mixture's projection on it.
-    fn tf_map(&mut self) {
+    /// The mixture spectrum of frame `t` re-expressed by attention over the voice
+    /// sample's frames, scaled to the mixture's projection on it. The loops run
+    /// along the contiguous axis and keep the scalar sums' order and bits.
+    #[target_feature(enable = "avx2,fma")]
+    fn tf_map(&mut self, t: usize) {
         let voice = self.voice;
         let norm = self
             .mag
@@ -448,18 +645,23 @@ impl<'a> Separator<'a> {
             }
         }
         softmax(scores);
-        for f in 0..N_FREQ {
-            let row = &voice.spec[f * SAMPLE_FRAMES..(f + 1) * SAMPLE_FRAMES];
-            let sum: f32 = scores
-                .iter()
-                .zip(row)
-                .map(|(&p, &e)| p * f32::from(e))
-                .sum();
-            self.tf[f] = sum * voice.spec_scale[f];
+        let tf = &mut self.tf[t * N_FREQ..(t + 1) * N_FREQ];
+        // `-0.0` is where `Iterator::sum` starts.
+        tf.fill(-0.0);
+        for (s, &p) in scores.iter().enumerate() {
+            for (o, &e) in tf
+                .iter_mut()
+                .zip(&voice.spec_t[s * N_FREQ..(s + 1) * N_FREQ])
+            {
+                *o += p * f32::from(e);
+            }
         }
-        let n = self.tf.iter().map(|v| v * v).sum::<f32>().sqrt();
-        self.tf.iter_mut().for_each(|v| *v /= n);
-        let dot: f32 = self.mag.iter().zip(&self.tf).map(|(m, t)| m * t).sum();
-        self.tf.iter_mut().for_each(|v| *v *= dot);
+        for (o, &scale) in tf.iter_mut().zip(&voice.spec_scale) {
+            *o *= scale;
+        }
+        let n = tf.iter().map(|v| v * v).sum::<f32>().sqrt();
+        tf.iter_mut().for_each(|v| *v /= n);
+        let dot: f32 = self.mag.iter().zip(tf.iter()).map(|(m, t)| m * t).sum();
+        tf.iter_mut().for_each(|v| *v *= dot);
     }
 }
