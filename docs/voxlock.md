@@ -194,16 +194,29 @@ DeepFilterNet3, then leaves VoxLock only the speech to work on, anyone's, and
 its pauses pass at full bandwidth. That needs the denoiser to leave the pauses
 quiet: alone, VoxLock hears room noise above the level and separates
 throughout, which also lowers that noise. VoxLock's detector adds no delay, as
-it hears only chunks already in; a denoiser's voice gate adds its look-ahead
-and quiets the pauses. DeepFilterNet3 delays 40 ms without its gate and 66 ms
-with it (DeepFilterNet3-LL 20 and 66, DPDFNet 60 and 66), and VoxLock adds 36. The level needs no detector: a frame's window
+it hears only chunks already in. The level needs no detector: a frame's window
 holds a hop three hops before the frame's output does, so the first sample of
 any audible onset already comes out separated, and so does the last before
 silence. The detector bridges the quieter moments inside speech; each hop
 follows its decision after the chunk before the hop's own, so the output does
-not depend on the block size. When the separator starts again, its state starts
-from zero, three frames back, the frames whose overlap-add its first output
-completes.
+not depend on the block size. When the separator starts again, it first runs
+the three frames back, the frames whose overlap-add its first output completes,
+with the state it had before the pause: started from zero, it would take a
+while to hold the voice again and let other voices through meanwhile.
+
+A denoiser's voice gate quiets its pauses but adds its look-ahead: DeepFilterNet3
+delays 40 ms without its gate and 66 ms with it (DeepFilterNet3-LL 20 and 66,
+DPDFNet 60 and 66), and VoxLock adds 36. VoxLock can run that gate itself, on the
+microphone, with the look-ahead the denoiser's delay and its own already give:
+turn the denoiser's gate off, connect the microphone to `Raw` as well, set `Raw
+lead` to the denoiser's delay without its gate (DeepFilterNet3 1919 samples,
+DeepFilterNet3-LL 959, DPDFNet 2880) and `Voice gate depth` above 0. The gate is
+the denoiser's (`silero_vad::VoiceGate`), with the same detector and
+sensitivity. Its gain applies to the output, and a frame is separated while the
+gate is open anywhere over the microphone samples its window stands for, or
+while its window reaches -60 dBFS after the gain the gate applies; VoxLock's own
+detector then only enrolls. Whether `Raw` gates, the lead and the detector are
+read at the first run.
 
 | Port | Direction | Meaning |
 |---|---|---|
@@ -212,6 +225,11 @@ completes.
 | 3 `Processing fault` | control out | 1 after a panic or a non-finite output: silence until the next `activate` |
 | 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through |
 | 5 `Speech gate` | control in | 1 (default): the separator rests while no one speaks; 0: it also works on the pauses, where alone it lowers the noise |
+| 6 `Raw` | audio in | the microphone before the denoiser, for the voice gate; may stay unconnected |
+| 7 `Raw lead (samples)` | control in | how far `Input` lags `Raw`: the denoiser's delay without its gate |
+| 8 `Voice gate depth (dB)` | control in | 0 (default): no gate; above 0, the gate on `Raw` and how far it lowers the pauses |
+| 9 `Voice detector (0 Silero, 1 FireRedVAD)` | control in | the gate's detector |
+| 10 `Voice sensitivity (1 sensitive, 3 normal, 5 strict)` | control in | the gate's sensitivity, 3 by default |
 
 PipeWire 1.6 shows a filter-chain's input controls in the node's `Props` and
 not its output controls, so an application cannot read `Isolating`; the saved
@@ -236,6 +254,29 @@ filter.graph = {
 }
 ```
 
+After DeepFilterNet3, with the gate on `Raw` (a `copy` node feeds the microphone
+to both):
+
+```text
+filter.graph = {
+    nodes = [
+        { type = builtin name = mic label = copy }
+        { type = ladspa name = dfn plugin = /usr/lib/ladspa/libdfn3_ladspa.so
+          label = deep_filter_net3_rs_mono control = { "Voice gate depth (dB)" = 0 } }
+        { type = ladspa name = vox plugin = /usr/lib/ladspa/libvoxlock.so
+          label = voxlock_native
+          control = { "Raw lead (samples)" = 1919 "Voice gate depth (dB)" = 40 } }
+    ]
+    links = [
+        { output = "mic:Out" input = "dfn:Audio In" }
+        { output = "mic:Out" input = "vox:Raw" }
+        { output = "dfn:Audio Out" input = "vox:Input" }
+    ]
+    inputs = [ "mic:In" ]
+    outputs = [ "vox:Output" ]
+}
+```
+
 Under `applyplugin` the plugin takes 23 s of CPU per minute of audio on an i5
 P-core. In a PipeWire filter-chain on the 5700U, with a 2048-sample quantum, it
 keeps the audio thread busy 39–46% of each cycle, 70–85% on one thread, for 7%
@@ -249,9 +290,22 @@ speech, on the i5:
 | Chain | Delay | CPU |
 |---|---|---|
 | VoxLock alone | 36 ms | 415 s |
-| DeepFilterNet3 with its voice gate, VoxLock | 102 ms | 39 s, 11 s of it DeepFilterNet3's |
+| DeepFilterNet3 with its voice gate, VoxLock | 102 ms | 34 s, 11 s of it DeepFilterNet3's |
+| DeepFilterNet3 without, VoxLock gating on `Raw` | 76 ms | 33 s, 9 s DeepFilterNet3's |
 | DeepFilterNet3 without, VoxLock | 76 ms | 75 s, 10 s DeepFilterNet3's |
 | DPDFNet without, VoxLock | 96 ms | 81 s, 40 s DPDFNet's |
+
+Gating on `Raw`, the chain's output is the one with DeepFilterNet3's gate 26 ms
+earlier, to 29 dB over that recording, and its pauses sit at -93 dB against -93.
+Over a minute of a call that speaks for 38 s, it separates 4% more hops than the
+chain with DeepFilterNet3's gate, for 3% more CPU on the 5700U: the gate stays
+open over every microphone sample a frame's window stands for. In the stretches
+of 10 Krisp recordings where only another person speaks, it leaves -83.7 dB of
+them against -81.9, and the primary speaker comes out at 38.6 dB against 37.0
+from the separator run throughout. A faint voice near the threshold can tip
+either gate on the hop grid alone: shifting that call by 360 samples closes
+DeepFilterNet3's own gate over its last 16 s and sends 30% fewer hops to the
+separator.
 
 Without its gate, DeepFilterNet3 leaves 3.7% of the noise's hops above -60
 dBFS, and each wakes the separator for its frames and their warm-up. Over the
@@ -267,24 +321,6 @@ Silero's threshold, leaves -71.6 dB against -87.2.
 `model.safetensors` (`reference.py`, 127 dB against ORT f32) and the scorer
 (`fidelity.py`). They need `numpy` on OpenBLAS (netlib's reference BLAS is
 too slow), `onnxruntime`, `soundfile` and the `voxlock` Python package.
-
-CPU over a 10 min 39 s recording of 10 minutes of room noise and then 34 s of
-speech, on the i5:
-
-| Chain | Delay | CPU |
-|---|---|---|
-| VoxLock alone | 36 ms | 415 s |
-| DeepFilterNet3 with its voice gate, VoxLock | 102 ms | 39 s, 11 s of it DeepFilterNet3's |
-| DeepFilterNet3 without, VoxLock | 76 ms | 75 s, 10 s DeepFilterNet3's |
-| DPDFNet without, VoxLock | 96 ms | 81 s, 40 s DPDFNet's |
-
-Without its gate, DeepFilterNet3 leaves 3.7% of the noise's hops above -60
-dBFS, and each wakes the separator for its frames and their warm-up. Over the
-pauses the output is the denoiser's, sample for sample, but where the separator
-woke. In the stretches of 10 Krisp recordings where only another person speaks,
-DPDFNet then VoxLock leaves -80.7 dB of them on average with the gate, and -79.8
-without; the worst recording, whose distant voice stays below the level and
-Silero's threshold, leaves -71.6 dB against -87.2.
 
 ```sh
 fidelity.py --snapshot ~/.cache/huggingface/hub/models--arbazsiddiqui--voxlock/snapshots/<rev> \

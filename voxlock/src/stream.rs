@@ -3,8 +3,8 @@
 //! complete, up to [`MAX_FRAMES`] per call, and overlap-add with the gain of
 //! [`isolate`](crate::isolate). Without a voice the input passes through with
 //! the same delay, and the separator does not run; when one returns mid-stream,
-//! the separator starts afresh three frames back, the frames whose overlap-add
-//! the next output completes.
+//! the separator runs again from three frames back, the frames whose overlap-add
+//! the next output completes, with the state it had before the pause.
 
 use crate::{GAIN, HOP, MAX_FRAMES, Model, N_FFT, Separator, Voice};
 
@@ -17,12 +17,17 @@ const HISTORY: usize = N_FFT - HOP;
 const WARMUP: usize = N_FFT / HOP - 1;
 /// Input kept before the next hop: one window's history for each warm-up frame too.
 const KEEP: usize = HISTORY + WARMUP * HOP;
-/// A hop of this mean square or more (-60 dBFS) is audible after a denoiser:
-/// a voice it leaves, a distant one included; what it leaves of noise is
-/// quieter.
-const LOUD: f32 = 1e-6;
 /// The output queue: its prefill and what one batch adds.
 const QUEUE: usize = HOP - 1 + MAX_FRAMES * HOP;
+
+/// Which frames the stream separates, given a voice.
+#[derive(Clone, Copy)]
+pub enum Separate {
+    Always,
+    /// Those with a hop of this mean square or more in their window, which shows
+    /// it three hops before the frame's output does.
+    Loud(f32),
+}
 
 pub struct Stream {
     sep: Separator,
@@ -83,14 +88,13 @@ impl Stream {
     }
 
     /// `y[i]` is the separated input from [`DELAY`] samples before `x[i]`, or that
-    /// input itself; `separated[i]` says which. Frames are separated with a voice,
-    /// and either `open` or a loud hop in their window. All three slices have the
-    /// same length.
+    /// input itself; `separated[i]` says which. All three slices have the same
+    /// length.
     pub fn process(
         &mut self,
         model: &Model,
         voice: Option<&Voice>,
-        open: bool,
+        which: Separate,
         x: &[f32],
         y: &mut [f32],
         separated: &mut [bool],
@@ -104,7 +108,7 @@ impl Stream {
             self.input.extend_from_slice(&x[done..done + take]);
             let k = (self.input.len() - KEEP) / HOP;
             if k > 0 {
-                self.run(model, voice, open, k);
+                self.run(model, voice, which, k);
             }
             for (o, s) in y[done..done + take]
                 .iter_mut()
@@ -124,21 +128,27 @@ impl Stream {
         self.separating
     }
 
-    /// Runs the `k` complete hops in `input` and queues their output: a frame
-    /// is separated when there is a voice and `open` is set or any hop of its
-    /// window is loud, which a frame's window shows three hops before its output.
-    fn run(&mut self, model: &Model, voice: Option<&Voice>, open: bool, k: usize) {
+    /// Runs the `k` complete hops in `input` and queues their output.
+    fn run(&mut self, model: &Model, voice: Option<&Voice>, which: Separate, k: usize) {
         let wav = &self.input[WARMUP * HOP..KEEP + k * HOP];
+        let floor = match which {
+            Separate::Loud(floor) => floor,
+            _ => f32::INFINITY,
+        };
         let loud: [bool; MAX_FRAMES + WARMUP] = std::array::from_fn(|j| {
             j < k + WARMUP
                 && wav[j * HOP..(j + 1) * HOP]
                     .iter()
                     .map(|v| v * v)
                     .sum::<f32>()
-                    >= LOUD * HOP as f32
+                    >= floor * HOP as f32
         });
         let on: [bool; MAX_FRAMES] = std::array::from_fn(|t| {
-            voice.is_some() && (open || loud[t..t + WARMUP + 1].contains(&true))
+            voice.is_some()
+                && match which {
+                    Separate::Always => true,
+                    Separate::Loud(_) => loud[t..t + WARMUP + 1].contains(&true),
+                }
         });
         let mut t = 0;
         while t < k {
@@ -153,11 +163,12 @@ impl Stream {
         self.input.drain(..k * HOP);
     }
 
-    /// Separates frames `a..b`, starting the separator afresh three frames back
-    /// if the frame before passed through.
+    /// Separates frames `a..b`, running the three frames before them first if the
+    /// frame before passed through. The separator keeps its state across the
+    /// pause: started from zero, it would take a while to hold the voice again and
+    /// let others through meanwhile.
     fn separate(&mut self, model: &Model, voice: &Voice, a: usize, b: usize) {
         if !self.separating {
-            self.sep.reset();
             self.ola.fill(0.0);
             if !(self.fresh && a == 0) {
                 // Frame `a - WARMUP` starts at `input[a·HOP..]`.
@@ -253,7 +264,7 @@ mod tests {
                 .zip(y.chunks_mut(block))
                 .zip(sep.chunks_mut(block))
             {
-                stream.process(&model, Some(&voice), true, xs, ys, ss);
+                stream.process(&model, Some(&voice), Separate::Always, xs, ys, ss);
             }
             assert!(sep[..HOP - 1].iter().all(|&s| !s) && sep[HOP - 1..].iter().all(|&s| s));
             assert_eq!(&y[DELAY..], &want[..], "block {block}");
@@ -273,13 +284,13 @@ mod tests {
         stream.process(
             &model,
             None,
-            true,
+            Separate::Always,
             &x[..start],
             &mut y[..start],
             &mut sep[..start],
         );
         let (xs, ys, ss) = (&x[start..], &mut y[start..], &mut sep[start..]);
-        stream.process(&model, Some(&voice), true, xs, ys, ss);
+        stream.process(&model, Some(&voice), Separate::Always, xs, ys, ss);
         // Frame f runs on `padded[f·HOP..][..N_FFT]` once input hop f is in, and
         // completes output position `f·HOP` of `padded`, which leaves the queue as
         // output `f·HOP + HOP - 1`: the first separated output is `start + HOP - 1`.
@@ -320,13 +331,55 @@ mod tests {
                 .zip(y.chunks_mut(block))
                 .zip(sep.chunks_mut(block))
             {
-                stream.process(&model, Some(&voice), false, xs, ys, ss);
+                stream.process(&model, Some(&voice), Separate::Loud(1e-6), xs, ys, ss);
             }
             assert!(
                 sep[onset + DELAY..end + DELAY].iter().all(|&s| s),
                 "block {block}"
             );
             assert!(!sep[DELAY] && !sep[x.len() - 1], "block {block}");
+        }
+    }
+
+    // Separating, pausing and separating again gives what one separator running
+    // through the pause gives, from the hop after it on: its state carries over,
+    // and the three frames before the hop warm the overlap-add up.
+    #[test]
+    fn keeps_its_state_across_a_rest() {
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let x = synthetic_speech(16_000);
+        let (rest, back) = (40 * HOP, 70 * HOP);
+        let mut stream = Stream::new(&model);
+        let (mut y, mut sep) = (vec![0.0; x.len()], vec![false; x.len()]);
+        for (r, voice) in [
+            (0..rest, Some(&voice)),
+            (rest..back, None),
+            (back..x.len(), Some(&voice)),
+        ] {
+            stream.process(
+                &model,
+                voice,
+                Separate::Always,
+                &x[r.clone()],
+                &mut y[r.clone()],
+                &mut sep[r],
+            );
+        }
+        let mut padded = vec![0.0; HISTORY];
+        padded.extend_from_slice(&x);
+        let mut sep = Separator::new(&model);
+        let (mut sum, mut out) = (vec![0.0f32; padded.len()], vec![0.0; N_FFT]);
+        let last = (padded.len() - N_FFT) / HOP;
+        for f in (0..rest / HOP).chain(back / HOP - WARMUP..=last) {
+            sep.frames(&model, &voice, &padded[f * HOP..f * HOP + N_FFT], &mut out);
+            if f >= back / HOP - WARMUP {
+                add(&mut sum[f * HOP..], &out);
+            }
+        }
+        for i in back + HOP - 1..x.len() {
+            let p = i - (HOP - 1);
+            assert_eq!(y[i], sum[p] / stream.env[p % HOP] * GAIN, "sample {i}");
         }
     }
 
@@ -341,7 +394,7 @@ mod tests {
             .zip(y.chunks_mut(300))
             .zip(sep.chunks_mut(300))
         {
-            stream.process(&model, None, true, xs, ys, ss);
+            stream.process(&model, None, Separate::Always, xs, ys, ss);
         }
         assert!(sep.iter().all(|&s| !s));
         assert!(y[..DELAY].iter().all(|&v| v == 0.0));
