@@ -7,11 +7,16 @@
 
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
 use crate::linear::{Linear, Work};
-use crate::math::{layer_norm, mean_var, sigmoid, softmax, tanh_all};
+use crate::math::{layer_norm, sigmoid, softmax, tanh_all};
 use crate::tensors::Tensors;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Frames per call of [`Separator::frames`].
 pub const MAX_FRAMES: usize = 6;
@@ -273,35 +278,23 @@ fn attend(q: &[f32], voice: &Voice, head: usize, scores: &mut [f32], out: &mut [
     }
 }
 
-/// The state and buffers of one stream through the separator. It borrows no
-/// model or voice, so the voice can arrive after the stream starts.
-pub struct Separator {
-    /// Time-LSTM state, `[block][band][hidden]`.
-    h: Vec<f32>,
-    c: Vec<f32>,
+/// Bands each of the two threads takes.
+const HALF: usize = BANDS / 2;
+
+/// The scratch buffers of one thread.
+struct Half {
     work: Work,
     signal: Vec<f32>,
-    /// Mixture, then masked, spectrum of each frame, `[frame][frequency]`.
-    spec: Vec<Complex<f32>>,
     fft_scratch: Vec<Complex<f32>>,
     ifft_scratch: Vec<Complex<f32>>,
-    /// `[frame][frequency]`.
-    re: Vec<f32>,
-    im: Vec<f32>,
-    tf: Vec<f32>,
     mag: Vec<f32>,
     scores: Vec<f32>,
     band_in: Vec<f32>,
-    /// Band features, `[frame][band][128]`; each buffer below is indexed by the
-    /// same vector, `frame · BANDS + band`.
-    x: Vec<f32>,
     normed: Vec<f32>,
     query: Vec<f32>,
     attended: Vec<f32>,
     proj: Vec<f32>,
     gates: Vec<f32>,
-    /// Both directions of the band BiLSTM.
-    both: Vec<f32>,
     /// Recurrent products of the bands of one frame, or of the frames of one band.
     recurrent: Vec<f32>,
     /// Band BiLSTM state, `[frame][hidden]`.
@@ -313,36 +306,217 @@ pub struct Separator {
     mask: Vec<f32>,
 }
 
-impl Separator {
-    pub fn new(model: &Model) -> Self {
-        let state = BLOCKS * BANDS * HIDDEN;
+impl Half {
+    fn new(model: &Model) -> Self {
         Self {
-            h: vec![0.0; state],
-            c: vec![0.0; state],
             work: Work::new(VECTORS),
             signal: vec![0.0; N_FFT],
-            spec: vec![Complex::default(); MAX_FRAMES * N_FREQ],
             fft_scratch: model.fft.forward.make_scratch_vec(),
             ifft_scratch: model.fft.inverse.make_scratch_vec(),
-            re: vec![0.0; MAX_FRAMES * N_FREQ],
-            im: vec![0.0; MAX_FRAMES * N_FREQ],
-            tf: vec![0.0; MAX_FRAMES * N_FREQ],
             mag: vec![0.0; N_FREQ],
             scores: vec![0.0; SAMPLE_FRAMES.max(SPK_FRAMES)],
             band_in: vec![0.0; 3 * MAX_BAND],
-            x: vec![0.0; VECTORS * FEAT],
             normed: vec![0.0; VECTORS * FEAT],
             query: vec![0.0; VECTORS * FEAT],
             attended: vec![0.0; VECTORS * FEAT],
             proj: vec![0.0; VECTORS * FEAT],
             gates: vec![0.0; VECTORS * GATES],
-            both: vec![0.0; VECTORS * 2 * HIDDEN],
             recurrent: vec![0.0; BANDS.max(MAX_FRAMES) * GATES],
             hb: vec![0.0; MAX_FRAMES * HIDDEN],
             cb: vec![0.0; MAX_FRAMES * HIDDEN],
             hidden: vec![0.0; MAX_FRAMES * MASK_HIDDEN],
             hidden2: vec![0.0; MAX_FRAMES * MASK_HIDDEN],
             mask: vec![0.0; MAX_FRAMES * 4 * MAX_BAND],
+        }
+    }
+}
+
+/// A buffer both threads use during one call. A part one task writes, no other
+/// task of its phase reads or writes.
+#[derive(Clone, Copy)]
+struct Plane<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Plane<T> {
+    fn new(v: &mut [T]) -> Self {
+        Self {
+            ptr: v.as_mut_ptr(),
+            len: v.len(),
+        }
+    }
+
+    /// # Safety
+    /// No other task of this phase touches `r`.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn part(&self, r: std::ops::Range<usize>) -> &mut [T] {
+        assert!(r.start <= r.end && r.end <= self.len);
+        // SAFETY: in bounds by the assert; exclusive by the caller's contract.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(r.start), r.len()) }
+    }
+
+    /// # Safety
+    /// No task of this phase writes any of it.
+    unsafe fn all(&self) -> &[T] {
+        // SAFETY: the whole buffer; shared by the caller's contract.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+/// One call of [`Separator::frames`], on the calling thread's stack until the
+/// worker reports `done`.
+struct Job<'a> {
+    model: &'a Model,
+    voice: &'a Voice,
+    wav: &'a [f32],
+    k: usize,
+    out: Plane<f32>,
+    /// Band features, `[band][frame][128]`: vector `v = band · k + frame`, the
+    /// index of every per-vector buffer.
+    x: Plane<f32>,
+    /// `[frame][frequency]`.
+    spec: Plane<Complex<f32>>,
+    re: Plane<f32>,
+    im: Plane<f32>,
+    tf: Plane<f32>,
+    /// Both directions of the band BiLSTM, `[vector][direction][hidden]`.
+    both: Plane<f32>,
+    /// Time-LSTM state, `[band][block][hidden]`.
+    h: Plane<f32>,
+    c: Plane<f32>,
+    /// Tasks taken and tasks finished in each phase.
+    claimed: [AtomicUsize; PHASES],
+    finished: [AtomicUsize; PHASES],
+    /// Counts finished tasks of every phase, the word a waiting thread sleeps on.
+    progress: AtomicU32,
+    sleepers: AtomicU32,
+    failed: AtomicBool,
+    done: AtomicBool,
+}
+
+/// How long a thread spins for the other's task before it sleeps: a real-time
+/// caller that only spins would keep a preempted worker off its CPU.
+const SPIN: Duration = Duration::from_micros(50);
+
+impl Job<'_> {
+    /// Returns once phase `p`'s `tasks` have all finished.
+    fn wait(&self, p: usize, tasks: usize) {
+        let start = Instant::now();
+        loop {
+            let seen = self.progress.load(Ordering::Acquire);
+            if self.finished[p].load(Ordering::Acquire) >= tasks {
+                return;
+            }
+            assert!(
+                !self.failed.load(Ordering::Acquire),
+                "the other separator thread failed"
+            );
+            if start.elapsed() < SPIN {
+                std::hint::spin_loop();
+                continue;
+            }
+            self.sleepers.fetch_add(1, Ordering::AcqRel);
+            if self.finished[p].load(Ordering::Acquire) < tasks {
+                futex_wait(&self.progress, seen);
+            }
+            self.sleepers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Sleeps while `word` holds `seen`, at most a millisecond, so a missed wake or
+/// a failure flag costs no more.
+fn futex_wait(word: &AtomicU32, seen: u32) {
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    // SAFETY: `word` is a live, aligned u32 and `timeout` a valid timespec; the
+    // kernel only reads them. Any return, a wake, a timeout or a changed word,
+    // sends the caller back to its checks.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+            seen,
+            &raw const timeout,
+        );
+    }
+}
+
+fn futex_wake(word: &AtomicU32) {
+    // SAFETY: `word` is a live, aligned u32.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            i32::MAX,
+        );
+    }
+}
+
+// SAFETY: the planes point into buffers the `Separator` owns for the whole call,
+// and the threads split them as `Plane` documents; the rest is shared reads.
+unsafe impl Send for Job<'_> {}
+// SAFETY: as above.
+unsafe impl Sync for Job<'_> {}
+
+/// The second thread's side: it waits parked for a job.
+struct Mailbox {
+    job: AtomicPtr<Job<'static>>,
+    stop: AtomicBool,
+}
+
+/// The state and buffers of one stream through the separator, and a second
+/// thread that takes the tasks of each call it reaches first. It borrows no model or voice, so the
+/// voice can arrive after the stream starts.
+pub struct Separator {
+    half: Half,
+    x: Vec<f32>,
+    spec: Vec<Complex<f32>>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    tf: Vec<f32>,
+    both: Vec<f32>,
+    h: Vec<f32>,
+    c: Vec<f32>,
+    mailbox: Arc<Mailbox>,
+    worker: Option<JoinHandle<()>>,
+    /// Whether the worker runs at the caller's scheduling priority yet.
+    prioritized: bool,
+    placement: Placement,
+}
+
+impl Separator {
+    pub fn new(model: &Model) -> Self {
+        let state = BLOCKS * BANDS * HIDDEN;
+        let mailbox = Arc::new(Mailbox {
+            job: AtomicPtr::new(std::ptr::null_mut()),
+            stop: AtomicBool::new(false),
+        });
+        let mut other = Half::new(model);
+        let mb = Arc::clone(&mailbox);
+        let worker = std::thread::Builder::new()
+            .name("voxlock".into())
+            .spawn(move || serve(&mb, &mut other))
+            .expect("spawn the separator thread");
+        Self {
+            half: Half::new(model),
+            x: vec![0.0; VECTORS * FEAT],
+            spec: vec![Complex::default(); MAX_FRAMES * N_FREQ],
+            re: vec![0.0; MAX_FRAMES * N_FREQ],
+            im: vec![0.0; MAX_FRAMES * N_FREQ],
+            tf: vec![0.0; MAX_FRAMES * N_FREQ],
+            both: vec![0.0; VECTORS * 2 * HIDDEN],
+            h: vec![0.0; state],
+            c: vec![0.0; state],
+            mailbox,
+            worker: Some(worker),
+            prioritized: false,
+            placement: Placement::new(),
         }
     }
 
@@ -362,307 +536,694 @@ impl Separator {
                 && out.len() == k * N_FFT
                 && wav.len() == (k - 1) * HOP + N_FFT
         );
+        if let Some(worker) = &self.worker
+            && !self.prioritized
+        {
+            share_priority(worker);
+            self.prioritized = true;
+        }
+        let job = Job {
+            model,
+            voice,
+            wav,
+            k,
+            out: Plane::new(out),
+            x: Plane::new(&mut self.x),
+            spec: Plane::new(&mut self.spec),
+            re: Plane::new(&mut self.re),
+            im: Plane::new(&mut self.im),
+            tf: Plane::new(&mut self.tf),
+            both: Plane::new(&mut self.both),
+            h: Plane::new(&mut self.h),
+            c: Plane::new(&mut self.c),
+            claimed: std::array::from_fn(|_| AtomicUsize::new(0)),
+            finished: std::array::from_fn(|_| AtomicUsize::new(0)),
+            progress: AtomicU32::new(0),
+            sleepers: AtomicU32::new(0),
+            failed: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        };
+        let shared = std::ptr::from_ref(&job).cast_mut().cast::<Job<'static>>();
+        let worker = self.worker.as_ref().filter(|w| self.placement.place(w));
+        if let Some(worker) = worker {
+            self.mailbox.job.store(shared, Ordering::Release);
+            worker.thread().unpark();
+        }
+        let half = &mut self.half;
         // SAFETY: a `Model` exists, and `Model::load` refuses CPUs without AVX2
         // and FMA.
-        unsafe { self.run(model, voice, k, wav, out) }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    fn run(&mut self, model: &Model, voice: &Voice, k: usize, wav: &[f32], out: &mut [f32]) {
-        let _denormals = ops::DenormalGuard::new();
-        let w = &model.sep;
-        let fft = &model.fft;
-        let n = k * BANDS;
-
-        for t in 0..k {
-            let wav = &wav[t * HOP..t * HOP + N_FFT];
-            for i in 0..N_FFT {
-                self.signal[i] = wav[i] * model.hann[i];
-            }
-            let spec = &mut self.spec[t * N_FREQ..(t + 1) * N_FREQ];
-            fft.forward
-                .process_with_scratch(&mut self.signal, spec, &mut self.fft_scratch)
-                .expect("FFT sizes match");
-            for f in 0..N_FREQ {
-                let c = spec[f];
-                (self.re[t * N_FREQ + f], self.im[t * N_FREQ + f]) = (c.re, c.im);
-                self.mag[f] = (c.re * c.re + c.im * c.im).sqrt();
-            }
-            self.tf_map(voice, t);
+        let ran = catch_unwind(AssertUnwindSafe(|| unsafe { work(half, &job) }));
+        if ran.is_err() {
+            job.failed.store(true, Ordering::Release);
         }
-
-        // Band features, then cross-attention to the speaker per band.
-        for (i, band) in w.bands.iter().enumerate() {
-            let (s, bw) = (band.start, band.width);
-            for t in 0..k {
-                let at = t * N_FREQ + s;
-                let v = &mut self.band_in[..3 * bw];
-                v[..bw].copy_from_slice(&self.re[at..at + bw]);
-                v[bw..2 * bw].copy_from_slice(&self.im[at..at + bw]);
-                v[2 * bw..].copy_from_slice(&self.tf[at..at + bw]);
-                layer_norm(
-                    v,
-                    &band.norm_g,
-                    &band.norm_b,
-                    f32::EPSILON,
-                    &mut self.normed[t * 3 * bw..(t + 1) * 3 * bw],
-                );
-            }
-            band.input.apply(
-                &self.normed,
-                3 * bw,
-                &mut self.x[i * FEAT..],
-                BANDS * FEAT,
-                k,
-                &mut self.work,
-            );
-        }
-        w.query
-            .apply(&self.x, FEAT, &mut self.query, FEAT, n, &mut self.work);
-        // Frames inside bands, so each band's keys and values stay in cache.
-        for v in (0..BANDS).flat_map(|i| (0..k).map(move |t| t * BANDS + i)) {
-            for h in 0..HEADS {
-                let head = (v % BANDS) * HEADS + h;
-                let at = v * FEAT + h * DH..v * FEAT + (h + 1) * DH;
-                attend(
-                    &self.query[at.clone()],
-                    voice,
-                    head,
-                    &mut self.scores,
-                    &mut self.attended[at],
-                );
+        // A worker that has not taken the job never will; one that has drops its
+        // reference before it sets `done`, and `job` must outlive that.
+        if worker.is_some()
+            && self
+                .mailbox
+                .job
+                .compare_exchange(
+                    shared,
+                    std::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            // The worker sets `done` right after its last task, unless it was
+            // preempted in between; then sleeping lets it run on this CPU.
+            let start = Instant::now();
+            while !job.done.load(Ordering::Acquire) {
+                if start.elapsed() < SPIN {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
             }
         }
-        w.fuse.apply(
-            &self.attended,
-            FEAT,
-            &mut self.proj,
-            FEAT,
-            n,
-            &mut self.work,
+        if let Err(e) = ran {
+            std::panic::resume_unwind(e);
+        }
+        assert!(
+            !job.failed.load(Ordering::Acquire),
+            "the separator thread failed"
         );
-        for (x, p) in self.x[..n * FEAT].iter_mut().zip(&self.proj) {
-            *x *= p;
+    }
+}
+
+impl Drop for Separator {
+    fn drop(&mut self) {
+        if let Some(w) = self.worker.take() {
+            self.mailbox.stop.store(true, Ordering::Release);
+            w.thread().unpark();
+            let _ = w.join();
         }
+    }
+}
 
-        for (j, blk) in w.blocks.iter().enumerate() {
-            for v in 0..n {
-                let at = v * FEAT..(v + 1) * FEAT;
-                layer_norm(
-                    &self.x[at.clone()],
-                    &blk.time_g,
-                    &blk.time_b,
-                    1e-5,
-                    &mut self.normed[at],
-                );
-            }
-            blk.time.ih.apply(
-                &self.normed,
-                FEAT,
-                &mut self.gates,
-                GATES,
-                n,
-                &mut self.work,
-            );
-            let st = j * BANDS * HIDDEN..(j + 1) * BANDS * HIDDEN;
-            for t in 0..k {
-                blk.time.hh.apply(
-                    &self.h[st.clone()],
-                    HIDDEN,
-                    &mut self.recurrent,
-                    GATES,
-                    BANDS,
-                    &mut self.work,
-                );
-                for i in 0..BANDS {
-                    let v = t * BANDS + i;
-                    let at = st.start + i * HIDDEN..st.start + (i + 1) * HIDDEN;
-                    cell(
-                        &self.gates[v * GATES..],
-                        &self.recurrent[i * GATES..],
-                        &mut self.h[at.clone()],
-                        &mut self.c[at],
-                    );
-                }
-                blk.time_proj.apply(
-                    &self.h[st.clone()],
-                    HIDDEN,
-                    &mut self.proj,
-                    FEAT,
-                    BANDS,
-                    &mut self.work,
-                );
-                let x = &mut self.x[t * BANDS * FEAT..(t + 1) * BANDS * FEAT];
-                ops::vadd(x, &self.proj[..BANDS * FEAT]);
-            }
+/// Where the worker may run while the caller is on each CPU: the CPUs this
+/// process may use, less the caller's core and its SMT siblings, which share
+/// the multiplier the products wait on.
+struct Placement {
+    /// By CPU; `None` where no other core is left.
+    away: Vec<Option<libc::cpu_set_t>>,
+    /// The caller's CPU the worker's affinity was last set for.
+    last: Option<usize>,
+}
 
-            // Group norm over each whole frame, then a BiLSTM across the bands.
-            for t in 0..k {
-                let at = t * BANDS * FEAT..(t + 1) * BANDS * FEAT;
-                let (mean, var) = mean_var(&self.x[at.clone()]);
-                let d = (var + 1e-5).sqrt();
-                for (e, (o, &v)) in self.normed[at.clone()]
-                    .iter_mut()
-                    .zip(&self.x[at])
-                    .enumerate()
-                {
-                    *o = (v - mean) / d * blk.band_g[e % FEAT] + blk.band_b[e % FEAT];
-                }
-            }
-            for (dir, lstm) in [&blk.forward, &blk.backward].into_iter().enumerate() {
-                lstm.ih.apply(
-                    &self.normed,
-                    FEAT,
-                    &mut self.gates,
-                    GATES,
-                    n,
-                    &mut self.work,
-                );
-                self.hb.fill(0.0);
-                self.cb.fill(0.0);
-                for step in 0..BANDS {
-                    let i = if dir == 0 { step } else { BANDS - 1 - step };
-                    lstm.hh.apply(
-                        &self.hb,
-                        HIDDEN,
-                        &mut self.recurrent,
-                        GATES,
-                        k,
-                        &mut self.work,
-                    );
-                    for t in 0..k {
-                        let v = t * BANDS + i;
-                        let at = t * HIDDEN..(t + 1) * HIDDEN;
-                        cell(
-                            &self.gates[v * GATES..],
-                            &self.recurrent[t * GATES..],
-                            &mut self.hb[at.clone()],
-                            &mut self.cb[at.clone()],
-                        );
-                        let o = v * 2 * HIDDEN + dir * HIDDEN;
-                        self.both[o..o + HIDDEN].copy_from_slice(&self.hb[at]);
-                    }
-                }
-            }
-            blk.band_proj.apply(
-                &self.both,
-                2 * HIDDEN,
-                &mut self.proj,
-                FEAT,
-                n,
-                &mut self.work,
-            );
-            ops::vadd(&mut self.x[..n * FEAT], &self.proj[..n * FEAT]);
+impl Placement {
+    fn new() -> Self {
+        // SAFETY: zero is an empty `cpu_set_t`, and the call fills `allowed`.
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: `allowed` is a valid, writable `cpu_set_t` of `size` bytes.
+        if unsafe { libc::sched_getaffinity(0, size, &mut allowed) } != 0 {
+            return Self {
+                away: Vec::new(),
+                last: None,
+            };
         }
+        let cpus = 8 * size;
+        let away = (0..cpus)
+            .map(|cpu| {
+                // SAFETY: `cpu` is below the set's `cpus` bits.
+                if !unsafe { libc::CPU_ISSET(cpu, &allowed) } {
+                    return None;
+                }
+                let mut set = allowed;
+                for s in siblings(cpu).into_iter().filter(|&s| s < cpus) {
+                    // SAFETY: `s` is below the set's `cpus` bits.
+                    unsafe { libc::CPU_CLR(s, &mut set) };
+                }
+                // SAFETY: `set` is a valid `cpu_set_t`.
+                (unsafe { libc::CPU_COUNT(&set) } > 0).then_some(set)
+            })
+            .collect();
+        Self { away, last: None }
+    }
 
-        // Complex mask per band: magnitude part times a sigmoid gate, applied to the mixture.
-        const MASK: usize = 4 * MAX_BAND;
-        for (i, band) in w.bands.iter().enumerate() {
-            let (s, bw) = (band.start, band.width);
-            for t in 0..k {
-                let v = t * BANDS + i;
-                layer_norm(
-                    &self.x[v * FEAT..(v + 1) * FEAT],
-                    &band.mask_g,
-                    &band.mask_b,
-                    f32::EPSILON,
-                    &mut self.normed[t * FEAT..(t + 1) * FEAT],
+    /// Keeps the worker off the caller's core; false when no other core is left,
+    /// and the caller runs the call alone.
+    fn place(&mut self, worker: &JoinHandle<()>) -> bool {
+        use std::os::unix::thread::JoinHandleExt;
+        // SAFETY: no preconditions; it reads the CPU from the vDSO.
+        let Ok(cpu) = usize::try_from(unsafe { libc::sched_getcpu() }) else {
+            return true;
+        };
+        let Some(Some(set)) = self.away.get(cpu) else {
+            return self.away.is_empty();
+        };
+        if self.last != Some(cpu) {
+            // SAFETY: the worker's handle is live while its `JoinHandle` exists,
+            // and `set` is a valid `cpu_set_t` of the size passed.
+            unsafe {
+                libc::pthread_setaffinity_np(
+                    worker.as_pthread_t(),
+                    std::mem::size_of::<libc::cpu_set_t>(),
+                    set,
                 );
             }
-            band.mask1.apply(
-                &self.normed,
-                FEAT,
-                &mut self.hidden,
-                MASK_HIDDEN,
-                k,
-                &mut self.work,
+            self.last = Some(cpu);
+        }
+        true
+    }
+}
+
+/// `cpu` and its SMT siblings, from sysfs; `cpu` alone if that is unreadable.
+fn siblings(cpu: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let list = std::fs::read_to_string(path).unwrap_or_default();
+    let mut out = Vec::new();
+    for part in list.trim().split(',') {
+        let mut ends = part.splitn(2, '-').map(|v| v.parse::<usize>());
+        match (ends.next(), ends.next()) {
+            (Some(Ok(a)), None) => out.push(a),
+            (Some(Ok(a)), Some(Ok(b))) if a <= b => out.extend(a..=b),
+            _ => {}
+        }
+    }
+    if !out.contains(&cpu) {
+        out.push(cpu);
+    }
+    out
+}
+
+/// The worker's loop: parked until a job or the stop flag arrives.
+fn serve(mb: &Mailbox, half: &mut Half) {
+    loop {
+        let job = mb.job.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if job.is_null() {
+            if mb.stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::park();
+            continue;
+        }
+        // SAFETY: `frames` keeps the job alive until `done` is set below.
+        let job = unsafe { &*job };
+        // SAFETY: a job exists only after `Model::load` checked AVX2 and FMA.
+        if catch_unwind(AssertUnwindSafe(|| unsafe { work(half, job) })).is_err() {
+            job.failed.store(true, Ordering::Release);
+        }
+        job.done.store(true, Ordering::Release);
+    }
+}
+
+/// Runs the worker at the calling thread's real-time policy and priority, which
+/// the audio thread of a host has, where the process may set it: the caller
+/// waits for any task the worker has taken.
+fn share_priority(worker: &JoinHandle<()>) {
+    use std::os::unix::thread::JoinHandleExt;
+    let mut policy = 0;
+    // SAFETY: plain value types; zero is a valid `sched_param`.
+    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+    // SAFETY: `pthread_self` is the live calling thread and the out-parameters
+    // are valid; the worker's handle is live while `JoinHandle` exists.
+    unsafe {
+        if libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) == 0
+            && policy != libc::SCHED_OTHER
+        {
+            libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param);
+        }
+    }
+}
+
+/// Phases of a call: the spectra, the band front end with the first time LSTM,
+/// then per block the BiLSTM directions and the band projection with the next
+/// block's time LSTM, or the masker after the last, and the inverse STFT.
+const PHASES: usize = 2 * BLOCKS + 3;
+
+/// Runs every phase of `job`, taking whatever tasks the other thread has not
+/// taken: without it, this thread does them all. Tasks of one phase write
+/// disjoint parts of the planes, and a phase starts once every task of the one
+/// before has finished.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn work(me: &mut Half, job: &Job) {
+    let _denormals = ops::DenormalGuard::new();
+    let k = job.k;
+    for p in 0..PHASES {
+        let tasks = if p == 0 || p == PHASES - 1 { k } else { 2 };
+        loop {
+            assert!(
+                !job.failed.load(Ordering::Acquire),
+                "the other separator thread failed"
             );
-            tanh_all(&mut self.hidden[..k * MASK_HIDDEN]);
-            band.mask2.apply(
-                &self.hidden,
-                MASK_HIDDEN,
-                &mut self.hidden2,
-                MASK_HIDDEN,
-                k,
-                &mut self.work,
-            );
-            tanh_all(&mut self.hidden2[..k * MASK_HIDDEN]);
-            band.mask3.apply(
-                &self.hidden2,
-                MASK_HIDDEN,
-                &mut self.mask,
-                MASK,
-                k,
-                &mut self.work,
-            );
-            for t in 0..k {
-                let m = &self.mask[t * MASK..(t + 1) * MASK];
-                for b in 0..bw {
-                    let m_re = m[b] * sigmoid(m[2 * bw + b]);
-                    let m_im = m[bw + b] * sigmoid(m[3 * bw + b]);
-                    let f = t * N_FREQ + s + b;
-                    let (sr, si) = (self.re[f], self.im[f]);
-                    self.spec[f] = Complex::new(sr * m_re - si * m_im, sr * m_im + si * m_re);
-                }
+            let task = job.claimed[p].fetch_add(1, Ordering::AcqRel);
+            if task >= tasks {
+                break;
+            }
+            // SAFETY: phase `p` gives task `task` to this thread alone.
+            unsafe { run_task(me, job, p, task) };
+            job.finished[p].fetch_add(1, Ordering::AcqRel);
+            job.progress.fetch_add(1, Ordering::AcqRel);
+            if job.sleepers.load(Ordering::Acquire) > 0 {
+                futex_wake(&job.progress);
             }
         }
+        job.wait(p, tasks);
+    }
+}
 
-        for t in 0..k {
-            let spec = &mut self.spec[t * N_FREQ..(t + 1) * N_FREQ];
-            // The inverse real FFT ignores the imaginary parts of DC and Nyquist.
-            spec[0].im = 0.0;
-            spec[N_FREQ - 1].im = 0.0;
-            let out = &mut out[t * N_FFT..(t + 1) * N_FFT];
-            fft.inverse
-                .process_with_scratch(spec, out, &mut self.ifft_scratch)
-                .expect("FFT sizes match");
-            for i in 0..N_FFT {
-                out[i] = out[i] / N_FFT as f32 * model.hann[i];
+/// Task `task` of phase `p`: frame `task` in the first and last phases, else band
+/// half or BiLSTM direction `task`.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA, and no other thread may run the same task
+/// or a task of another phase meanwhile.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn run_task(me: &mut Half, job: &Job, p: usize, task: usize) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match p {
+            0 => spectrum(me, job, task),
+            1 => {
+                front(me, job, task);
+                time_lstm(me, job, task, 0);
+            }
+            p if p == PHASES - 1 => synthesis(me, job, task),
+            p if p % 2 == 0 => band_lstm(me, job, task, p / 2 - 1),
+            p => {
+                let j = p / 2 - 1;
+                band_proj(me, job, task, j);
+                if j + 1 < BLOCKS {
+                    time_lstm(me, job, task, j + 1);
+                } else {
+                    masker(me, job, task);
+                }
             }
         }
     }
+}
 
-    /// The mixture spectrum of frame `t` re-expressed by attention over the voice
-    /// sample's frames, scaled to the mixture's projection on it. The loops run
-    /// along the contiguous axis and keep the scalar sums' order and bits.
-    #[target_feature(enable = "avx2,fma")]
-    fn tf_map(&mut self, voice: &Voice, t: usize) {
-        let norm = self
-            .mag
-            .iter()
-            .map(|m| m * m)
+/// The vectors of band half `h`, `[band][frame]`.
+fn half_vectors(h: usize, k: usize) -> std::ops::Range<usize> {
+    h * HALF * k..(h + 1) * HALF * k
+}
+
+/// The STFT of frame `t` and its time-frequency map.
+///
+/// # Safety
+/// As [`run_task`]: frame `t` of the spectra is this task's.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn spectrum(me: &mut Half, job: &Job, t: usize) {
+    let model = job.model;
+    let wav = &job.wav[t * HOP..t * HOP + N_FFT];
+    for i in 0..N_FFT {
+        me.signal[i] = wav[i] * model.hann[i];
+    }
+    let row = t * N_FREQ..(t + 1) * N_FREQ;
+    // SAFETY: frame `t` is this task's.
+    let (spec, re, im, tf) = unsafe {
+        (
+            job.spec.part(row.clone()),
+            job.re.part(row.clone()),
+            job.im.part(row.clone()),
+            job.tf.part(row),
+        )
+    };
+    model
+        .fft
+        .forward
+        .process_with_scratch(&mut me.signal, spec, &mut me.fft_scratch)
+        .expect("FFT sizes match");
+    for f in 0..N_FREQ {
+        let c = spec[f];
+        (re[f], im[f]) = (c.re, c.im);
+        me.mag[f] = (c.re * c.re + c.im * c.im).sqrt();
+    }
+    tf_map(me, job.voice, tf);
+}
+
+/// Band features of half `h`, then cross-attention to the speaker per band.
+///
+/// # Safety
+/// As [`run_task`]: the vectors of half `h` are this task's.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn front(me: &mut Half, job: &Job, h: usize) {
+    let (w, k) = (&job.model.sep, job.k);
+    let mine = half_vectors(h, k);
+    // SAFETY: no task writes the spectra in this phase.
+    let (re, im, tf) = unsafe { (job.re.all(), job.im.all(), job.tf.all()) };
+    // SAFETY: the vectors of half `h` are this task's.
+    let x = unsafe { job.x.part(mine.start * FEAT..mine.end * FEAT) };
+    for b in 0..HALF {
+        let band = &w.bands[h * HALF + b];
+        let (s, bw) = (band.start, band.width);
+        for t in 0..k {
+            let at = t * N_FREQ + s;
+            let v = &mut me.band_in[..3 * bw];
+            v[..bw].copy_from_slice(&re[at..at + bw]);
+            v[bw..2 * bw].copy_from_slice(&im[at..at + bw]);
+            v[2 * bw..].copy_from_slice(&tf[at..at + bw]);
+            layer_norm(
+                v,
+                &band.norm_g,
+                &band.norm_b,
+                f32::EPSILON,
+                &mut me.normed[t * 3 * bw..(t + 1) * 3 * bw],
+            );
+        }
+        band.input.apply(
+            &me.normed,
+            3 * bw,
+            &mut x[b * k * FEAT..],
+            FEAT,
+            k,
+            &mut me.work,
+        );
+    }
+    let m = HALF * k;
+    w.query.apply(x, FEAT, &mut me.query, FEAT, m, &mut me.work);
+    for v in 0..m {
+        let i = h * HALF + v / k;
+        for hd in 0..HEADS {
+            let at = v * FEAT + hd * DH..v * FEAT + (hd + 1) * DH;
+            attend(
+                &me.query[at.clone()],
+                job.voice,
+                i * HEADS + hd,
+                &mut me.scores,
+                &mut me.attended[at],
+            );
+        }
+    }
+    w.fuse
+        .apply(&me.attended, FEAT, &mut me.proj, FEAT, m, &mut me.work);
+    for (x, p) in x.iter_mut().zip(&me.proj[..m * FEAT]) {
+        *x *= p;
+    }
+}
+
+/// Block `j`'s time LSTM over the bands of half `h`, every frame in turn.
+///
+/// # Safety
+/// As [`run_task`]: the vectors and time-LSTM state of half `h` are this task's.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn time_lstm(me: &mut Half, job: &Job, h: usize, j: usize) {
+    let (blk, k) = (&job.model.sep.blocks[j], job.k);
+    let mine = half_vectors(h, k);
+    let m = HALF * k;
+    // SAFETY: half `h` is this task's.
+    let (x, hs, cs) = unsafe {
+        let r = h * HALF * BLOCKS * HIDDEN..(h + 1) * HALF * BLOCKS * HIDDEN;
+        (
+            job.x.part(mine.start * FEAT..mine.end * FEAT),
+            job.h.part(r.clone()),
+            job.c.part(r),
+        )
+    };
+    for v in 0..m {
+        let at = v * FEAT..(v + 1) * FEAT;
+        layer_norm(
+            &x[at.clone()],
+            &blk.time_g,
+            &blk.time_b,
+            1e-5,
+            &mut me.normed[at],
+        );
+    }
+    blk.time
+        .ih
+        .apply(&me.normed, FEAT, &mut me.gates, GATES, m, &mut me.work);
+    let state = j * HIDDEN;
+    for t in 0..k {
+        blk.time.hh.apply(
+            &hs[state..],
+            BLOCKS * HIDDEN,
+            &mut me.recurrent,
+            GATES,
+            HALF,
+            &mut me.work,
+        );
+        for b in 0..HALF {
+            let at = b * BLOCKS * HIDDEN + state..b * BLOCKS * HIDDEN + state + HIDDEN;
+            cell(
+                &me.gates[(b * k + t) * GATES..],
+                &me.recurrent[b * GATES..],
+                &mut hs[at.clone()],
+                &mut cs[at],
+            );
+        }
+        blk.time_proj.apply(
+            &hs[state..],
+            BLOCKS * HIDDEN,
+            &mut me.proj,
+            FEAT,
+            HALF,
+            &mut me.work,
+        );
+        for b in 0..HALF {
+            let v = b * k + t;
+            ops::vadd(
+                &mut x[v * FEAT..(v + 1) * FEAT],
+                &me.proj[b * FEAT..(b + 1) * FEAT],
+            );
+        }
+    }
+}
+
+/// Block `j`'s group norm over each whole frame, then direction `d` of its BiLSTM
+/// across the bands.
+///
+/// # Safety
+/// As [`run_task`]: direction `d` of `both` is this task's, and `x` is only read
+/// in this phase.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn band_lstm(me: &mut Half, job: &Job, d: usize, j: usize) {
+    let (blk, k) = (&job.model.sep.blocks[j], job.k);
+    let n = k * BANDS;
+    // SAFETY: no task writes `x` in this phase.
+    let all = unsafe { job.x.all() };
+    for t in 0..k {
+        let frame = |i: usize| &all[(i * k + t) * FEAT..(i * k + t + 1) * FEAT];
+        let count = (BANDS * FEAT) as f32;
+        let mean = (0..BANDS).flat_map(frame).sum::<f32>() / count;
+        let var = (0..BANDS)
+            .flat_map(frame)
+            .map(|&v| (v - mean) * (v - mean))
             .sum::<f32>()
-            .sqrt()
-            .max(1e-12);
-        let scores = &mut self.scores[..SAMPLE_FRAMES];
-        scores.fill(0.0);
-        for f in 0..N_FREQ {
-            let a = self.mag[f] / norm * voice.spec_scale[f];
-            for (s, &e) in scores
-                .iter_mut()
-                .zip(&voice.spec[f * SAMPLE_FRAMES..(f + 1) * SAMPLE_FRAMES])
-            {
-                *s += a * f32::from(e);
+            / count;
+        let sd = (var + 1e-5).sqrt();
+        for i in 0..BANDS {
+            let v = i * k + t;
+            for e in 0..FEAT {
+                me.normed[v * FEAT + e] =
+                    (all[v * FEAT + e] - mean) / sd * blk.band_g[e] + blk.band_b[e];
             }
         }
-        softmax(scores);
-        let tf = &mut self.tf[t * N_FREQ..(t + 1) * N_FREQ];
-        // `-0.0` is where `Iterator::sum` starts.
-        tf.fill(-0.0);
-        for (s, &p) in scores.iter().enumerate() {
-            for (o, &e) in tf
-                .iter_mut()
-                .zip(&voice.spec_t[s * N_FREQ..(s + 1) * N_FREQ])
-            {
-                *o += p * f32::from(e);
+    }
+    let lstm = if d == 0 { &blk.forward } else { &blk.backward };
+    lstm.ih
+        .apply(&me.normed, FEAT, &mut me.gates, GATES, n, &mut me.work);
+    me.hb.fill(0.0);
+    me.cb.fill(0.0);
+    for step in 0..BANDS {
+        let i = if d == 0 { step } else { BANDS - 1 - step };
+        lstm.hh
+            .apply(&me.hb, HIDDEN, &mut me.recurrent, GATES, k, &mut me.work);
+        for t in 0..k {
+            let v = i * k + t;
+            let at = t * HIDDEN..(t + 1) * HIDDEN;
+            cell(
+                &me.gates[v * GATES..],
+                &me.recurrent[t * GATES..],
+                &mut me.hb[at.clone()],
+                &mut me.cb[at.clone()],
+            );
+            let o = v * 2 * HIDDEN + d * HIDDEN;
+            // SAFETY: direction `d` of every vector is this task's.
+            unsafe { job.both.part(o..o + HIDDEN) }.copy_from_slice(&me.hb[at]);
+        }
+    }
+}
+
+/// Block `j`'s band projection, added to the vectors of half `h`.
+///
+/// # Safety
+/// As [`run_task`]: the vectors of half `h` are this task's, and `both` is only
+/// read in this phase.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn band_proj(me: &mut Half, job: &Job, h: usize, j: usize) {
+    let mine = half_vectors(h, job.k);
+    let m = mine.len();
+    // SAFETY: no task writes `both` in this phase.
+    let both = unsafe { job.both.all() };
+    // SAFETY: the vectors of half `h` are this task's.
+    let x = unsafe { job.x.part(mine.start * FEAT..mine.end * FEAT) };
+    job.model.sep.blocks[j].band_proj.apply(
+        &both[mine.start * 2 * HIDDEN..],
+        2 * HIDDEN,
+        &mut me.proj,
+        FEAT,
+        m,
+        &mut me.work,
+    );
+    ops::vadd(x, &me.proj[..m * FEAT]);
+}
+
+/// The complex mask of each band of half `h`, a magnitude part times a sigmoid
+/// gate, applied to the mixture.
+///
+/// # Safety
+/// As [`run_task`]: the vectors of half `h` and the frequencies of its bands are
+/// this task's.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn masker(me: &mut Half, job: &Job, h: usize) {
+    const MASK: usize = 4 * MAX_BAND;
+    let (w, k) = (&job.model.sep, job.k);
+    let mine = half_vectors(h, k);
+    // SAFETY: the vectors of half `h` are this task's.
+    let x = unsafe { job.x.part(mine.start * FEAT..mine.end * FEAT) };
+    // SAFETY: only the first phase writes the real and imaginary parts.
+    let (re, im) = unsafe { (job.re.all(), job.im.all()) };
+    for b in 0..HALF {
+        let band = &w.bands[h * HALF + b];
+        let (s, bw) = (band.start, band.width);
+        for t in 0..k {
+            let v = b * k + t;
+            layer_norm(
+                &x[v * FEAT..(v + 1) * FEAT],
+                &band.mask_g,
+                &band.mask_b,
+                f32::EPSILON,
+                &mut me.normed[t * FEAT..(t + 1) * FEAT],
+            );
+        }
+        band.mask1.apply(
+            &me.normed,
+            FEAT,
+            &mut me.hidden,
+            MASK_HIDDEN,
+            k,
+            &mut me.work,
+        );
+        tanh_all(&mut me.hidden[..k * MASK_HIDDEN]);
+        band.mask2.apply(
+            &me.hidden,
+            MASK_HIDDEN,
+            &mut me.hidden2,
+            MASK_HIDDEN,
+            k,
+            &mut me.work,
+        );
+        tanh_all(&mut me.hidden2[..k * MASK_HIDDEN]);
+        band.mask3.apply(
+            &me.hidden2,
+            MASK_HIDDEN,
+            &mut me.mask,
+            MASK,
+            k,
+            &mut me.work,
+        );
+        for t in 0..k {
+            let m = &me.mask[t * MASK..(t + 1) * MASK];
+            let at = t * N_FREQ + s;
+            // SAFETY: the frequencies of this task's bands are its own.
+            let spec = unsafe { job.spec.part(at..at + bw) };
+            for b in 0..bw {
+                let m_re = m[b] * sigmoid(m[2 * bw + b]);
+                let m_im = m[bw + b] * sigmoid(m[3 * bw + b]);
+                let (sr, si) = (re[at + b], im[at + b]);
+                spec[b] = Complex::new(sr * m_re - si * m_im, sr * m_im + si * m_re);
             }
         }
-        for (o, &scale) in tf.iter_mut().zip(&voice.spec_scale) {
-            *o *= scale;
+    }
+}
+
+/// The inverse STFT of frame `t`, windowed.
+///
+/// # Safety
+/// As [`run_task`]: frame `t` of the spectra and the output is this task's.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn synthesis(me: &mut Half, job: &Job, t: usize) {
+    let model = job.model;
+    // SAFETY: frame `t` is this task's.
+    let (spec, out) = unsafe {
+        (
+            job.spec.part(t * N_FREQ..(t + 1) * N_FREQ),
+            job.out.part(t * N_FFT..(t + 1) * N_FFT),
+        )
+    };
+    // The inverse real FFT ignores the imaginary parts of DC and Nyquist.
+    spec[0].im = 0.0;
+    spec[N_FREQ - 1].im = 0.0;
+    model
+        .fft
+        .inverse
+        .process_with_scratch(spec, out, &mut me.ifft_scratch)
+        .expect("FFT sizes match");
+    for i in 0..N_FFT {
+        out[i] = out[i] / N_FFT as f32 * model.hann[i];
+    }
+}
+
+/// The mixture spectrum of one frame, `me.mag`, re-expressed by attention over
+/// the voice sample's frames into `tf`, scaled to the mixture's projection on it.
+/// The loops run along the contiguous axis and keep the scalar sums' order and
+/// bits.
+#[target_feature(enable = "avx2,fma")]
+fn tf_map(me: &mut Half, voice: &Voice, tf: &mut [f32]) {
+    let norm = me.mag.iter().map(|m| m * m).sum::<f32>().sqrt().max(1e-12);
+    let scores = &mut me.scores[..SAMPLE_FRAMES];
+    scores.fill(0.0);
+    for f in 0..N_FREQ {
+        let a = me.mag[f] / norm * voice.spec_scale[f];
+        for (s, &e) in scores
+            .iter_mut()
+            .zip(&voice.spec[f * SAMPLE_FRAMES..(f + 1) * SAMPLE_FRAMES])
+        {
+            *s += a * f32::from(e);
         }
-        let n = tf.iter().map(|v| v * v).sum::<f32>().sqrt();
-        tf.iter_mut().for_each(|v| *v /= n);
-        let dot: f32 = self.mag.iter().zip(tf.iter()).map(|(m, t)| m * t).sum();
-        tf.iter_mut().for_each(|v| *v *= dot);
+    }
+    softmax(scores);
+    // `-0.0` is where `Iterator::sum` starts.
+    tf.fill(-0.0);
+    for (s, &p) in scores.iter().enumerate() {
+        for (o, &e) in tf
+            .iter_mut()
+            .zip(&voice.spec_t[s * N_FREQ..(s + 1) * N_FREQ])
+        {
+            *o += p * f32::from(e);
+        }
+    }
+    for (o, &scale) in tf.iter_mut().zip(&voice.spec_scale) {
+        *o *= scale;
+    }
+    let n = tf.iter().map(|v| v * v).sum::<f32>().sqrt();
+    tf.iter_mut().for_each(|v| *v /= n);
+    let dot: f32 = me.mag.iter().zip(tf.iter()).map(|(m, t)| m * t).sum();
+    tf.iter_mut().for_each(|v| *v *= dot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{synthetic_model, synthetic_speech};
+
+    // Every task a worker never takes, the caller runs, with the same bits.
+    #[test]
+    fn runs_alone_without_its_worker() {
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let wav = synthetic_speech(20 * HOP + N_FFT);
+        let mut pair = Separator::new(&model);
+        let mut alone = Separator::new(&model);
+        drop(alone.worker.take().map(|w| {
+            alone.mailbox.stop.store(true, Ordering::Release);
+            w.thread().unpark();
+            w.join()
+        }));
+        for k in [1, 3, MAX_FRAMES] {
+            let (mut a, mut b) = (vec![0.0; k * N_FFT], vec![0.0; k * N_FFT]);
+            for at in (0..=20 - k).step_by(k) {
+                let wav = &wav[at * HOP..at * HOP + (k - 1) * HOP + N_FFT];
+                pair.frames(&model, &voice, wav, &mut a);
+                alone.frames(&model, &voice, wav, &mut b);
+                assert_eq!(a, b, "{k} frames at {at}");
+            }
+        }
     }
 }

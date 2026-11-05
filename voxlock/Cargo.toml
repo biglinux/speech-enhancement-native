@@ -11,6 +11,7 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+libc = "0.2"
 ops = { path = "../ops" }
 realfft = "3.5"
 serde_json = "1"

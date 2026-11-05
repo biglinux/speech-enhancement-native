@@ -121,10 +121,26 @@ ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
 
 The frames of one call share each weight load: every layer except the time
 LSTM's recurrence takes all bands of all frames as one batch
-(`ops::matmul_w8a16`, `ops::matmul_w8a8`), and the time LSTM the 32 bands of
-each frame. The integer sums are exact, so the number of frames per call does
-not change the output. The LSTM gates, softmax and masker `tanh` run 8 lanes
-wide on the polynomial `exp`.
+(`ops::matmul_w8a16`, `ops::matmul_w8a8`), and the time LSTM 16 bands of each
+frame. The integer sums are exact, so the number of frames per call does not
+change the output. The LSTM gates, softmax and masker `tanh` run 8 lanes wide
+on the polynomial `exp`.
+
+Each `Separator` keeps a second thread. A call runs in 15 phases, each split
+into two tasks (a half of the bands, or a direction of the band BiLSTM) or one
+per frame, and either thread takes the next task of the current phase. The
+worker sleeps between calls; a task it does not reach in time, the caller runs,
+so without it the call still completes, with the same bits. A thread waiting
+for the other's task spins for 50 µs and then sleeps on a futex, since a
+real-time caller that only spun would keep a preempted worker off its CPU. The
+worker may run on any CPU the process may use except the caller's core and its
+SMT siblings, which share the multiplier the products wait on; the affinity
+follows the caller's CPU, read at each call, and with no other core left the
+caller runs every task. The worker takes the caller's real-time policy where
+the process may set it; under PipeWire, whose rtkit grant covers its own audio
+thread only, it keeps the normal one. On two physical cores a call takes 54% of
+the wall time of one thread on the i5 and on the 5700U, for 4–5% more CPU;
+confined to one core it costs what one thread does.
 
 On the first 60 s of the 30 recordings, the engine on plain AVX2 matches the
 numpy reference of the same numerics to 94.6 dB mean and 71.4 dB minimum
@@ -188,9 +204,10 @@ filter.graph = {
 
 Under `applyplugin` the plugin takes 23 s of CPU per minute of audio on an i5
 P-core. In a PipeWire filter-chain on the 5700U, with a 2048-sample quantum, it
-is busy 70–85% of each cycle, and its output matches the plugin run offline on
-the input the filter received to 38–44 dB, the difference the recurrent state
-leaves from starting at another sample.
+keeps the audio thread busy 39–46% of each cycle, 70–85% on one thread, for 7%
+more CPU, and its output matches the plugin run offline on the input the filter
+received to 38–44 dB, the difference the recurrent state leaves from starting
+at another sample.
 
 ## Tools
 
