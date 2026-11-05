@@ -177,7 +177,14 @@ more.
 
 ## Plugin
 
-`libvoxlock.so` is a LADSPA plugin, label `voxlock_native`, for 48 kHz mono.
+`libvoxlock.so` holds three LADSPA plugins for 48 kHz mono:
+
+| Label | Inputs | Voice |
+|---|---|---|
+| `voxlock_native` | `Input` | the saved one, else the first speaker heard, saved |
+| `voxlock_native_raw` | `Input`, `Raw` | as `voxlock_native`, with the voice gate on `Raw` below |
+| `voxlock_native_media` | `Input` | the first speaker heard, kept in the process and never saved |
+
 Build it with `cargo build --profile release-unwind -p voxlock`: unwinding lets
 it catch a panic at the C ABI and report a failed `instantiate`, as DPDFNet
 does, and costs it nothing measurable. It resamples to 16 kHz, streams through
@@ -209,7 +216,8 @@ A denoiser's voice gate quiets its pauses but adds its look-ahead: DeepFilterNet
 delays 40 ms without its gate and 66 ms with it (DeepFilterNet3-LL 20 and 66,
 DPDFNet 60 and 66), and VoxLock adds 36. VoxLock can run that gate itself, on the
 microphone, with the look-ahead the denoiser's delay and its own already give:
-turn the denoiser's gate off, connect the microphone to `Raw` as well, set `Raw
+turn the denoiser's gate off, use `voxlock_native_raw` with the microphone on
+`Raw` as well, set `Raw
 lead` to the denoiser's delay without its gate (DeepFilterNet3 1919 samples,
 DeepFilterNet3-LL 959, DPDFNet 2880) and `Voice gate depth` above 0. The gate is
 the denoiser's (`silero_vad::VoiceGate`), with the same detector and
@@ -226,7 +234,7 @@ read at the first run.
 | 3 `Processing fault` | control out | 1 after a panic or a non-finite output: silence until the next `activate` |
 | 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through |
 | 5 `Speech gate` | control in | 1 (default): the separator rests while no one speaks; 0: it also works on the pauses, where alone it lowers the noise |
-| 6 `Raw` | audio in | the microphone before the denoiser, for the voice gate; may stay unconnected |
+| 6 `Raw` | audio in | `voxlock_native_raw` only, as are the ports below: the microphone before the denoiser, for the voice gate; may stay unconnected |
 | 7 `Raw lead (samples)` | control in | how far `Input` lags `Raw`: the denoiser's delay without its gate |
 | 8 `Voice gate depth (dB)` | control in | 0 (default): no gate; above 0, the gate on `Raw` and how far it lowers the pauses |
 | 9 `Voice detector (0 Silero, 1 FireRedVAD)` | control in | the gate's detector |
@@ -247,6 +255,10 @@ speech it hears, the chunks Silero VAD scores at 0.5 or more; a worker thread
 keeps the loudest 3 s, enrolls them and saves them as the default file, readable
 by its owner only, and run() only hands it the samples. The next stream starts
 with that voice; deleting the file makes the plugin learn the voice again.
+`voxlock_native_media` reads and writes no voice file: it learns the first
+speaker of the audio in the same way and keeps that voice for the instances the
+process makes later, as mpv does on each seek. Over a noisy call it learned the
+voice after 30–35 s; until then the audio passes through.
 
 ```text
 filter.graph = {
@@ -265,7 +277,7 @@ filter.graph = {
         { type = ladspa name = dfn plugin = /usr/lib/ladspa/libdfn3_ladspa.so
           label = deep_filter_net3_rs_mono control = { "Voice gate depth (dB)" = 0 } }
         { type = ladspa name = vox plugin = /usr/lib/ladspa/libvoxlock.so
-          label = voxlock_native
+          label = voxlock_native_raw
           control = { "Raw lead (samples)" = 1919 "Voice gate depth (dB)" = 40 } }
     ]
     links = [
@@ -277,6 +289,28 @@ filter.graph = {
     outputs = [ "vox:Output" ]
 }
 ```
+
+ffmpeg's `ladspa` filter and mpv's `lavfi` run the mono plugins. They pass the
+plugin the stream's rate and one instance per channel, so the chain resamples to
+48 kHz and mixes to mono first; `latency=1` drops the plugin's latency from the
+start and pads the end, so the output lines up with the input and the video.
+Speaker isolation of a film in mpv, in `mpv.conf`:
+
+```text
+af=lavfi=[aresample=48000,aformat=channel_layouts=mono,ladspa=file=/usr/lib/ladspa/libvoxlock.so:plugin=voxlock_native_media:latency=1]
+```
+
+and of a whole file with ffmpeg, separating throughout (`c0=0`, the speech gate
+off):
+
+```sh
+ffmpeg -i in.mkv -af 'aresample=48000,aformat=channel_layouts=mono,ladspa=file=/usr/lib/ladspa/libvoxlock.so:plugin=voxlock_native_media:latency=1:c=c0=0' out.flac
+```
+
+`voxlock_native` with `VOXLOCK_NATIVE_VOICE` takes a given voice instead. Over
+a 132 s call on the 5700U, the ffmpeg chain takes 100–109 s of CPU and
+`voxlock-isolate` 94–99 s; a larger block (`asetnsamples`) saves nothing, as
+ffmpeg's 3072 samples already complete a batch of six frames and one of two.
 
 Under `applyplugin` the plugin takes 23 s of CPU per minute of audio on an i5
 P-core. In a PipeWire filter-chain on the 5700U, with a 2048-sample quantum, it

@@ -1,4 +1,4 @@
-//! LADSPA 1.1 plugin: 48 kHz mono in, the enrolled speaker out. The ABI uses int
+//! LADSPA 1.1 plugins: 48 kHz mono in, the enrolled speaker out. The ABI uses int
 //! for bitfields and unsigned long for indices. No initialization, locks, files,
 //! logging, worker waits or allocations in run().
 //!
@@ -8,15 +8,16 @@
 //! file the plugin enrolls the first speech it hears, on a worker thread, saves
 //! that voice as the default file, and passes the input through, as late as the
 //! separated output, until then. With the speech gate on, it also passes the input
-//! through, without running the separator, while Silero VAD hears no speech. Fed
-//! the microphone ahead of a denoiser on `Raw`, it applies the denoisers' voice
-//! gate to its own output instead, the look-ahead it needs coming from the
-//! denoiser's delay and its own.
+//! through, without running the separator, while Silero VAD hears no speech.
+//! `voxlock_native_raw`, fed the microphone ahead of a denoiser on `Raw`, applies
+//! the denoisers' voice gate to its own output instead, the look-ahead it needs
+//! coming from the denoiser's delay and its own. `voxlock_native_media` learns the
+//! voice from the audio, keeps it for the process and touches no voice file.
 use crate::stream::{DELAY, Separate, Stream};
 use crate::{HOP, MAX_FRAMES, Model, SAMPLE_RATE, VOICE_LEN, Voice};
 use ops::resample::{Down3, LPF_DELAY, Up3};
 use silero_vad::{CHUNK, Detector, Hysteresis, VoiceGate};
-use std::ffi::{c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -42,7 +43,6 @@ const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;
 /// Host samples handled at once, the separator's batch of hops; longer runs go
 /// in slices.
 const SLICE: usize = 3 * MAX_FRAMES * HOP;
-
 /// The cross-fade between the separated output and the passed-through input
 /// (8 ms).
 const FADE: f32 = 384.0;
@@ -188,28 +188,62 @@ const LEAD_PORT: usize = 7;
 const DEPTH_PORT: usize = 8;
 const DETECTOR_PORT: usize = 9;
 const SENSITIVITY_PORT: usize = 10;
-static DESC: Descriptor = Descriptor {
-    unique_id: 0x00B6_564C,
-    label: c"voxlock_native".as_ptr(),
-    // Not HARD_RT_CAPABLE: the run that completes a hop runs the whole network.
-    properties: 0,
-    name: c"VoxLock native speaker isolation".as_ptr(),
-    maker: c"BigLinux".as_ptr(),
-    copyright: c"MIT OR Apache-2.0; VoxLock weights Apache-2.0".as_ptr(),
-    port_count: PORT_COUNT as c_ulong,
-    port_descriptors: PORTS.as_ptr(),
-    port_names: NAMES.0.as_ptr(),
-    port_range_hints: HINTS.as_ptr(),
-    implementation_data: std::ptr::null_mut(),
-    instantiate: Some(instantiate),
-    connect_port: Some(connect),
-    activate: Some(activate),
-    run: Some(run),
-    run_adding: None,
-    set_run_adding_gain: None,
-    deactivate: None,
-    cleanup: Some(cleanup),
-};
+/// The ports of the plugins without `Raw`: the first ones of the table.
+const MONO_PORTS: usize = RAW_PORT;
+
+const fn descriptor(
+    unique_id: c_ulong,
+    label: &'static CStr,
+    name: &'static CStr,
+    port_count: usize,
+) -> Descriptor {
+    Descriptor {
+        unique_id,
+        label: label.as_ptr(),
+        // Not HARD_RT_CAPABLE: the run that completes a hop runs the whole network.
+        properties: 0,
+        name: name.as_ptr(),
+        maker: c"BigLinux".as_ptr(),
+        copyright: c"MIT OR Apache-2.0; VoxLock weights Apache-2.0".as_ptr(),
+        port_count: port_count as c_ulong,
+        port_descriptors: PORTS.as_ptr(),
+        port_names: NAMES.0.as_ptr(),
+        port_range_hints: HINTS.as_ptr(),
+        implementation_data: std::ptr::null_mut(),
+        instantiate: Some(instantiate),
+        connect_port: Some(connect),
+        activate: Some(activate),
+        run: Some(run),
+        run_adding: None,
+        set_run_adding_gain: None,
+        deactivate: None,
+        cleanup: Some(cleanup),
+    }
+}
+
+/// The microphone's speaker, with the saved voice. One audio input, so hosts that
+/// map channels to inputs (ffmpeg, mpv) run it on mono.
+static DESC: Descriptor = descriptor(
+    0x00B6_564C,
+    c"voxlock_native",
+    c"VoxLock native speaker isolation",
+    MONO_PORTS,
+);
+/// As `voxlock_native`, gated by the voice gate on `Raw`.
+static RAW_DESC: Descriptor = descriptor(
+    0x00B6_564D,
+    c"voxlock_native_raw",
+    c"VoxLock native speaker isolation, gated on the raw microphone",
+    PORT_COUNT,
+);
+/// The first speaker it hears in the audio, a recording or a film, kept for the
+/// rest of the process and never saved.
+static MEDIA_DESC: Descriptor = descriptor(
+    0x00B6_564E,
+    c"voxlock_native_media",
+    c"VoxLock native speaker isolation, voice learned from the audio",
+    MONO_PORTS,
+);
 
 /// Runs the body of an `extern "C"` entry: a panic must not unwind into the host.
 fn no_unwind<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
@@ -234,8 +268,8 @@ struct Enrollment {
     state: AtomicU8,
     stop: AtomicBool,
     speech: Box<[AtomicU32]>,
-    /// Where the worker saves the voice it enrolled.
-    save_to: Option<PathBuf>,
+    /// Where the worker keeps the voice it enrolled.
+    keep: Keep,
 }
 
 impl Enrollment {
@@ -257,9 +291,16 @@ impl Enrollment {
                 Ok(voice) => {
                     let _ = self.voice.set(voice);
                     self.state.store(DONE, Ordering::Release);
-                    // A failed save only leaves the next stream to enroll again.
-                    if let Some(path) = &self.save_to {
-                        let _ = save_voice(path, sample);
+                    match &self.keep {
+                        Keep::Nowhere => {}
+                        // A failed save only leaves the next stream to enroll again.
+                        Keep::File(path) => {
+                            let _ = save_voice(path, sample);
+                        }
+                        Keep::Process => {
+                            *LEARNED.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(sample.to_vec());
+                        }
                     }
                     return;
                 }
@@ -269,6 +310,19 @@ impl Enrollment {
         }
     }
 }
+
+/// Where a voice the plugin enrolls from what it hears is kept.
+enum Keep {
+    Nowhere,
+    /// Saved to this file, for the next stream.
+    File(PathBuf),
+    /// In [`LEARNED`], for the next instance in this process.
+    Process,
+}
+
+/// The voice sample `voxlock_native_media` last learned in this process: an
+/// instance the host makes again, as mpv does on each seek, starts with it.
+static LEARNED: Mutex<Option<Vec<f32>>> = Mutex::new(None);
 
 /// Silero VAD over the 16 kHz input, in chunks: it opens the speech gate and
 /// feeds the automatic enrollment.
@@ -330,8 +384,8 @@ struct Instance {
 
 impl Instance {
     /// With `voice`, isolates it from the first sample; without, enrolls the first
-    /// speech it hears and saves that voice to `save_to`.
-    fn new(model: Arc<Model>, voice: Option<Voice>, save_to: Option<PathBuf>) -> Self {
+    /// speech it hears and keeps that voice as `keep` says.
+    fn new(model: Arc<Model>, voice: Option<Voice>, keep: Keep) -> Self {
         let auto = voice.is_none();
         let enrollment = Arc::new(Enrollment {
             voice: OnceLock::new(),
@@ -340,7 +394,7 @@ impl Instance {
             speech: (0..if auto { ENROLL_LEN } else { 0 })
                 .map(|_| AtomicU32::new(0))
                 .collect(),
-            save_to,
+            keep,
         });
         let mut worker = None;
         match voice {
@@ -596,8 +650,8 @@ fn model_path() -> PathBuf {
 enum VoiceSource {
     /// A file's sample.
     File(Vec<f32>),
-    /// The first speech heard, saved to the default file when there is one.
-    Heard(Option<PathBuf>),
+    /// The first speech heard, kept as said.
+    Heard(Keep),
 }
 
 fn voice_source() -> Result<VoiceSource, String> {
@@ -609,11 +663,13 @@ fn voice_source() -> Result<VoiceSource, String> {
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")));
     let Some(data) = data else {
-        return Ok(VoiceSource::Heard(None));
+        return Ok(VoiceSource::Heard(Keep::Nowhere));
     };
     let path = data.join("voxlock-native/voice.f32");
     match std::fs::metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VoiceSource::Heard(Some(path))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(VoiceSource::Heard(Keep::File(path)))
+        }
         _ => read_voice(&path).map(VoiceSource::File),
     }
 }
@@ -655,7 +711,7 @@ fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
     Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
-unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
+unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut c_void {
     if rate != 48000 {
         return std::ptr::null_mut();
     }
@@ -678,12 +734,21 @@ unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_
             }
         };
         drop(cache);
-        let instance = match voice_source() {
+        let source = if std::ptr::eq(desc, &MEDIA_DESC) {
+            let learned = LEARNED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Ok(learned.map_or(VoiceSource::Heard(Keep::Process), VoiceSource::File))
+        } else {
+            voice_source()
+        };
+        let instance = match source {
             Ok(VoiceSource::File(sample)) => match model.enroll(&sample) {
-                Ok(v) => Instance::new(model, Some(v), None),
+                Ok(v) => Instance::new(model, Some(v), Keep::Nowhere),
                 Err(_) => return std::ptr::null_mut(),
             },
-            Ok(VoiceSource::Heard(save_to)) => Instance::new(model, None, save_to),
+            Ok(VoiceSource::Heard(keep)) => Instance::new(model, None, keep),
             Err(_) => return std::ptr::null_mut(),
         };
         Box::into_raw(Box::new(instance)).cast()
@@ -802,7 +867,12 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    if index == 0 { &DESC } else { std::ptr::null() }
+    match index {
+        0 => &DESC,
+        1 => &RAW_DESC,
+        2 => &MEDIA_DESC,
+        _ => std::ptr::null(),
+    }
 }
 
 #[cfg(test)]
@@ -861,7 +931,7 @@ mod tests {
     fn with_voice() -> Instance {
         let model = Arc::new(synthetic_model());
         let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
-        Instance::new(model, Some(voice), None)
+        Instance::new(model, Some(voice), Keep::Nowhere)
     }
 
     /// The test speech, 48 kHz, repeated `times`.
@@ -882,7 +952,7 @@ mod tests {
     // Without a voice the output is the full-band input, `LATENCY` samples late.
     #[test]
     fn passthrough_reports_its_latency() {
-        let instance = Instance::new(Arc::new(synthetic_model()), None, None);
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere);
         // Never enrolls.
         instance.enrollment.state.store(DONE, Ordering::Release);
         let x = tones(24000);
@@ -956,7 +1026,7 @@ mod tests {
     fn run_never_allocates() {
         for instance in [
             with_voice(),
-            Instance::new(Arc::new(synthetic_model()), None, None),
+            Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere),
         ] {
             let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
             let mut ports = [0.0f32; 3];
@@ -989,7 +1059,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("voxlock-enroll-{}", std::process::id()));
         let path = dir.join("voxlock-native/voice.f32");
-        let instance = Instance::new(Arc::new(synthetic_model()), None, Some(path.clone()));
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::File(path.clone()));
         let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
         let mut isolating = -1.0f32;
         let mut buf = speech(4);
@@ -1017,6 +1087,30 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((saved.len(), mode & 0o777), (VOICE_LEN, 0o600));
+    }
+
+    // The media plugin keeps the voice it learned for the next instance in the
+    // process, which the host makes on a seek.
+    #[test]
+    fn learned_voice_outlives_its_instance() {
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Process);
+        let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
+        let mut buf = speech(4);
+        // SAFETY: `h` is live until cleanup below, and every connected buffer
+        // outlives the runs.
+        unsafe {
+            connect(h, 0, buf.as_mut_ptr());
+            connect(h, 1, buf.as_mut_ptr());
+            activate(h);
+            run(h, buf.len() as c_ulong);
+            let enrollment = &h.cast::<Instance>().as_ref().unwrap().enrollment;
+            while enrollment.state.load(Ordering::Acquire) != DONE {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            cleanup(h);
+        }
+        let learned = LEARNED.lock().unwrap().clone().unwrap();
+        assert_eq!(learned.len(), VOICE_LEN);
     }
 
     // With the gate on, the separator rests through silence and starts again on
@@ -1113,7 +1207,7 @@ mod tests {
         let mut main = vec![0.0; lead];
         main.extend_from_slice(&raw[..raw.len() - lead]);
         let passing = || {
-            let instance = Instance::new(Arc::new(synthetic_model()), None, None);
+            let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere);
             instance.enrollment.state.store(DONE, Ordering::Release);
             instance
         };
