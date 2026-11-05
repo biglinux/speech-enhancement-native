@@ -50,14 +50,24 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// For live audio, with [`Separator::new`].
     pub fn new(model: &Model) -> Self {
+        Self::with(model, Separator::new(model))
+    }
+
+    /// For whole recordings, with [`Separator::with_threads`].
+    pub fn with_threads(model: &Model, threads: usize) -> Self {
+        Self::with(model, Separator::with_threads(model, threads))
+    }
+
+    fn with(model: &Model, sep: Separator) -> Self {
         let env = std::array::from_fn(|r| {
             (0..N_FFT / HOP).rev().fold(0.0, |s, j| {
                 s + model.hann[j * HOP + r] * model.hann[j * HOP + r]
             })
         });
         let mut s = Self {
-            sep: Separator::new(model),
+            sep,
             input: Vec::with_capacity(KEEP + MAX_FRAMES * HOP),
             frames: vec![0.0; MAX_FRAMES * N_FFT],
             ola: vec![0.0; N_FFT],

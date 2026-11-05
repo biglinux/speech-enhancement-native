@@ -110,9 +110,10 @@ dtype and shape, and quantizes the separator as it loads; it refuses CPUs
 without AVX2 and FMA. `Model::enroll` takes at least 3 s of the speaker (a
 longer sample gives its loudest 3 s within the first 30 s) and computes the
 voice's spectrum, keys and values once. `Separator::frames` runs up to
-`MAX_FRAMES` (6) consecutive 512-sample frames, and `isolate` a whole call with
-the reflected centre padding, overlap-add and gain of the Python package.
-`voxlock-isolate` wraps `isolate` for raw f32 16 kHz mono:
+`MAX_FRAMES` (6) consecutive 512-sample frames for live audio, and `isolate` a
+whole call with the reflected centre padding, overlap-add and gain of the Python
+package. `voxlock-isolate` wraps `isolate` for raw f32 16 kHz mono; `--threads`
+sets its threads, by default one per core of the fastest kind, at most 8:
 
 ```sh
 ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
@@ -148,6 +149,21 @@ the process may set it; under PipeWire, whose rtkit grant covers its own audio
 thread only, it keeps the normal one. On two physical cores a call takes 54% of
 the wall time of one thread on the i5 and on the 5700U, for 4–5% more CPU;
 confined to one core it costs what one thread does.
+
+For whole recordings, `Separator::with_threads` splits each phase into one task
+per thread, a group of bands or a direction of the BiLSTM over a group of
+frames, and takes three frames per thread in a call, so that each thread's
+products keep the rows per weight load of two threads at six frames. Every
+thread is pinned to its own physical core, fastest first, the caller at its
+first call; no sum is split, so the output is the same for any thread count.
+Over a 132 s call on the 5700U:
+
+| Threads | Wall time | CPU |
+|---|---|---|
+| 2 | 47.3 s | 93 s |
+| 4 | 26.4–26.7 s | 103–104 s |
+| 6 | 20.3–21.1 s | 113–118 s |
+| 8 | 17.3–17.4 s | 133–135 s |
 
 On the first 60 s of the 30 recordings, the engine on plain AVX2 matches the
 numpy reference of the same numerics to 94.6 dB mean and 71.4 dB minimum
@@ -307,10 +323,14 @@ off):
 ffmpeg -i in.mkv -af 'aresample=48000,aformat=channel_layouts=mono,ladspa=file=/usr/lib/ladspa/libvoxlock.so:plugin=voxlock_native_media:latency=1:c=c0=0' out.flac
 ```
 
-`voxlock_native` with `VOXLOCK_NATIVE_VOICE` takes a given voice instead. Over
-a 132 s call on the 5700U, the ffmpeg chain takes 100–109 s of CPU and
-`voxlock-isolate` 94–99 s; a larger block (`asetnsamples`) saves nothing, as
-ffmpeg's 3072 samples already complete a batch of six frames and one of two.
+`voxlock_native` with `VOXLOCK_NATIVE_VOICE` takes a given voice instead, and
+`VOXLOCK_NATIVE_THREADS`, 1 to 32, separates on that many threads as
+`with_threads` does; it is for converters, never live audio, and a value out of
+range fails `instantiate`. Over a 132 s call on the 5700U, the ffmpeg chain
+takes 52 s on the live two threads and 27 s on eight, for 173 s of CPU, more
+than `voxlock-isolate` as each call holds only the frames of ffmpeg's block; a
+larger block (`asetnsamples`) saves nothing on two threads, as ffmpeg's 3072
+samples already complete a batch of six frames and one of two.
 
 Under `applyplugin` the plugin takes 23 s of CPU per minute of audio on an i5
 P-core. In a PipeWire filter-chain on the 5700U, with a 2048-sample quantum, it

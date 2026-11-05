@@ -384,8 +384,9 @@ struct Instance {
 
 impl Instance {
     /// With `voice`, isolates it from the first sample; without, enrolls the first
-    /// speech it hears and keeps that voice as `keep` says.
-    fn new(model: Arc<Model>, voice: Option<Voice>, keep: Keep) -> Self {
+    /// speech it hears and keeps that voice as `keep` says. With `threads`, it
+    /// separates as for whole recordings.
+    fn new(model: Arc<Model>, voice: Option<Voice>, keep: Keep, threads: Option<usize>) -> Self {
         let auto = voice.is_none();
         let enrollment = Arc::new(Enrollment {
             voice: OnceLock::new(),
@@ -416,7 +417,8 @@ impl Instance {
         };
         let low_max = SLICE / 3 + 1;
         Self {
-            stream: Stream::new(&model),
+            stream: threads
+                .map_or_else(|| Stream::new(&model), |n| Stream::with_threads(&model, n)),
             model,
             enrollment,
             worker,
@@ -646,6 +648,18 @@ fn model_path() -> PathBuf {
     )
 }
 
+/// `VOXLOCK_NATIVE_THREADS`, 1 to 32 threads as for whole recordings: for a
+/// converter, never live audio. Unset, the live two.
+fn threads() -> Result<Option<usize>, ()> {
+    std::env::var_os("VOXLOCK_NATIVE_THREADS").map_or(Ok(None), |v| {
+        v.to_str()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=32).contains(n))
+            .map(Some)
+            .ok_or(())
+    })
+}
+
 /// Where the voice comes from.
 enum VoiceSource {
     /// A file's sample.
@@ -734,6 +748,9 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
             }
         };
         drop(cache);
+        let Ok(threads) = threads() else {
+            return std::ptr::null_mut();
+        };
         let source = if std::ptr::eq(desc, &MEDIA_DESC) {
             let learned = LEARNED
                 .lock()
@@ -745,10 +762,10 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         };
         let instance = match source {
             Ok(VoiceSource::File(sample)) => match model.enroll(&sample) {
-                Ok(v) => Instance::new(model, Some(v), Keep::Nowhere),
+                Ok(v) => Instance::new(model, Some(v), Keep::Nowhere, threads),
                 Err(_) => return std::ptr::null_mut(),
             },
-            Ok(VoiceSource::Heard(keep)) => Instance::new(model, None, keep),
+            Ok(VoiceSource::Heard(keep)) => Instance::new(model, None, keep, threads),
             Err(_) => return std::ptr::null_mut(),
         };
         Box::into_raw(Box::new(instance)).cast()
@@ -931,7 +948,7 @@ mod tests {
     fn with_voice() -> Instance {
         let model = Arc::new(synthetic_model());
         let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
-        Instance::new(model, Some(voice), Keep::Nowhere)
+        Instance::new(model, Some(voice), Keep::Nowhere, None)
     }
 
     /// The test speech, 48 kHz, repeated `times`.
@@ -952,7 +969,7 @@ mod tests {
     // Without a voice the output is the full-band input, `LATENCY` samples late.
     #[test]
     fn passthrough_reports_its_latency() {
-        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere);
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
         // Never enrolls.
         instance.enrollment.state.store(DONE, Ordering::Release);
         let x = tones(24000);
@@ -1026,7 +1043,7 @@ mod tests {
     fn run_never_allocates() {
         for instance in [
             with_voice(),
-            Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere),
+            Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
         ] {
             let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
             let mut ports = [0.0f32; 3];
@@ -1059,7 +1076,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("voxlock-enroll-{}", std::process::id()));
         let path = dir.join("voxlock-native/voice.f32");
-        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::File(path.clone()));
+        let instance = Instance::new(
+            Arc::new(synthetic_model()),
+            None,
+            Keep::File(path.clone()),
+            None,
+        );
         let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
         let mut isolating = -1.0f32;
         let mut buf = speech(4);
@@ -1093,7 +1115,7 @@ mod tests {
     // process, which the host makes on a seek.
     #[test]
     fn learned_voice_outlives_its_instance() {
-        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Process);
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Process, None);
         let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
         let mut buf = speech(4);
         // SAFETY: `h` is live until cleanup below, and every connected buffer
@@ -1207,7 +1229,7 @@ mod tests {
         let mut main = vec![0.0; lead];
         main.extend_from_slice(&raw[..raw.len() - lead]);
         let passing = || {
-            let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere);
+            let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
             instance.enrollment.state.store(DONE, Ordering::Release);
             instance
         };

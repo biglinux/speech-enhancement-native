@@ -1,4 +1,4 @@
-//! The separator, up to [`MAX_FRAMES`] 512-sample frames at a time: STFT,
+//! The separator, a batch of 512-sample frames at a time: STFT,
 //! time-frequency map of the mixture against the voice sample, per-band features
 //! and cross-attention to the speaker, six blocks of a time LSTM per band and a
 //! BiLSTM across the bands, the per-band mask estimator and the windowed inverse
@@ -18,9 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering}
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Frames per call of [`Separator::frames`].
+/// Frames per call of [`Separator::frames`] for live audio.
 pub const MAX_FRAMES: usize = 6;
-const VECTORS: usize = MAX_FRAMES * BANDS;
 const DH: usize = FEAT / HEADS;
 const GATES: usize = 4 * HIDDEN;
 const MASK_HIDDEN: usize = 512;
@@ -273,11 +272,8 @@ fn attend(q: &[f32], voice: &Voice, head: usize, scores: &mut [f32], out: &mut [
     }
 }
 
-/// Bands each of the two threads takes.
-const HALF: usize = BANDS / 2;
-
 /// The scratch buffers of one thread.
-struct Half {
+struct Scratch {
     work: Work,
     signal: Vec<f32>,
     fft_scratch: Vec<Complex<f32>>,
@@ -301,27 +297,29 @@ struct Half {
     mask: Vec<f32>,
 }
 
-impl Half {
-    fn new(model: &Model) -> Self {
+impl Scratch {
+    /// Buffers for calls of up to `frames` frames.
+    fn new(model: &Model, frames: usize) -> Self {
+        let vectors = frames * BANDS;
         Self {
-            work: Work::new(VECTORS),
+            work: Work::new(vectors),
             signal: vec![0.0; N_FFT],
             fft_scratch: model.fft.forward.make_scratch_vec(),
             ifft_scratch: model.fft.inverse.make_scratch_vec(),
             mag: vec![0.0; N_FREQ],
             scores: vec![0.0; SAMPLE_FRAMES.max(SPK_FRAMES)],
             band_in: vec![0.0; 3 * MAX_BAND],
-            normed: vec![0.0; VECTORS * FEAT],
-            query: vec![0.0; VECTORS * FEAT],
-            attended: vec![0.0; VECTORS * FEAT],
-            proj: vec![0.0; VECTORS * FEAT],
-            gates: vec![0.0; VECTORS * GATES],
-            recurrent: vec![0.0; BANDS.max(MAX_FRAMES) * GATES],
-            hb: vec![0.0; MAX_FRAMES * HIDDEN],
-            cb: vec![0.0; MAX_FRAMES * HIDDEN],
-            hidden: vec![0.0; MAX_FRAMES * MASK_HIDDEN],
-            hidden2: vec![0.0; MAX_FRAMES * MASK_HIDDEN],
-            mask: vec![0.0; MAX_FRAMES * 4 * MAX_BAND],
+            normed: vec![0.0; vectors * FEAT],
+            query: vec![0.0; vectors * FEAT],
+            attended: vec![0.0; vectors * FEAT],
+            proj: vec![0.0; vectors * FEAT],
+            gates: vec![0.0; vectors * GATES],
+            recurrent: vec![0.0; BANDS.max(frames) * GATES],
+            hb: vec![0.0; frames * HIDDEN],
+            cb: vec![0.0; frames * HIDDEN],
+            hidden: vec![0.0; frames * MASK_HIDDEN],
+            hidden2: vec![0.0; frames * MASK_HIDDEN],
+            mask: vec![0.0; frames * 4 * MAX_BAND],
         }
     }
 }
@@ -387,7 +385,12 @@ struct Job<'a> {
     progress: AtomicU32,
     sleepers: AtomicU32,
     failed: AtomicBool,
-    done: AtomicBool,
+    /// Workers that finished the call.
+    done: AtomicUsize,
+    /// Tasks of the per-band phases: one per group of bands.
+    groups: usize,
+    /// Frame groups of each BiLSTM direction.
+    frame_groups: usize,
 }
 
 /// How long a thread spins for the other's task before it sleeps: a real-time
@@ -459,17 +462,22 @@ unsafe impl Send for Job<'_> {}
 // SAFETY: as above.
 unsafe impl Sync for Job<'_> {}
 
-/// The second thread's side: it waits parked for a job.
+/// A worker thread's side: it waits parked for a job.
 struct Mailbox {
     job: AtomicPtr<Job<'static>>,
     stop: AtomicBool,
 }
 
-/// The state and buffers of one stream through the separator, and a second
-/// thread that takes the tasks of each call it reaches first. It borrows no model or voice, so the
-/// voice can arrive after the stream starts.
+struct Worker {
+    thread: JoinHandle<()>,
+    mailbox: Arc<Mailbox>,
+}
+
+/// The state and buffers of one stream through the separator, and worker threads
+/// that take the tasks of each call they reach first. It borrows no model or
+/// voice, so the voice can arrive after the stream starts.
 pub struct Separator {
-    half: Half,
+    scratch: Scratch,
     x: Vec<f32>,
     spec: Vec<Complex<f32>>,
     re: Vec<f32>,
@@ -478,41 +486,88 @@ pub struct Separator {
     both: Vec<f32>,
     h: Vec<f32>,
     c: Vec<f32>,
-    mailbox: Arc<Mailbox>,
-    worker: Option<JoinHandle<()>>,
-    /// Whether the worker runs at the caller's scheduling priority yet.
+    workers: Vec<Worker>,
+    /// Frames per call at most.
+    capacity: usize,
+    /// Whether the workers run at the caller's scheduling priority yet.
     prioritized: bool,
-    placement: Placement,
+    /// Live audio's one worker follows the caller; pinned workers stay put.
+    placement: Option<Placement>,
+    /// The CPU the caller takes at its first call, beside the pinned workers.
+    caller_cpu: Option<usize>,
 }
 
 impl Separator {
+    /// For live audio: two threads, the worker kept off the caller's core, and
+    /// [`MAX_FRAMES`] frames per call.
     pub fn new(model: &Model) -> Self {
+        let mut sep = Self::spawn(model, 2, MAX_FRAMES, &[]);
+        sep.placement = Some(Placement::new());
+        sep
+    }
+
+    /// For whole recordings: `threads` threads pinned one per physical core,
+    /// fastest first, the thread that calls [`Self::frames`] on the first, and
+    /// batches of three frames per thread, so that each thread's products keep
+    /// the rows per weight load of two threads at [`MAX_FRAMES`].
+    pub fn with_threads(model: &Model, threads: usize) -> Self {
+        let threads = threads.max(1);
+        let cpus = ops::cpus::by_speed().0;
+        let mut sep = Self::spawn(
+            model,
+            threads,
+            MAX_FRAMES.max(3 * threads),
+            &cpus[1.min(cpus.len())..],
+        );
+        sep.caller_cpu = cpus.first().copied();
+        sep
+    }
+
+    fn spawn(model: &Model, threads: usize, capacity: usize, pins: &[usize]) -> Self {
         let state = BLOCKS * BANDS * HIDDEN;
-        let mailbox = Arc::new(Mailbox {
-            job: AtomicPtr::new(std::ptr::null_mut()),
-            stop: AtomicBool::new(false),
-        });
-        let mut other = Half::new(model);
-        let mb = Arc::clone(&mailbox);
-        let worker = std::thread::Builder::new()
-            .name("voxlock".into())
-            .spawn(move || serve(&mb, &mut other))
-            .expect("spawn the separator thread");
+        let vectors = capacity * BANDS;
+        let workers = (1..threads)
+            .map(|i| {
+                let mailbox = Arc::new(Mailbox {
+                    job: AtomicPtr::new(std::ptr::null_mut()),
+                    stop: AtomicBool::new(false),
+                });
+                let mut scratch = Scratch::new(model, capacity);
+                let mb = Arc::clone(&mailbox);
+                let pin = (!pins.is_empty()).then(|| pins[(i - 1) % pins.len()]);
+                let thread = std::thread::Builder::new()
+                    .name("voxlock".into())
+                    .spawn(move || {
+                        if let Some(cpu) = pin {
+                            ops::cpus::pin(cpu);
+                        }
+                        serve(&mb, &mut scratch);
+                    })
+                    .expect("spawn a separator thread");
+                Worker { thread, mailbox }
+            })
+            .collect();
         Self {
-            half: Half::new(model),
-            x: vec![0.0; VECTORS * FEAT],
-            spec: vec![Complex::default(); MAX_FRAMES * N_FREQ],
-            re: vec![0.0; MAX_FRAMES * N_FREQ],
-            im: vec![0.0; MAX_FRAMES * N_FREQ],
-            tf: vec![0.0; MAX_FRAMES * N_FREQ],
-            both: vec![0.0; VECTORS * 2 * HIDDEN],
+            scratch: Scratch::new(model, capacity),
+            x: vec![0.0; vectors * FEAT],
+            spec: vec![Complex::default(); capacity * N_FREQ],
+            re: vec![0.0; capacity * N_FREQ],
+            im: vec![0.0; capacity * N_FREQ],
+            tf: vec![0.0; capacity * N_FREQ],
+            both: vec![0.0; vectors * 2 * HIDDEN],
             h: vec![0.0; state],
             c: vec![0.0; state],
-            mailbox,
-            worker: Some(worker),
+            workers,
+            capacity,
             prioritized: false,
-            placement: Placement::new(),
+            placement: None,
+            caller_cpu: None,
         }
+    }
+
+    /// Frames per call at most.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Forgets the stream: the time LSTMs start again from zero.
@@ -521,20 +576,23 @@ impl Separator {
         self.c.fill(0.0);
     }
 
-    /// Separates `out.len() / 512` consecutive frames, at most [`MAX_FRAMES`], for
+    /// Separates `out.len() / 512` consecutive frames, at most [`Self::capacity`], for
     /// `voice`: `wav` holds them at a hop of 128 samples, and `out` receives each
     /// Hann-windowed output frame to overlap-add.
     pub fn frames(&mut self, model: &Model, voice: &Voice, wav: &[f32], out: &mut [f32]) {
         let k = out.len() / N_FFT;
         assert!(
-            (1..=MAX_FRAMES).contains(&k)
+            (1..=self.capacity).contains(&k)
                 && out.len() == k * N_FFT
                 && wav.len() == (k - 1) * HOP + N_FFT
         );
-        if let Some(worker) = &self.worker
-            && !self.prioritized
-        {
-            share_priority(worker);
+        if let Some(cpu) = self.caller_cpu.take() {
+            ops::cpus::pin(cpu);
+        }
+        if !self.prioritized {
+            for w in &self.workers {
+                share_priority(&w.thread);
+            }
             self.prioritized = true;
         }
         let job = Job {
@@ -556,44 +614,51 @@ impl Separator {
             progress: AtomicU32::new(0),
             sleepers: AtomicU32::new(0),
             failed: AtomicBool::new(false),
-            done: AtomicBool::new(false),
+            done: AtomicUsize::new(0),
+            groups: self.workers.len() + 1,
+            frame_groups: (self.workers.len() + 1).div_ceil(2).min(k),
         };
         let shared = std::ptr::from_ref(&job).cast_mut().cast::<Job<'static>>();
-        let worker = self.worker.as_ref().filter(|w| self.placement.place(w));
-        if let Some(worker) = worker {
-            self.mailbox.job.store(shared, Ordering::Release);
-            worker.thread().unpark();
+        let placed = match (&mut self.placement, self.workers.first()) {
+            (Some(p), Some(w)) => p.place(&w.thread),
+            _ => true,
+        };
+        let workers = if placed { &self.workers[..] } else { &[] };
+        for w in workers {
+            w.mailbox.job.store(shared, Ordering::Release);
+            w.thread.thread().unpark();
         }
-        let half = &mut self.half;
+        let scratch = &mut self.scratch;
         // SAFETY: a `Model` exists, and `Model::load` refuses CPUs without AVX2
         // and FMA.
-        let ran = catch_unwind(AssertUnwindSafe(|| unsafe { work(half, &job) }));
+        let ran = catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, &job) }));
         if ran.is_err() {
             job.failed.store(true, Ordering::Release);
         }
         // A worker that has not taken the job never will; one that has drops its
-        // reference before it sets `done`, and `job` must outlive that.
-        if worker.is_some()
-            && self
-                .mailbox
-                .job
-                .compare_exchange(
-                    shared,
-                    std::ptr::null_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-        {
-            // The worker sets `done` right after its last task, unless it was
-            // preempted in between; then sleeping lets it run on this CPU.
-            let start = Instant::now();
-            while !job.done.load(Ordering::Acquire) {
-                if start.elapsed() < SPIN {
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::sleep(Duration::from_micros(100));
-                }
+        // reference before it counts itself done, and `job` must outlive that.
+        let taken = workers
+            .iter()
+            .filter(|w| {
+                w.mailbox
+                    .job
+                    .compare_exchange(
+                        shared,
+                        std::ptr::null_mut(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+            })
+            .count();
+        // A worker counts itself done right after its last task, unless it was
+        // preempted in between; then sleeping lets it run on this CPU.
+        let start = Instant::now();
+        while job.done.load(Ordering::Acquire) < taken {
+            if start.elapsed() < SPIN {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(100));
             }
         }
         if let Err(e) = ran {
@@ -608,10 +673,10 @@ impl Separator {
 
 impl Drop for Separator {
     fn drop(&mut self) {
-        if let Some(w) = self.worker.take() {
-            self.mailbox.stop.store(true, Ordering::Release);
-            w.thread().unpark();
-            let _ = w.join();
+        for w in self.workers.drain(..) {
+            w.mailbox.stop.store(true, Ordering::Release);
+            w.thread.thread().unpark();
+            let _ = w.thread.join();
         }
     }
 }
@@ -704,7 +769,7 @@ fn siblings(cpu: usize) -> Vec<usize> {
 }
 
 /// The worker's loop: parked until a job or the stop flag arrives.
-fn serve(mb: &Mailbox, half: &mut Half) {
+fn serve(mb: &Mailbox, scratch: &mut Scratch) {
     loop {
         let job = mb.job.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if job.is_null() {
@@ -714,13 +779,13 @@ fn serve(mb: &Mailbox, half: &mut Half) {
             std::thread::park();
             continue;
         }
-        // SAFETY: `frames` keeps the job alive until `done` is set below.
+        // SAFETY: `frames` keeps the job alive until this worker counts itself done.
         let job = unsafe { &*job };
         // SAFETY: a job exists only after `Model::load` checked AVX2 and FMA.
-        if catch_unwind(AssertUnwindSafe(|| unsafe { work(half, job) })).is_err() {
+        if catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, job) })).is_err() {
             job.failed.store(true, Ordering::Release);
         }
-        job.done.store(true, Ordering::Release);
+        job.done.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -748,23 +813,29 @@ fn share_priority(worker: &JoinHandle<()>) {
 /// block's time LSTM, or the masker after the last, and the inverse STFT.
 const PHASES: usize = 2 * BLOCKS + 3;
 
-/// Runs every phase of `job`, taking whatever tasks the other thread has not
-/// taken: without it, this thread does them all. Tasks of one phase write
+/// Runs every phase of `job`, taking whatever tasks the other threads have not
+/// taken: without them, this thread does them all. Tasks of one phase write
 /// disjoint parts of the planes, and a phase starts once every task of the one
 /// before has finished.
 ///
 /// # Safety
 /// The CPU must support AVX2 and FMA.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn work(me: &mut Half, job: &Job) {
+unsafe fn work(me: &mut Scratch, job: &Job) {
     let _denormals = ops::DenormalGuard::new();
     let k = job.k;
     for p in 0..PHASES {
-        let tasks = if p == 0 || p == PHASES - 1 { k } else { 2 };
+        let tasks = if p == 0 || p == PHASES - 1 {
+            k
+        } else if p % 2 == 0 {
+            2 * job.frame_groups
+        } else {
+            job.groups
+        };
         loop {
             assert!(
                 !job.failed.load(Ordering::Acquire),
-                "the other separator thread failed"
+                "another separator thread failed"
             );
             let task = job.claimed[p].fetch_add(1, Ordering::AcqRel);
             if task >= tasks {
@@ -782,14 +853,14 @@ unsafe fn work(me: &mut Half, job: &Job) {
     }
 }
 
-/// Task `task` of phase `p`: frame `task` in the first and last phases, else band
-/// half or BiLSTM direction `task`.
+/// Task `task` of phase `p`: frame `task` in the first and last phases, BiLSTM
+/// direction `task % 2` over frame group `task / 2`, or band group `task`.
 ///
 /// # Safety
 /// The CPU must support AVX2 and FMA, and no other thread may run the same task
 /// or a task of another phase meanwhile.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn run_task(me: &mut Half, job: &Job, p: usize, task: usize) {
+unsafe fn run_task(me: &mut Scratch, job: &Job, p: usize, task: usize) {
     // SAFETY: the caller's contract.
     unsafe {
         match p {
@@ -813,9 +884,15 @@ unsafe fn run_task(me: &mut Half, job: &Job, p: usize, task: usize) {
     }
 }
 
-/// The vectors of band half `h`, `[band][frame]`.
-fn half_vectors(h: usize, k: usize) -> std::ops::Range<usize> {
-    h * HALF * k..(h + 1) * HALF * k
+/// The bands of group `g`.
+fn group_bands(job: &Job, g: usize) -> std::ops::Range<usize> {
+    g * BANDS / job.groups..(g + 1) * BANDS / job.groups
+}
+
+/// The vectors of band group `g`, `[band][frame]`.
+fn group_vectors(job: &Job, g: usize) -> std::ops::Range<usize> {
+    let b = group_bands(job, g);
+    b.start * job.k..b.end * job.k
 }
 
 /// The STFT of frame `t` and its time-frequency map.
@@ -823,7 +900,7 @@ fn half_vectors(h: usize, k: usize) -> std::ops::Range<usize> {
 /// # Safety
 /// As [`run_task`]: frame `t` of the spectra is this task's.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn spectrum(me: &mut Half, job: &Job, t: usize) {
+unsafe fn spectrum(me: &mut Scratch, job: &Job, t: usize) {
     let model = job.model;
     let wav = &job.wav[t * HOP..t * HOP + N_FFT];
     for i in 0..N_FFT {
@@ -852,20 +929,20 @@ unsafe fn spectrum(me: &mut Half, job: &Job, t: usize) {
     tf_map(me, job.voice, tf);
 }
 
-/// Band features of half `h`, then cross-attention to the speaker per band.
+/// Band features of group `g`, then cross-attention to the speaker per band.
 ///
 /// # Safety
-/// As [`run_task`]: the vectors of half `h` are this task's.
+/// As [`run_task`]: the vectors of group `g` are this task's.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn front(me: &mut Half, job: &Job, h: usize) {
+unsafe fn front(me: &mut Scratch, job: &Job, g: usize) {
     let (w, k) = (&job.model.sep, job.k);
-    let mine = half_vectors(h, k);
+    let (bands, mine) = (group_bands(job, g), group_vectors(job, g));
     // SAFETY: no task writes the spectra in this phase.
     let (re, im, tf) = unsafe { (job.re.all(), job.im.all(), job.tf.all()) };
-    // SAFETY: the vectors of half `h` are this task's.
+    // SAFETY: the vectors of group `g` are this task's.
     let x = unsafe { job.x.part(mine.start * FEAT..mine.end * FEAT) };
-    for b in 0..HALF {
-        let band = &w.bands[h * HALF + b];
+    for b in 0..bands.len() {
+        let band = &w.bands[bands.start + b];
         let (s, bw) = (band.start, band.width);
         for t in 0..k {
             let at = t * N_FREQ + s;
@@ -890,10 +967,10 @@ unsafe fn front(me: &mut Half, job: &Job, h: usize) {
             &mut me.work,
         );
     }
-    let m = HALF * k;
+    let m = mine.len();
     w.query.apply(x, FEAT, &mut me.query, FEAT, m, &mut me.work);
     for v in 0..m {
-        let i = h * HALF + v / k;
+        let i = bands.start + v / k;
         for hd in 0..HEADS {
             let at = v * FEAT + hd * DH..v * FEAT + (hd + 1) * DH;
             attend(
@@ -912,18 +989,18 @@ unsafe fn front(me: &mut Half, job: &Job, h: usize) {
     }
 }
 
-/// Block `j`'s time LSTM over the bands of half `h`, every frame in turn.
+/// Block `j`'s time LSTM over the bands of group `g`, every frame in turn.
 ///
 /// # Safety
-/// As [`run_task`]: the vectors and time-LSTM state of half `h` are this task's.
+/// As [`run_task`]: the vectors and time-LSTM state of group `g` are this task's.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn time_lstm(me: &mut Half, job: &Job, h: usize, j: usize) {
+unsafe fn time_lstm(me: &mut Scratch, job: &Job, g: usize, j: usize) {
     let (blk, k) = (&job.model.sep.blocks[j], job.k);
-    let mine = half_vectors(h, k);
-    let m = HALF * k;
-    // SAFETY: half `h` is this task's.
+    let (bands, mine) = (group_bands(job, g), group_vectors(job, g));
+    let (nb, m) = (bands.len(), mine.len());
+    // SAFETY: group `g` is this task's.
     let (x, hs, cs) = unsafe {
-        let r = h * HALF * BLOCKS * HIDDEN..(h + 1) * HALF * BLOCKS * HIDDEN;
+        let r = bands.start * BLOCKS * HIDDEN..bands.end * BLOCKS * HIDDEN;
         (
             job.x.part(mine.start * FEAT..mine.end * FEAT),
             job.h.part(r.clone()),
@@ -950,10 +1027,10 @@ unsafe fn time_lstm(me: &mut Half, job: &Job, h: usize, j: usize) {
             BLOCKS * HIDDEN,
             &mut me.recurrent,
             GATES,
-            HALF,
+            nb,
             &mut me.work,
         );
-        for b in 0..HALF {
+        for b in 0..nb {
             let at = b * BLOCKS * HIDDEN + state..b * BLOCKS * HIDDEN + state + HIDDEN;
             cell(
                 &me.gates[(b * k + t) * GATES..],
@@ -967,10 +1044,10 @@ unsafe fn time_lstm(me: &mut Half, job: &Job, h: usize, j: usize) {
             BLOCKS * HIDDEN,
             &mut me.proj,
             FEAT,
-            HALF,
+            nb,
             &mut me.work,
         );
-        for b in 0..HALF {
+        for b in 0..nb {
             let v = b * k + t;
             ops::vadd(
                 &mut x[v * FEAT..(v + 1) * FEAT],
@@ -980,19 +1057,23 @@ unsafe fn time_lstm(me: &mut Half, job: &Job, h: usize, j: usize) {
     }
 }
 
-/// Block `j`'s group norm over each whole frame, then direction `d` of its BiLSTM
-/// across the bands.
+/// Block `j`'s group norm over each whole frame, then direction `task % 2` of
+/// its BiLSTM across the bands, for frame group `task / 2`.
 ///
 /// # Safety
-/// As [`run_task`]: direction `d` of `both` is this task's, and `x` is only read
-/// in this phase.
+/// As [`run_task`]: that direction of the group's frames in `both` is this
+/// task's, and `x` is only read in this phase.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn band_lstm(me: &mut Half, job: &Job, d: usize, j: usize) {
+unsafe fn band_lstm(me: &mut Scratch, job: &Job, task: usize, j: usize) {
     let (blk, k) = (&job.model.sep.blocks[j], job.k);
-    let n = k * BANDS;
+    let (d, fg) = (task % 2, task / 2);
+    let first = fg * k / job.frame_groups;
+    let kg = (fg + 1) * k / job.frame_groups - first;
     // SAFETY: no task writes `x` in this phase.
     let all = unsafe { job.x.all() };
-    for t in 0..k {
+    // `normed`, `gates`: the group's vectors, `[band][frame of the group]`.
+    for tg in 0..kg {
+        let t = first + tg;
         let frame = |i: usize| &all[(i * k + t) * FEAT..(i * k + t + 1) * FEAT];
         let count = (BANDS * FEAT) as f32;
         let mean = (0..BANDS).flat_map(frame).sum::<f32>() / count;
@@ -1003,50 +1084,55 @@ unsafe fn band_lstm(me: &mut Half, job: &Job, d: usize, j: usize) {
             / count;
         let sd = (var + 1e-5).sqrt();
         for i in 0..BANDS {
-            let v = i * k + t;
+            let (v, u) = (i * k + t, i * kg + tg);
             for e in 0..FEAT {
-                me.normed[v * FEAT + e] =
+                me.normed[u * FEAT + e] =
                     (all[v * FEAT + e] - mean) / sd * blk.band_g[e] + blk.band_b[e];
             }
         }
     }
     let lstm = if d == 0 { &blk.forward } else { &blk.backward };
-    lstm.ih
-        .apply(&me.normed, FEAT, &mut me.gates, GATES, n, &mut me.work);
+    lstm.ih.apply(
+        &me.normed,
+        FEAT,
+        &mut me.gates,
+        GATES,
+        BANDS * kg,
+        &mut me.work,
+    );
     me.hb.fill(0.0);
     me.cb.fill(0.0);
     for step in 0..BANDS {
         let i = if d == 0 { step } else { BANDS - 1 - step };
         lstm.hh
-            .apply(&me.hb, HIDDEN, &mut me.recurrent, GATES, k, &mut me.work);
-        for t in 0..k {
-            let v = i * k + t;
-            let at = t * HIDDEN..(t + 1) * HIDDEN;
+            .apply(&me.hb, HIDDEN, &mut me.recurrent, GATES, kg, &mut me.work);
+        for tg in 0..kg {
+            let at = tg * HIDDEN..(tg + 1) * HIDDEN;
             cell(
-                &me.gates[v * GATES..],
-                &me.recurrent[t * GATES..],
+                &me.gates[(i * kg + tg) * GATES..],
+                &me.recurrent[tg * GATES..],
                 &mut me.hb[at.clone()],
                 &mut me.cb[at.clone()],
             );
-            let o = v * 2 * HIDDEN + d * HIDDEN;
-            // SAFETY: direction `d` of every vector is this task's.
+            let o = (i * k + first + tg) * 2 * HIDDEN + d * HIDDEN;
+            // SAFETY: direction `d` of this group's frames is this task's.
             unsafe { job.both.part(o..o + HIDDEN) }.copy_from_slice(&me.hb[at]);
         }
     }
 }
 
-/// Block `j`'s band projection, added to the vectors of half `h`.
+/// Block `j`'s band projection, added to the vectors of group `g`.
 ///
 /// # Safety
-/// As [`run_task`]: the vectors of half `h` are this task's, and `both` is only
+/// As [`run_task`]: the vectors of group `g` are this task's, and `both` is only
 /// read in this phase.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn band_proj(me: &mut Half, job: &Job, h: usize, j: usize) {
-    let mine = half_vectors(h, job.k);
+unsafe fn band_proj(me: &mut Scratch, job: &Job, g: usize, j: usize) {
+    let mine = group_vectors(job, g);
     let m = mine.len();
     // SAFETY: no task writes `both` in this phase.
     let both = unsafe { job.both.all() };
-    // SAFETY: the vectors of half `h` are this task's.
+    // SAFETY: the vectors of group `g` are this task's.
     let x = unsafe { job.x.part(mine.start * FEAT..mine.end * FEAT) };
     job.model.sep.blocks[j].band_proj.apply(
         &both[mine.start * 2 * HIDDEN..],
@@ -1059,23 +1145,23 @@ unsafe fn band_proj(me: &mut Half, job: &Job, h: usize, j: usize) {
     ops::vadd(x, &me.proj[..m * FEAT]);
 }
 
-/// The complex mask of each band of half `h`, a magnitude part times a sigmoid
+/// The complex mask of each band of group `g`, a magnitude part times a sigmoid
 /// gate, applied to the mixture.
 ///
 /// # Safety
-/// As [`run_task`]: the vectors of half `h` and the frequencies of its bands are
+/// As [`run_task`]: the vectors of group `g` and the frequencies of its bands are
 /// this task's.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn masker(me: &mut Half, job: &Job, h: usize) {
+unsafe fn masker(me: &mut Scratch, job: &Job, g: usize) {
     const MASK: usize = 4 * MAX_BAND;
     let (w, k) = (&job.model.sep, job.k);
-    let mine = half_vectors(h, k);
-    // SAFETY: the vectors of half `h` are this task's.
+    let (bands, mine) = (group_bands(job, g), group_vectors(job, g));
+    // SAFETY: the vectors of group `g` are this task's.
     let x = unsafe { job.x.part(mine.start * FEAT..mine.end * FEAT) };
     // SAFETY: only the first phase writes the real and imaginary parts.
     let (re, im) = unsafe { (job.re.all(), job.im.all()) };
-    for b in 0..HALF {
-        let band = &w.bands[h * HALF + b];
+    for b in 0..bands.len() {
+        let band = &w.bands[bands.start + b];
         let (s, bw) = (band.start, band.width);
         for t in 0..k {
             let v = b * k + t;
@@ -1133,7 +1219,7 @@ unsafe fn masker(me: &mut Half, job: &Job, h: usize) {
 /// # Safety
 /// As [`run_task`]: frame `t` of the spectra and the output is this task's.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn synthesis(me: &mut Half, job: &Job, t: usize) {
+unsafe fn synthesis(me: &mut Scratch, job: &Job, t: usize) {
     let model = job.model;
     // SAFETY: frame `t` is this task's.
     let (spec, out) = unsafe {
@@ -1160,7 +1246,7 @@ unsafe fn synthesis(me: &mut Half, job: &Job, t: usize) {
 /// The loops run along the contiguous axis and keep the scalar sums' order and
 /// bits.
 #[target_feature(enable = "avx2,fma")]
-fn tf_map(me: &mut Half, voice: &Voice, tf: &mut [f32]) {
+fn tf_map(me: &mut Scratch, voice: &Voice, tf: &mut [f32]) {
     let norm = me.mag.iter().map(|m| m * m).sum::<f32>().sqrt().max(1e-12);
     let scores = &mut me.scores[..SAMPLE_FRAMES];
     scores.fill(0.0);
@@ -1206,11 +1292,12 @@ mod tests {
         let wav = synthetic_speech(20 * HOP + N_FFT);
         let mut pair = Separator::new(&model);
         let mut alone = Separator::new(&model);
-        drop(alone.worker.take().map(|w| {
-            alone.mailbox.stop.store(true, Ordering::Release);
-            w.thread().unpark();
-            w.join()
-        }));
+        let w = &alone.workers[0];
+        w.mailbox.stop.store(true, Ordering::Release);
+        w.thread.thread().unpark();
+        while !w.thread.is_finished() {
+            std::thread::yield_now();
+        }
         for k in [1, 3, MAX_FRAMES] {
             let (mut a, mut b) = (vec![0.0; k * N_FFT], vec![0.0; k * N_FFT]);
             for at in (0..=20 - k).step_by(k) {
@@ -1219,6 +1306,33 @@ mod tests {
                 alone.frames(&model, &voice, wav, &mut b);
                 assert_eq!(a, b, "{k} frames at {at}");
             }
+        }
+    }
+
+    // No sum is split between threads, so neither the thread count nor the
+    // frames per call change a bit.
+    #[test]
+    fn output_ignores_thread_count() {
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let frames = 24;
+        let wav = synthetic_speech((frames - 1) * HOP + N_FFT);
+        let run = |sep: &mut Separator, k: usize| {
+            sep.reset();
+            let mut out = vec![0.0; frames * N_FFT];
+            for at in (0..frames).step_by(k) {
+                let n = k.min(frames - at);
+                let wav = &wav[at * HOP..at * HOP + (n - 1) * HOP + N_FFT];
+                sep.frames(&model, &voice, wav, &mut out[at * N_FFT..(at + n) * N_FFT]);
+            }
+            out
+        };
+        let want = run(&mut Separator::new(&model), MAX_FRAMES);
+        for threads in [1, 3, 8] {
+            let mut sep = Separator::with_threads(&model, threads);
+            assert_eq!(run(&mut sep, 3), want, "{threads} threads, 3 frames");
+            let k = sep.capacity();
+            assert_eq!(run(&mut sep, k), want, "{threads} threads, {k} frames");
         }
     }
 }

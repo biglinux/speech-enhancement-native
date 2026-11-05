@@ -140,8 +140,23 @@ fn reflect_pad(x: &[f32]) -> Vec<f32> {
     out
 }
 
-/// The whole call in, the speaker out, same length.
-pub fn isolate(model: &Model, voice: &Voice, audio: &[f32]) -> Result<Vec<f32>, String> {
+/// Threads a whole recording takes by default: one per core of the fastest kind,
+/// at most 8, the most measured.
+pub fn default_threads() -> usize {
+    match ops::cpus::by_speed().1 {
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        n => n,
+    }
+    .clamp(1, 8)
+}
+
+/// The whole call in, the speaker out, same length, on `threads` threads.
+pub fn isolate(
+    model: &Model,
+    voice: &Voice,
+    audio: &[f32],
+    threads: usize,
+) -> Result<Vec<f32>, String> {
     if audio.len() <= PAD {
         return Err(format!("the call must be longer than {PAD} samples"));
     }
@@ -152,11 +167,11 @@ pub fn isolate(model: &Model, voice: &Voice, audio: &[f32]) -> Result<Vec<f32>, 
     let frames = 1 + (x.len() - N_FFT) / HOP;
     let mut sum = vec![0.0f32; x.len()];
     let mut env = vec![0.0f32; x.len()];
-    let mut sep = Separator::new(model);
-    let mut out = vec![0.0; MAX_FRAMES * N_FFT];
+    let mut sep = Separator::with_threads(model, threads);
+    let mut out = vec![0.0; sep.capacity() * N_FFT];
     let mut f = 0;
     while f < frames {
-        let k = (frames - f).min(MAX_FRAMES);
+        let k = (frames - f).min(sep.capacity());
         let at = f * HOP;
         sep.frames(
             model,
