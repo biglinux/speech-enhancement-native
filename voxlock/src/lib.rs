@@ -10,6 +10,7 @@
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 
+mod bundle;
 mod enroll;
 mod ladspa;
 mod linear;
@@ -22,6 +23,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::path::Path;
 use std::sync::Arc;
 
+pub use bundle::write_bundle;
 pub use enroll::Voice;
 pub use separator::{MAX_FRAMES, Separator};
 

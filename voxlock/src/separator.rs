@@ -6,7 +6,7 @@
 //! but their recurrent one takes all bands of all frames as one batch.
 
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
-use crate::linear::{Linear, Work};
+use crate::linear::{Int8, Linear, Work};
 use crate::math::{layer_norm, sigmoid, softmax, tanh_all};
 use crate::tensors::Tensors;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
@@ -67,27 +67,25 @@ pub(crate) struct Weights {
 
 /// The linear layer `name`, its weight shaped `[rows, cols]` or `[rows, cols, 1]`.
 fn linear(t: &Tensors, name: &str, shape: &[usize]) -> Result<Linear, String> {
-    let w = t.get(&format!("{name}.weight"), shape)?;
+    let w = t.int8(&format!("{name}.weight"), shape)?;
     let b = t.get(&format!("{name}.bias"), &shape[..1])?;
-    Ok(Linear::new(&w, b, shape[0], shape[1]))
+    Ok(Linear::new(&w, b, false))
 }
 
 impl Lstm {
-    /// `uint8` picks [`Linear::new_u8`] for both matrices.
+    /// `uint8` gives both matrices uint8 activations.
     fn load(t: &Tensors, rnn: &str, suffix: &str, uint8: bool) -> Result<Self, String> {
-        let linear = if uint8 { Linear::new_u8 } else { Linear::new };
         let b_ih = t.get(&format!("{rnn}.bias_ih_l0{suffix}"), &[GATES])?;
         let b_hh = t.get(&format!("{rnn}.bias_hh_l0{suffix}"), &[GATES])?;
-        let ih = t.get(&format!("{rnn}.weight_ih_l0{suffix}"), &[GATES, FEAT])?;
-        let hh = t.get(&format!("{rnn}.weight_hh_l0{suffix}"), &[GATES, HIDDEN])?;
+        let ih = t.int8(&format!("{rnn}.weight_ih_l0{suffix}"), &[GATES, FEAT])?;
+        let hh = t.int8(&format!("{rnn}.weight_hh_l0{suffix}"), &[GATES, HIDDEN])?;
         Ok(Self {
-            ih: linear(
+            ih: Linear::new(
                 &ih,
                 b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect(),
-                GATES,
-                FEAT,
+                uint8,
             ),
-            hh: linear(&hh, Vec::new(), GATES, HIDDEN),
+            hh: Linear::new(&hh, Vec::new(), uint8),
         })
     }
 }
@@ -128,14 +126,11 @@ impl Weights {
         )?;
         // The 1/sqrt(d_h) of the attention scores, folded into the query.
         let inv = 1.0 / (DH as f32).sqrt();
+        let scaled: Vec<f32> = in_w[..FEAT * FEAT].iter().map(|v| v * inv).collect();
         let query = Linear::new(
-            &in_w[..FEAT * FEAT]
-                .iter()
-                .map(|v| v * inv)
-                .collect::<Vec<_>>(),
+            &Int8::quantize(&scaled, FEAT, FEAT),
             in_b[..FEAT].iter().map(|v| v * inv).collect(),
-            FEAT,
-            FEAT,
+            false,
         );
         let out_w = t.get(
             &format!("{ctx}.attenFuse.multihead_attn.out_proj.weight"),
@@ -183,7 +178,7 @@ impl Weights {
         Ok(Self {
             bands,
             query,
-            fuse: Linear::new(&fuse_w, fuse_b, FEAT, FEAT),
+            fuse: Linear::new(&Int8::quantize(&fuse_w, FEAT, FEAT), fuse_b, false),
             blocks,
         })
     }

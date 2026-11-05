@@ -1,6 +1,7 @@
 //! `model.safetensors`: an 8-byte little-endian header length, a JSON header
 //! giving each tensor's dtype, shape and byte range, then the tensor bytes.
 
+use crate::linear::Int8;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -128,28 +129,80 @@ impl Tensors {
                 })
                 .collect());
         }
-        let e = self
-            .index
-            .get(name)
-            .ok_or_else(|| format!("tensor {name} is missing"))?;
-        if e.dtype != "F32" || e.shape != shape {
-            return Err(format!(
-                "tensor {name}: {} {:?}, expected F32 {shape:?}",
-                e.dtype, e.shape
-            ));
-        }
-        let count = shape.iter().product::<usize>();
-        if e.end - e.start != count * 4 {
-            return Err(format!(
-                "tensor {name}: byte range does not match its shape"
-            ));
-        }
-        Ok(self.data[e.start..e.end]
+        Ok(self
+            .bytes(name, "F32", shape, 4)?
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect())
+    }
+
+    /// The matrix `name` shaped `shape`, its axes after the first taken as columns,
+    /// quantized per row: as a bundle stores it, in `name.q` and `name.scale`, or
+    /// from the f32 tensor.
+    pub fn int8(&self, name: &str, shape: &[usize]) -> Result<Int8, String> {
+        let (rows, cols) = (shape[0], shape[1..].iter().product());
+        let q_name = format!("{name}.q");
+        if !self.index.contains_key(&q_name) {
+            return Ok(Int8::quantize(&self.get(name, shape)?, rows, cols));
+        }
+        let q = self.bytes(&q_name, "I8", &[rows, cols], 1)?;
+        let scale = self.get(&format!("{name}.scale"), &[rows])?;
+        if !scale.iter().all(|s| s.is_finite() && *s > 0.0) || q.contains(&0x80) {
+            return Err(format!("tensor {name}: not int8 rows of the engine"));
+        }
+        Ok(Int8 {
+            q: q.iter().map(|&b| b as i8).collect(),
+            scale,
+            rows,
+            cols,
+        })
+    }
+
+    /// The bytes of tensor `name`, which must be `dtype`, `size` bytes per value,
+    /// and have exactly `shape`.
+    fn bytes(
+        &self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        size: usize,
+    ) -> Result<&[u8], String> {
+        let e = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("tensor {name} is missing"))?;
+        if e.dtype != dtype || e.shape != shape {
+            return Err(format!(
+                "tensor {name}: {} {:?}, expected {dtype} {shape:?}",
+                e.dtype, e.shape
+            ));
+        }
+        if e.end - e.start != shape.iter().product::<usize>() * size {
+            return Err(format!(
+                "tensor {name}: byte range does not match its shape"
+            ));
+        }
+        Ok(&self.data[e.start..e.end])
+    }
+
+    /// Every tensor: name, dtype, shape and bytes, in name order.
+    pub fn entries(&self) -> Vec<(&str, &str, &[usize], &[u8])> {
+        let mut out: Vec<_> = self
+            .index
+            .iter()
+            .map(|(n, e)| {
+                (
+                    n.as_str(),
+                    e.dtype.as_str(),
+                    e.shape.as_slice(),
+                    &self.data[e.start..e.end],
+                )
+            })
+            .collect();
+        out.sort_by_key(|e| e.0);
+        out
     }
 }
 

@@ -119,6 +119,13 @@ ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
     voxlock-isolate --model model.safetensors | ffmpeg -f f32le -ar 16000 -i - out.flac
 ```
 
+`voxlock-bundle CHECKPOINT OUT` writes the engine's own model file, 38 MB
+against the checkpoint's 109 MB (33 MB with xz): the separator's matrices as
+the int8 rows the engine quantizes them to, the rest in f32 as the engine reads
+it, and none of the speaker encoder's embedding head, which the engine does not
+use. Either file loads to the same output, bit for bit, with int16 and with
+uint8 band activations.
+
 The frames of one call share each weight load: every layer except the time
 LSTM's recurrence takes all bands of all frames as one batch
 (`ops::matmul_w8a16`, `ops::matmul_w8a8`), and the time LSTM 16 bands of each
@@ -235,6 +242,24 @@ keeps the audio thread busy 39–46% of each cycle, 70–85% on one thread, for 
 more CPU, and its output matches the plugin run offline on the input the filter
 received to 38–44 dB, the difference the recurrent state leaves from starting
 at another sample.
+
+CPU over a 10 min 39 s recording of 10 minutes of room noise and then 34 s of
+speech, on the i5:
+
+| Chain | Delay | CPU |
+|---|---|---|
+| VoxLock alone | 36 ms | 415 s |
+| DeepFilterNet3 with its voice gate, VoxLock | 102 ms | 39 s, 11 s of it DeepFilterNet3's |
+| DeepFilterNet3 without, VoxLock | 76 ms | 75 s, 10 s DeepFilterNet3's |
+| DPDFNet without, VoxLock | 96 ms | 81 s, 40 s DPDFNet's |
+
+Without its gate, DeepFilterNet3 leaves 3.7% of the noise's hops above -60
+dBFS, and each wakes the separator for its frames and their warm-up. Over the
+pauses the output is the denoiser's, sample for sample, but where the separator
+woke. In the stretches of 10 Krisp recordings where only another person speaks,
+DPDFNet then VoxLock leaves -80.7 dB of them on average with the gate, and -79.8
+without; the worst recording, whose distant voice stays below the level and
+Silero's threshold, leaves -71.6 dB against -87.2.
 
 ## Tools
 

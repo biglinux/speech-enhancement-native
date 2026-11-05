@@ -1,7 +1,7 @@
 //! W8A16 linear layer: int8 weights with one scale per output row, int16
 //! activations with one scale per input vector, exact i32 sums
-//! (`ops::matmul_w8a16`) and an f32 bias. [`Linear::new_u8`] takes asymmetric
-//! uint8 activations instead (`ops::matmul_w8a8`, AVX-VNNI).
+//! (`ops::matmul_w8a16`) and an f32 bias, or asymmetric uint8 activations
+//! instead (`ops::matmul_w8a8`, AVX-VNNI).
 
 /// Widest input and output of any layer.
 pub const MAX_DIM: usize = 1024;
@@ -38,56 +38,83 @@ impl Work {
     }
 }
 
-/// `w` quantized per row into a zero-padded `rows_p × cols_p` matrix, and its scales.
-fn quantize_rows(w: &[f32], rows: usize, cols: usize, cols_p: usize) -> (Vec<i8>, Vec<f32>) {
-    let rows_p = rows.next_multiple_of(8);
-    let mut q = vec![0i8; rows_p * cols_p];
-    let mut scale = vec![1.0; rows_p];
-    for r in 0..rows {
-        let row = &w[r * cols..(r + 1) * cols];
-        let peak = row.iter().fold(0f32, |m, v| m.max(v.abs()));
-        if peak > 0.0 {
-            scale[r] = peak / 127.0;
-        }
-        for (j, &v) in row.iter().enumerate() {
-            q[r * cols_p + j] = (v / scale[r]).round().clamp(-127.0, 127.0) as i8;
-        }
-    }
-    (q, scale)
+/// A matrix quantized per row: `q` row-major `rows × cols`, the row `r` of the
+/// matrix being about `q[r] · scale[r]`.
+pub struct Int8 {
+    pub q: Vec<i8>,
+    pub scale: Vec<f32>,
+    pub rows: usize,
+    pub cols: usize,
 }
 
-impl Linear {
-    /// `w` is row-major `rows × cols`; `bias` has one value per row, or none.
-    pub fn new(w: &[f32], bias: Vec<f32>, rows: usize, cols: usize) -> Self {
-        assert!(w.len() == rows * cols && rows <= MAX_DIM && cols <= MAX_DIM);
-        assert!(bias.is_empty() || bias.len() == rows);
-        let (rows_p, cols_p) = (rows.next_multiple_of(8), cols.next_multiple_of(2));
-        let (q, scale) = quantize_rows(w, rows, cols, cols_p);
-        let bytes: Vec<u8> = q.iter().map(|&v| v as u8).collect();
-        let packed =
-            ops::pack_format::pack_matrix(&bytes, rows_p, cols_p).expect("padded geometry");
+impl Int8 {
+    /// `w` row-major `rows × cols`: each row's peak becomes ±127.
+    pub fn quantize(w: &[f32], rows: usize, cols: usize) -> Self {
+        assert_eq!(w.len(), rows * cols);
+        let mut q = vec![0i8; rows * cols];
+        let mut scale = vec![1.0; rows];
+        for r in 0..rows {
+            let row = &w[r * cols..(r + 1) * cols];
+            let peak = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+            if peak > 0.0 {
+                scale[r] = peak / 127.0;
+            }
+            for (j, &v) in row.iter().enumerate() {
+                q[r * cols + j] = (v / scale[r]).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
         Self {
-            w: packed.into_iter().map(|b| b as i8).collect(),
-            sums: Vec::new(),
+            q,
             scale,
-            bias,
             rows,
             cols,
         }
     }
 
-    /// [`Linear::new`] taking uint8 activations; needs AVX-VNNI to be fast.
-    pub fn new_u8(w: &[f32], bias: Vec<f32>, rows: usize, cols: usize) -> Self {
-        assert!(w.len() == rows * cols && rows <= MAX_DIM && cols <= MAX_DIM);
+    /// `q` zero-padded to `rows_p × cols_p`, and the scales to `rows_p` with ones.
+    fn padded(&self, rows_p: usize, cols_p: usize) -> (Vec<i8>, Vec<f32>) {
+        let mut q = vec![0i8; rows_p * cols_p];
+        for r in 0..self.rows {
+            q[r * cols_p..r * cols_p + self.cols]
+                .copy_from_slice(&self.q[r * self.cols..(r + 1) * self.cols]);
+        }
+        let mut scale = self.scale.clone();
+        scale.resize(rows_p, 1.0);
+        (q, scale)
+    }
+}
+
+impl Linear {
+    /// `bias` has one value per row, or none. `uint8` takes asymmetric uint8
+    /// activations, which needs AVX-VNNI to be fast; else int16.
+    pub fn new(m: &Int8, bias: Vec<f32>, uint8: bool) -> Self {
+        let (rows, cols) = (m.rows, m.cols);
+        assert!(m.q.len() == rows * cols && m.scale.len() == rows);
+        assert!(rows <= MAX_DIM && cols <= MAX_DIM);
         assert!(bias.is_empty() || bias.len() == rows);
-        let (rows_p, cols_p) = (rows.next_multiple_of(8), cols.next_multiple_of(4));
-        let (q, scale) = quantize_rows(w, rows, cols, cols_p);
-        let sums = q
-            .chunks_exact(cols_p)
-            .map(|row| row.iter().map(|&v| i32::from(v)).sum())
-            .collect();
+        let rows_p = rows.next_multiple_of(8);
+        let (w, sums, scale) = if uint8 {
+            let cols_p = cols.next_multiple_of(4);
+            let (q, scale) = m.padded(rows_p, cols_p);
+            let sums = q
+                .chunks_exact(cols_p)
+                .map(|row| row.iter().map(|&v| i32::from(v)).sum())
+                .collect();
+            (ops::pack_quads(&q, rows_p, cols_p), sums, scale)
+        } else {
+            let cols_p = cols.next_multiple_of(2);
+            let (q, scale) = m.padded(rows_p, cols_p);
+            let bytes: Vec<u8> = q.iter().map(|&v| v as u8).collect();
+            let packed =
+                ops::pack_format::pack_matrix(&bytes, rows_p, cols_p).expect("padded geometry");
+            (
+                packed.into_iter().map(|b| b as i8).collect(),
+                Vec::new(),
+                scale,
+            )
+        };
         Self {
-            w: ops::pack_quads(&q, rows_p, cols_p),
+            w,
             sums,
             scale,
             bias,
@@ -202,11 +229,7 @@ mod tests {
             .collect();
         let bias: Vec<f32> = (0..rows).map(|r| r as f32).collect();
         for uint8 in [false, true] {
-            let layer = if uint8 {
-                Linear::new_u8(&w, bias.clone(), rows, cols)
-            } else {
-                Linear::new(&w, bias.clone(), rows, cols)
-            };
+            let layer = Linear::new(&Int8::quantize(&w, rows, cols), bias.clone(), uint8);
             let ys = 16;
             let mut y = vec![0.0; n * ys];
             layer.apply(&x, cols, &mut y, ys, n, &mut Work::new(n));
