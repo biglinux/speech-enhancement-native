@@ -386,7 +386,7 @@ impl Listener {
 }
 
 /// Opens at `open_at`; closes after `HOLD_CHUNKS` chunks in a row below half of it.
-struct Hysteresis {
+pub struct Hysteresis {
     open_at: f32,
     is_open: bool,
     quiet: u32,
@@ -401,7 +401,14 @@ impl Hysteresis {
         }
     }
 
-    fn step(&mut self, probability: f32) -> bool {
+    /// The voice gate's decision at its normal sensitivity, for Silero.
+    #[must_use]
+    pub const fn normal() -> Self {
+        Self::new(OPEN_AT[2])
+    }
+
+    /// Whether speech is on after a chunk of this probability.
+    pub fn step(&mut self, probability: f32) -> bool {
         if probability >= self.open_at {
             self.is_open = true;
             self.quiet = 0;

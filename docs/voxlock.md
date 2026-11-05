@@ -175,14 +175,40 @@ Build it with `cargo build --profile release-unwind -p voxlock`: unwinding lets
 it catch a panic at the C ABI and report a failed `instantiate`, as DPDFNet
 does, and costs it nothing measurable. It resamples to 16 kHz, streams through
 the separator one hop to `MAX_FRAMES` frames per run, and resamples back, so the
-output stops at 7.6 kHz.
+separated output stops at 7.6 kHz. While it does not separate, it passes the 48
+kHz input through as late as the separated output, at full bandwidth, and
+cross-fades between the two over 8 ms.
+
+With the speech gate on, a frame is separated while Silero VAD hears speech,
+with the voice gate's decision at its normal sensitivity (speech opens it, 320
+ms of quiet closes it), or while any hop of its window reaches -60 dBFS. The
+separator rests otherwise. A denoiser placed before the plugin, DPDFNet or
+DeepFilterNet3, then leaves VoxLock only the speech to work on, anyone's, and
+its pauses pass at full bandwidth. That needs the denoiser to leave the pauses
+quiet: alone, VoxLock hears room noise above the level and separates
+throughout, which also lowers that noise. VoxLock's detector adds no delay, as
+it hears only chunks already in; a denoiser's voice gate adds its look-ahead
+and quiets the pauses. DeepFilterNet3 delays 40 ms without its gate and 66 ms
+with it (DeepFilterNet3-LL 20 and 66, DPDFNet 60 and 66), and VoxLock adds 36. The level needs no detector: a frame's window
+holds a hop three hops before the frame's output does, so the first sample of
+any audible onset already comes out separated, and so does the last before
+silence. The detector bridges the quieter moments inside speech; each hop
+follows its decision after the chunk before the hop's own, so the output does
+not depend on the block size. When the separator starts again, its state starts
+from zero, three frames back, the frames whose overlap-add its first output
+completes.
 
 | Port | Direction | Meaning |
 |---|---|---|
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `latency` | control out | 1725 samples (35.9 ms): 511 at 16 kHz for the overlap-add and the hop, and 96 for each resampler |
 | 3 `Processing fault` | control out | 1 after a panic or a non-finite output: silence until the next `activate` |
-| 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through, as late as the separated output |
+| 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through |
+| 5 `Speech gate` | control in | 1 (default): the separator rests while no one speaks; 0: it also works on the pauses, where alone it lowers the noise |
+
+PipeWire 1.6 shows a filter-chain's input controls in the node's `Props` and
+not its output controls, so an application cannot read `Isolating`; the saved
+voice file below tells it instead.
 
 The model is `$VOXLOCK_NATIVE_MODEL`, else
 `/usr/share/voxlock-native/model.safetensors`; `instantiate` fails without it.
@@ -191,9 +217,10 @@ The voice is `$VOXLOCK_NATIVE_VOICE`, else
 the speaker, raw f32 little-endian 16 kHz mono, the format `voxlock-isolate
 --voice` reads. A voice file that exists but does not enroll fails
 `instantiate`. Without the default file, the plugin enrolls the first 6 s of
-speech it hears, the 512-sample chunks Silero VAD scores at 0.5 or more; a
-worker thread keeps the loudest 3 s and enrolls them, and run() only hands it the
-samples. That voice lasts as long as the instance.
+speech it hears, the chunks Silero VAD scores at 0.5 or more; a worker thread
+keeps the loudest 3 s, enrolls them and saves them as the default file, readable
+by its owner only, and run() only hands it the samples. The next stream starts
+with that voice; deleting the file makes the plugin learn the voice again.
 
 ```text
 filter.graph = {
@@ -215,6 +242,24 @@ at another sample.
 `model.safetensors` (`reference.py`, 127 dB against ORT f32) and the scorer
 (`fidelity.py`). They need `numpy` on OpenBLAS (netlib's reference BLAS is
 too slow), `onnxruntime`, `soundfile` and the `voxlock` Python package.
+
+CPU over a 10 min 39 s recording of 10 minutes of room noise and then 34 s of
+speech, on the i5:
+
+| Chain | Delay | CPU |
+|---|---|---|
+| VoxLock alone | 36 ms | 415 s |
+| DeepFilterNet3 with its voice gate, VoxLock | 102 ms | 39 s, 11 s of it DeepFilterNet3's |
+| DeepFilterNet3 without, VoxLock | 76 ms | 75 s, 10 s DeepFilterNet3's |
+| DPDFNet without, VoxLock | 96 ms | 81 s, 40 s DPDFNet's |
+
+Without its gate, DeepFilterNet3 leaves 3.7% of the noise's hops above -60
+dBFS, and each wakes the separator for its frames and their warm-up. Over the
+pauses the output is the denoiser's, sample for sample, but where the separator
+woke. In the stretches of 10 Krisp recordings where only another person speaks,
+DPDFNet then VoxLock leaves -80.7 dB of them on average with the gate, and -79.8
+without; the worst recording, whose distant voice stays below the level and
+Silero's threshold, leaves -71.6 dB against -87.2.
 
 ```sh
 fidelity.py --snapshot ~/.cache/huggingface/hub/models--arbazsiddiqui--voxlock/snapshots/<rev> \

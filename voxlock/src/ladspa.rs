@@ -5,12 +5,14 @@
 //! The model is `VOXLOCK_NATIVE_MODEL`, else `/usr/share/voxlock-native/model.safetensors`.
 //! The voice is `VOXLOCK_NATIVE_VOICE`, else `$XDG_DATA_HOME/voxlock-native/voice.f32`:
 //! 3 to 30 s of the speaker, raw f32 little-endian 16 kHz mono. Without the default
-//! file the plugin enrolls the first speech it hears, on a worker thread, and passes
-//! the input through, as late as the separated output, until then.
+//! file the plugin enrolls the first speech it hears, on a worker thread, saves
+//! that voice as the default file, and passes the input through, as late as the
+//! separated output, until then. With the speech gate on, it also passes the input
+//! through, without running the separator, while Silero VAD hears no speech.
 use crate::stream::{DELAY, Stream};
 use crate::{Model, SAMPLE_RATE, VOICE_LEN, Voice};
 use ops::resample::{Down3, LPF_DELAY, Up3};
-use silero_vad::{CHUNK, Detector};
+use silero_vad::{CHUNK, Detector, Hysteresis};
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -25,16 +27,21 @@ const PORT_AUDIO: c_int = 0x8;
 const HINT_BOUNDED_BELOW: c_int = 0x1;
 const HINT_TOGGLED: c_int = 0x4;
 const HINT_INTEGER: c_int = 0x20;
+const HINT_DEFAULT_1: c_int = 0x240;
 // Port indices are public contract: hosts address controls by index, so new ports
 // are only appended.
-const PORT_COUNT: usize = 5;
+const PORT_COUNT: usize = 6;
 /// 48 kHz input to output: the low-pass of each resampler and the stream's delay.
 const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;
 /// Host samples handled at once; longer runs go in slices.
 const SLICE: usize = 1536;
+/// The cross-fade between the separated output and the passed-through input
+/// (8 ms).
+const FADE: f32 = 384.0;
 /// Speech the automatic enrollment collects; `Model::enroll` keeps its loudest 3 s.
 const ENROLL_LEN: usize = 2 * VOICE_LEN;
-/// Silero's usual decision threshold.
+/// The probability a chunk needs to join the enrollment: Silero's usual
+/// threshold, stricter than the gate's, so the voice sample holds clear speech.
 const SPEECH: f32 = 0.5;
 /// A voice file holds at most this many samples.
 const VOICE_LIMIT: usize = 30 * SAMPLE_RATE;
@@ -78,6 +85,7 @@ static PORTS: [c_int; PORT_COUNT] = [
     PORT_OUTPUT | PORT_CONTROL,
     PORT_OUTPUT | PORT_CONTROL,
     PORT_OUTPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
 ];
 static NAMES: Names = Names([
     c"Input".as_ptr(),
@@ -85,6 +93,7 @@ static NAMES: Names = Names([
     c"latency".as_ptr(),
     c"Processing fault".as_ptr(),
     c"Isolating".as_ptr(),
+    c"Speech gate".as_ptr(),
 ]);
 static HINTS: [Hint; PORT_COUNT] = [
     Hint {
@@ -110,6 +119,13 @@ static HINTS: [Hint; PORT_COUNT] = [
     // 1 once a voice is enrolled; 0 while the input passes through.
     Hint {
         descriptor: HINT_TOGGLED,
+        lower: 0.0,
+        upper: 1.0,
+    },
+    // On: the separator rests while no one speaks, for a denoiser placed before
+    // the plugin. Off: it also works on the pauses, where it lowers the noise.
+    Hint {
+        descriptor: HINT_TOGGLED | HINT_DEFAULT_1,
         lower: 0.0,
         upper: 1.0,
     },
@@ -160,6 +176,8 @@ struct Enrollment {
     state: AtomicU8,
     stop: AtomicBool,
     speech: Box<[AtomicU32]>,
+    /// Where the worker saves the voice it enrolled.
+    save_to: Option<PathBuf>,
 }
 
 impl Enrollment {
@@ -171,15 +189,20 @@ impl Enrollment {
                 }
                 std::thread::park();
             }
-            let sample: Vec<f32> = self
+            let speech: Vec<f32> = self
                 .speech
                 .iter()
                 .map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
                 .collect();
-            match no_unwind(Err(String::new()), || model.enroll(&sample)) {
+            let sample = crate::loud_sample(&speech, 30);
+            match no_unwind(Err(String::new()), || model.enroll(sample)) {
                 Ok(voice) => {
                     let _ = self.voice.set(voice);
                     self.state.store(DONE, Ordering::Release);
+                    // A failed save only leaves the next stream to enroll again.
+                    if let Some(path) = &self.save_to {
+                        let _ = save_voice(path, sample);
+                    }
                     return;
                 }
                 // Hear more speech and try again.
@@ -189,11 +212,16 @@ impl Enrollment {
     }
 }
 
-/// Feeds the automatic enrollment the 16 kHz input, in Silero chunks.
+/// Silero VAD over the 16 kHz input, in chunks: it opens the speech gate and
+/// feeds the automatic enrollment.
 struct Listener {
     detector: Box<Detector>,
     chunk: [f32; CHUNK],
     in_chunk: usize,
+    gate: Hysteresis,
+    /// The gate's decision after the last complete chunk.
+    speech: bool,
+    /// Speech handed to the enrollment so far.
     filled: usize,
 }
 
@@ -201,26 +229,40 @@ struct Instance {
     model: Arc<Model>,
     enrollment: Arc<Enrollment>,
     worker: Option<JoinHandle<()>>,
-    listener: Option<Listener>,
+    listener: Listener,
+    /// The speech gate control, read at each run.
+    gated: bool,
     stream: Stream,
     down: Down3,
     up: Up3,
     low: Vec<f32>,
     separated: Vec<f32>,
+    from_separator: Vec<bool>,
     high: Vec<f32>,
     /// 48 kHz output not yet handed to the host: the resamplers work in 16 kHz
     /// samples, so a run can produce up to two samples ahead.
     queue: [f32; 2 * SLICE],
+    /// Whether each queued sample stands for a separated one.
+    queue_separated: [bool; 2 * SLICE],
     head: usize,
     len: usize,
+    /// The 16 kHz separation flags, the newest in bit 0: `Up3` delays its input
+    /// by `LPF_DELAY`, 32 samples at 16 kHz.
+    flags: u64,
+    /// The 48 kHz input, [`LATENCY`] samples late: what the plugin passes through
+    /// while it does not separate, at full bandwidth.
+    dry: Box<[f32; LATENCY]>,
+    dry_at: usize,
+    /// The separated output's share of the output, sliding over [`FADE`] samples.
+    wet: f32,
     ports: [*mut f32; PORT_COUNT],
     fault: bool,
 }
 
 impl Instance {
     /// With `voice`, isolates it from the first sample; without, enrolls the first
-    /// speech it hears.
-    fn new(model: Arc<Model>, voice: Option<Voice>) -> Self {
+    /// speech it hears and saves that voice to `save_to`.
+    fn new(model: Arc<Model>, voice: Option<Voice>, save_to: Option<PathBuf>) -> Self {
         let auto = voice.is_none();
         let enrollment = Arc::new(Enrollment {
             voice: OnceLock::new(),
@@ -229,9 +271,9 @@ impl Instance {
             speech: (0..if auto { ENROLL_LEN } else { 0 })
                 .map(|_| AtomicU32::new(0))
                 .collect(),
+            save_to,
         });
         let mut worker = None;
-        let mut listener = None;
         match voice {
             Some(v) => {
                 let _ = enrollment.voice.set(v);
@@ -239,14 +281,16 @@ impl Instance {
             None => {
                 let (m, e) = (Arc::clone(&model), Arc::clone(&enrollment));
                 worker = Some(std::thread::spawn(move || e.worker(&m)));
-                listener = Some(Listener {
-                    detector: Box::new(Detector::new(1024)),
-                    chunk: [0.0; CHUNK],
-                    in_chunk: 0,
-                    filled: 0,
-                });
             }
         }
+        let listener = Listener {
+            detector: Box::new(Detector::new(1024)),
+            chunk: [0.0; CHUNK],
+            in_chunk: 0,
+            gate: Hysteresis::normal(),
+            speech: false,
+            filled: 0,
+        };
         let low_max = SLICE / 3 + 1;
         Self {
             stream: Stream::new(&model),
@@ -254,14 +298,21 @@ impl Instance {
             enrollment,
             worker,
             listener,
+            gated: true,
             down: Down3::new(SLICE),
             up: Up3::new(low_max),
             low: Vec::with_capacity(low_max),
             separated: vec![0.0; low_max],
+            from_separator: vec![false; low_max],
             high: Vec::with_capacity(3 * low_max),
             queue: [0.0; 2 * SLICE],
+            queue_separated: [false; 2 * SLICE],
             head: 0,
             len: 0,
+            flags: 0,
+            dry: Box::new([0.0; LATENCY]),
+            dry_at: 0,
+            wet: 0.0,
             ports: [std::ptr::null_mut(); PORT_COUNT],
             fault: false,
         }
@@ -274,48 +325,48 @@ impl Instance {
         self.up = Up3::new(low_max);
         self.head = 0;
         self.len = 0;
+        self.flags = 0;
+        self.dry.fill(0.0);
+        self.dry_at = 0;
+        self.wet = 0.0;
         self.fault = false;
-        if let Some(l) = &mut self.listener {
-            l.detector.reset();
-            l.in_chunk = 0;
-            if self.enrollment.state.load(Ordering::Acquire) == COLLECTING {
-                l.filled = 0;
-            }
+        let l = &mut self.listener;
+        l.detector.reset();
+        l.in_chunk = 0;
+        l.gate = Hysteresis::normal();
+        l.speech = false;
+        if self.enrollment.state.load(Ordering::Acquire) == COLLECTING {
+            l.filled = 0;
         }
     }
 
-    /// Hands chunks of speech to the enrollment until it has [`ENROLL_LEN`].
-    fn listen(&mut self) {
-        let e = &self.enrollment;
-        let Some(l) = &mut self.listener else {
-            return;
-        };
-        if e.state.load(Ordering::Acquire) == DONE {
+    /// Hears `low[at..at + n]`, which ends at or before the end of a chunk: a
+    /// complete chunk updates the gate and, while the enrollment collects, joins it
+    /// if it is clear speech.
+    fn listen(&mut self, at: usize, n: usize) {
+        let l = &mut self.listener;
+        l.chunk[l.in_chunk..l.in_chunk + n].copy_from_slice(&self.low[at..at + n]);
+        l.in_chunk += n;
+        if l.in_chunk < CHUNK {
             return;
         }
-        for &x in &self.low {
-            l.chunk[l.in_chunk] = x;
-            l.in_chunk += 1;
-            if l.in_chunk < CHUNK {
-                continue;
-            }
-            l.in_chunk = 0;
-            if l.detector.process(&l.chunk) < SPEECH
-                || e.state.load(Ordering::Acquire) != COLLECTING
-            {
-                continue;
-            }
-            let take = CHUNK.min(ENROLL_LEN - l.filled);
-            for (d, &v) in e.speech[l.filled..l.filled + take].iter().zip(&l.chunk) {
-                d.store(v.to_bits(), Ordering::Relaxed);
-            }
-            l.filled += take;
-            if l.filled == ENROLL_LEN {
-                l.filled = 0;
-                e.state.store(FULL, Ordering::Release);
-                if let Some(w) = &self.worker {
-                    w.thread().unpark();
-                }
+        l.in_chunk = 0;
+        let p = l.detector.process(&l.chunk);
+        l.speech = l.gate.step(p);
+        let e = &self.enrollment;
+        if p < SPEECH || e.state.load(Ordering::Acquire) != COLLECTING {
+            return;
+        }
+        let take = CHUNK.min(ENROLL_LEN - l.filled);
+        for (d, &v) in e.speech[l.filled..l.filled + take].iter().zip(&l.chunk) {
+            d.store(v.to_bits(), Ordering::Relaxed);
+        }
+        l.filled += take;
+        if l.filled == ENROLL_LEN {
+            l.filled = 0;
+            e.state.store(FULL, Ordering::Release);
+            if let Some(w) = &self.worker {
+                w.thread().unpark();
             }
         }
     }
@@ -333,24 +384,48 @@ impl Instance {
             };
         }
         self.down.process(&x[..n], &mut self.low);
-        self.listen();
         let m = self.low.len();
-        let voice = self.enrollment.voice.get();
-        self.stream
-            .process(&self.model, voice, &self.low, &mut self.separated[..m]);
+        // Up to each chunk's end, so the decision a hop is separated by, the one
+        // after the chunk before its own, does not depend on the block size.
+        let mut at = 0;
+        while at < m {
+            let len = (CHUNK - self.listener.in_chunk).min(m - at);
+            let open = !self.gated || self.listener.speech;
+            let voice = self.enrollment.voice.get();
+            let r = at..at + len;
+            let (x, y) = (&self.low[r.clone()], &mut self.separated[r.clone()]);
+            self.stream
+                .process(&self.model, voice, open, x, y, &mut self.from_separator[r]);
+            self.listen(at, len);
+            at += len;
+        }
         if !self.separated[..m].iter().all(|v| v.is_finite()) {
             self.fault = true;
         }
         self.up.process(&self.separated[..m], &mut self.high);
-        for &v in &self.high {
-            self.queue[(self.head + self.len) % self.queue.len()] = v;
-            self.len += 1;
+        for (j, three) in self.high.as_chunks::<3>().0.iter().enumerate() {
+            self.flags = (self.flags << 1) | u64::from(self.from_separator[j]);
+            let separated = self.flags >> (LPF_DELAY / 3) & 1 == 1;
+            for &v in three {
+                let at = (self.head + self.len) % self.queue.len();
+                (self.queue[at], self.queue_separated[at]) = (v, separated);
+                self.len += 1;
+            }
         }
         for k in 0..n {
+            let dry = std::mem::replace(&mut self.dry[self.dry_at], x[k]);
+            self.dry_at = (self.dry_at + 1) % LATENCY;
+            let target = if self.queue_separated[self.head] {
+                1.0
+            } else {
+                0.0
+            };
+            let step = (target - self.wet).clamp(-1.0 / FADE, 1.0 / FADE);
+            self.wet = (self.wet + step).clamp(0.0, 1.0);
             let v = if self.fault {
                 0.0
             } else {
-                self.queue[self.head]
+                self.wet * self.queue[self.head] + (1.0 - self.wet) * dry
             };
             self.head = (self.head + 1) % self.queue.len();
             self.len -= 1;
@@ -377,24 +452,55 @@ fn model_path() -> PathBuf {
     )
 }
 
-/// The configured voice sample; `None` when no file is configured and the
-/// default one does not exist.
-fn voice_sample() -> Result<Option<Vec<f32>>, String> {
+/// Where the voice comes from.
+enum VoiceSource {
+    /// A file's sample.
+    File(Vec<f32>),
+    /// The first speech heard, saved to the default file when there is one.
+    Heard(Option<PathBuf>),
+}
+
+fn voice_source() -> Result<VoiceSource, String> {
     if let Some(path) = std::env::var_os("VOXLOCK_NATIVE_VOICE") {
-        return read_voice(Path::new(&path)).map(Some);
+        return read_voice(Path::new(&path)).map(VoiceSource::File);
     }
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")));
     let Some(data) = data else {
-        return Ok(None);
+        return Ok(VoiceSource::Heard(None));
     };
     let path = data.join("voxlock-native/voice.f32");
     match std::fs::metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => read_voice(&path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VoiceSource::Heard(Some(path))),
+        _ => read_voice(&path).map(VoiceSource::File),
     }
+}
+
+/// Replaces `path` with `sample`, readable by its owner only: a recording of a
+/// voice.
+fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static SAVES: AtomicU32 = AtomicU32::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_added_extension(format!("{}-{n}.tmp", std::process::id()));
+    let bytes: Vec<u8> = sample.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
@@ -432,15 +538,15 @@ unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_
             }
         };
         drop(cache);
-        let voice = match voice_sample() {
-            Ok(Some(sample)) => match model.enroll(&sample) {
-                Ok(v) => Some(v),
+        let instance = match voice_source() {
+            Ok(VoiceSource::File(sample)) => match model.enroll(&sample) {
+                Ok(v) => Instance::new(model, Some(v), None),
                 Err(_) => return std::ptr::null_mut(),
             },
-            Ok(None) => None,
+            Ok(VoiceSource::Heard(save_to)) => Instance::new(model, None, save_to),
             Err(_) => return std::ptr::null_mut(),
         };
-        Box::into_raw(Box::new(Instance::new(model, voice))).cast()
+        Box::into_raw(Box::new(instance)).cast()
     })
 }
 
@@ -473,10 +579,12 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
     let Some(i) = (unsafe { h.cast::<Instance>().as_mut() }) else {
         return;
     };
-    let [input, output, latency, fault, isolating] = i.ports;
+    let [input, output, latency, fault, isolating, gate] = i.ports;
     if input.is_null() || output.is_null() {
         return;
     }
+    // SAFETY: a connected control port points to one float.
+    i.gated = gate.is_null() || unsafe { *gate } >= 0.5;
     let n = n as usize;
     let ran = no_unwind(false, || {
         for start in (0..n).step_by(SLICE) {
@@ -534,6 +642,7 @@ mod tests {
     const LATENCY_PORT: usize = 2;
     const FAULT_PORT: usize = 3;
     const ISOLATING_PORT: usize = 4;
+    const GATE_PORT: usize = 5;
 
     /// Runs `input` through `instance` in blocks of `block`, input and output in
     /// one buffer as hosts may pass them; returns the output and the latency,
@@ -581,7 +690,7 @@ mod tests {
     fn with_voice() -> Instance {
         let model = Arc::new(synthetic_model());
         let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
-        Instance::new(model, Some(voice))
+        Instance::new(model, Some(voice), None)
     }
 
     /// The test speech, 48 kHz, repeated `times`.
@@ -599,17 +708,33 @@ mod tests {
         one.repeat(times)
     }
 
-    // Without a voice the output is the input, `LATENCY` samples late: the lag of
-    // the best match, and a close one.
+    // Without a voice the output is the full-band input, `LATENCY` samples late.
     #[test]
     fn passthrough_reports_its_latency() {
-        let mut instance = Instance::new(Arc::new(synthetic_model()), None);
-        instance.listener = None;
+        let instance = Instance::new(Arc::new(synthetic_model()), None, None);
+        // Never enrolls.
+        instance.enrollment.state.store(DONE, Ordering::Release);
         let x = tones(24000);
         let (y, ports) = run_plugin(instance, &x, 480);
         assert_eq!(ports, [LATENCY as f32, 0.0, 0.0]);
+        assert_eq!(&y[LATENCY..], &x[..x.len() - LATENCY]);
+    }
+
+    // The 16 kHz round trip the separated output takes is `LATENCY` late too, so
+    // the cross-fade joins aligned signals: its best match, and a close one.
+    #[test]
+    fn round_trip_has_the_same_latency() {
+        let model = synthetic_model();
+        let x = tones(24000);
+        let (mut down, mut up, mut stream) =
+            (Down3::new(x.len()), Up3::new(x.len()), Stream::new(&model));
+        let (mut low, mut y) = (Vec::new(), Vec::new());
+        down.process(&x, &mut low);
+        let (mut mid, mut sep) = (vec![0.0; low.len()], vec![false; low.len()]);
+        stream.process(&model, None, true, &low, &mut mid, &mut sep);
+        up.process(&mid, &mut y);
         let err = |lag: usize| -> f32 {
-            let (a, b) = (&x[4000..x.len() - lag], &y[4000 + lag..]);
+            let (a, b) = (&x[4000..x.len() - lag], &y[4000 + lag..x.len()]);
             let e: f32 = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum();
             e / a.iter().map(|v| v * v).sum::<f32>()
         };
@@ -660,7 +785,7 @@ mod tests {
     fn run_never_allocates() {
         for instance in [
             with_voice(),
-            Instance::new(Arc::new(synthetic_model()), None),
+            Instance::new(Arc::new(synthetic_model()), None, None),
         ] {
             let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
             let mut ports = [0.0f32; 3];
@@ -686,10 +811,14 @@ mod tests {
         }
     }
 
-    // Without a voice file the plugin enrolls the speech it hears, then isolates.
+    // Without a voice file the plugin enrolls the speech it hears, isolates it,
+    // and saves the 3 s it enrolled, readable by its owner only.
     #[test]
-    fn enrolls_from_speech() {
-        let instance = Instance::new(Arc::new(synthetic_model()), None);
+    fn enrolls_from_speech_and_saves_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("voxlock-enroll-{}", std::process::id()));
+        let path = dir.join("voxlock-native/voice.f32");
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Some(path.clone()));
         let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
         let mut isolating = -1.0f32;
         let mut buf = speech(4);
@@ -703,9 +832,8 @@ mod tests {
             run(h, 480);
             assert_eq!(isolating, 0.0);
             run(h, buf.len() as c_ulong);
-            let enrollment = &h.cast::<Instance>().as_ref().unwrap().enrollment;
             for _ in 0..600 {
-                if enrollment.voice.get().is_some() {
+                if path.exists() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -713,6 +841,46 @@ mod tests {
             run(h, 480);
             assert_eq!(isolating, 1.0);
             cleanup(h);
+        }
+        let saved = read_voice(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((saved.len(), mode & 0o777), (VOICE_LEN, 0o600));
+    }
+
+    // With the gate on, the separator rests through silence and starts again on
+    // speech; off, it runs throughout.
+    #[test]
+    fn gate_rests_without_speech() {
+        let mut input = speech(1);
+        let talk = input.len();
+        input.resize(talk + 3 * 48000, 0.0);
+        input.extend(speech(1));
+        for (gate, rests) in [(1.0f32, true), (0.0, false)] {
+            let h: *mut c_void = Box::into_raw(Box::new(with_voice())).cast();
+            let mut gate = gate;
+            let mut buf = input.clone();
+            // SAFETY: `h` is live until cleanup below, and every connected buffer
+            // outlives the runs.
+            unsafe {
+                connect(h, GATE_PORT as c_ulong, &raw mut gate);
+                activate(h);
+                let stream = &h.cast::<Instance>().as_ref().unwrap().stream;
+                let mut at = 0;
+                for (len, separating, part) in [
+                    (talk, true, "speech"),
+                    (3 * 48000, !rests, "silence"),
+                    (talk, true, "speech again"),
+                ] {
+                    let piece = buf[at..at + len].as_mut_ptr();
+                    connect(h, 0, piece);
+                    connect(h, 1, piece);
+                    run(h, len as c_ulong);
+                    assert_eq!(stream.separating(), separating, "gate {gate}, {part}");
+                    at += len;
+                }
+                cleanup(h);
+            }
         }
     }
 }
