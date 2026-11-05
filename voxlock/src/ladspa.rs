@@ -13,7 +13,7 @@
 //! gate to its own output instead, the look-ahead it needs coming from the
 //! denoiser's delay and its own.
 use crate::stream::{DELAY, Separate, Stream};
-use crate::{Model, SAMPLE_RATE, VOICE_LEN, Voice};
+use crate::{HOP, MAX_FRAMES, Model, SAMPLE_RATE, VOICE_LEN, Voice};
 use ops::resample::{Down3, LPF_DELAY, Up3};
 use silero_vad::{CHUNK, Detector, Hysteresis, VoiceGate};
 use std::ffi::{c_char, c_int, c_ulong, c_void};
@@ -39,8 +39,10 @@ const HINT_DEFAULT_1: c_int = 0x240;
 const PORT_COUNT: usize = 11;
 /// 48 kHz input to output: the low-pass of each resampler and the stream's delay.
 const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;
-/// Host samples handled at once; longer runs go in slices.
-const SLICE: usize = 1536;
+/// Host samples handled at once, the separator's batch of hops; longer runs go
+/// in slices.
+const SLICE: usize = 3 * MAX_FRAMES * HOP;
+
 /// The cross-fade between the separated output and the passed-through input
 /// (8 ms).
 const FADE: f32 = 384.0;
@@ -422,7 +424,8 @@ impl Instance {
 
     /// Hears `low[at..at + n]`, which ends at or before the end of a chunk: a
     /// complete chunk updates the gate and, while the enrollment collects, joins it
-    /// if it is clear speech. Gated by `Raw`, only the enrollment needs it.
+    /// if it is clear speech. With the speech gate off or gated by `Raw`, only the
+    /// enrollment needs it.
     fn listen(&mut self, at: usize, n: usize) {
         let l = &mut self.listener;
         l.chunk[l.in_chunk..l.in_chunk + n].copy_from_slice(&self.low[at..at + n]);
@@ -433,7 +436,7 @@ impl Instance {
         l.in_chunk = 0;
         let e = &self.enrollment;
         let collecting = e.state.load(Ordering::Acquire) == COLLECTING;
-        if self.raw_gated && !collecting {
+        if (self.raw_gated || !self.gated) && !collecting {
             return;
         }
         let p = l.detector.process(&l.chunk);
@@ -453,6 +456,37 @@ impl Instance {
                 w.thread().unpark();
             }
         }
+    }
+
+    /// Which frames the segment `low[at..at + len]` completes are separated.
+    fn decide(&self, at: usize, len: usize) -> Separate {
+        if self.raw_gated {
+            // The frames this segment completes stand for 16 kHz input
+            // `start - 512..end - 384`, and 16 kHz input `i` for `Raw` sample
+            // `3·i - LPF_DELAY - lead`.
+            let start = self.low_at + at as i64;
+            let raw = |i: i64| 3 * i - LPF_DELAY as i64 - self.lead as i64;
+            let span = (raw(start - 512), raw(start + len as i64 - 384));
+            if self.voice_gate.open_over(span.0, span.1) {
+                Separate::Always
+            } else {
+                // Loud after the gain the gate applies now, as the denoiser's own
+                // gate would have let it reach this plugin.
+                Separate::Loud(LOUD / (self.gain * self.gain))
+            }
+        } else if !self.gated || self.listener.speech {
+            Separate::Always
+        } else {
+            Separate::Loud(LOUD)
+        }
+    }
+
+    /// Streams `low[r]` with the decision `which`.
+    fn separate(&mut self, r: std::ops::Range<usize>, which: Separate) {
+        let voice = self.enrollment.voice.get();
+        let (x, y) = (&self.low[r.clone()], &mut self.separated[r.clone()]);
+        let sep = &mut self.from_separator[r];
+        self.stream.process(&self.model, voice, which, x, y, sep);
     }
 
     /// Up to [`SLICE`] samples from `input`, and `raw` if it is connected, to
@@ -477,37 +511,24 @@ impl Instance {
         }
         self.down.process(&x[..n], &mut self.low);
         let m = self.low.len();
-        // Up to each chunk's end, so the decision a hop is separated by, the one
-        // after the chunk before its own, does not depend on the block size.
-        let mut at = 0;
+        // Decided up to each chunk's end, so the decision a hop is separated by, the
+        // one after the chunk before its own, does not depend on the block size; a
+        // run of one decision goes to the stream at once, so that it batches frames.
+        let (mut at, mut start) = (0, 0);
+        let mut which = None;
         while at < m {
             let len = (CHUNK - self.listener.in_chunk).min(m - at);
-            // The frames this segment completes stand for 16 kHz input
-            // `start - 512..end - 384`, and 16 kHz input `i` for `Raw` sample
-            // `3·i - LPF_DELAY - lead`.
-            let which = if self.raw_gated {
-                let start = self.low_at + at as i64;
-                let raw = |i: i64| 3 * i - LPF_DELAY as i64 - self.lead as i64;
-                let span = (raw(start - 512), raw(start + len as i64 - 384));
-                if self.voice_gate.open_over(span.0, span.1) {
-                    Separate::Always
-                } else {
-                    // Loud after the gain the gate applies now, as the denoiser's own
-                    // gate would have let it reach this plugin.
-                    Separate::Loud(LOUD / (self.gain * self.gain))
-                }
-            } else if !self.gated || self.listener.speech {
-                Separate::Always
-            } else {
-                Separate::Loud(LOUD)
-            };
-            let voice = self.enrollment.voice.get();
-            let r = at..at + len;
-            let (x, y) = (&self.low[r.clone()], &mut self.separated[r.clone()]);
-            let sep = &mut self.from_separator[r];
-            self.stream.process(&self.model, voice, which, x, y, sep);
+            let next = self.decide(at, len);
+            if let Some(w) = which.filter(|&w| w != next) {
+                self.separate(start..at, w);
+                start = at;
+            }
+            which = Some(next);
             self.listen(at, len);
             at += len;
+        }
+        if let Some(w) = which {
+            self.separate(start..m, w);
         }
         self.low_at += m as i64;
         if !self.separated[..m].iter().all(|v| v.is_finite()) {

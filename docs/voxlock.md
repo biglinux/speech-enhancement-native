@@ -181,7 +181,8 @@ more.
 Build it with `cargo build --profile release-unwind -p voxlock`: unwinding lets
 it catch a panic at the C ABI and report a failed `instantiate`, as DPDFNet
 does, and costs it nothing measurable. It resamples to 16 kHz, streams through
-the separator one hop to `MAX_FRAMES` frames per run, and resamples back, so the
+the separator one hop to `MAX_FRAMES` frames per call, as many as the host's
+block completes under one decision, and resamples back, so the
 separated output stops at 7.6 kHz. While it does not separate, it passes the 48
 kHz input through as late as the separated output, at full bandwidth, and
 cross-fades between the two over 8 ms.
@@ -283,6 +284,11 @@ keeps the audio thread busy 39–46% of each cycle, 70–85% on one thread, for 
 more CPU, and its output matches the plugin run offline on the input the filter
 received to 38–44 dB, the difference the recurrent state leaves from starting
 at another sample.
+
+DeepFilterNet3 then VoxLock gating on `Raw`, under PipeWire on the 5700U,
+takes 43 s of CPU per minute of a call that speaks for 38 s; with one separator
+call per chunk of the detector instead of per run of one decision, it took 49 s
+for the same output.
 
 CPU over a 10 min 39 s recording of 10 minutes of room noise and then 34 s of
 speech, on the i5:

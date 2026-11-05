@@ -21,7 +21,7 @@ const KEEP: usize = HISTORY + WARMUP * HOP;
 const QUEUE: usize = HOP - 1 + MAX_FRAMES * HOP;
 
 /// Which frames the stream separates, given a voice.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Separate {
     Always,
     /// Those with a hop of this mean square or more in their window, which shows
