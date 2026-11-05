@@ -25,6 +25,7 @@ macro_rules! fma_sel {
 }
 
 mod conv;
+pub mod cpus;
 mod gru;
 mod matvec;
 pub mod pack_format;

@@ -1,0 +1,59 @@
+//! Which CPUs compute threads run on.
+
+use std::collections::BTreeMap;
+
+/// CPUs for compute threads, best first: one per physical core, fastest cores
+/// first, then the other hardware threads; and how many cores run within 10% of
+/// the top frequency, which also counts cores that firmware rates a step apart
+/// (favoured or preferred cores). Two threads on the hyperthreads of one core run
+/// the SIMD kernels at about half speed, and the scheduler, waking a thread near
+/// the thread that woke it, puts them there; so compute threads are pinned.
+pub fn by_speed() -> (Vec<usize>, usize) {
+    let mut cores: BTreeMap<String, (u64, Vec<usize>)> = BTreeMap::new();
+    for cpu in allowed_cpus() {
+        let dir = format!("/sys/devices/system/cpu/cpu{cpu}");
+        let Ok(core) = std::fs::read_to_string(format!("{dir}/topology/core_cpus_list")) else {
+            continue;
+        };
+        let freq = std::fs::read_to_string(format!("{dir}/cpufreq/cpuinfo_max_freq"))
+            .ok()
+            .and_then(|f| f.trim().parse().ok())
+            .unwrap_or(0);
+        cores.entry(core).or_insert((freq, Vec::new())).1.push(cpu);
+    }
+    let mut cores: Vec<(u64, Vec<usize>)> = cores.into_values().collect();
+    cores.sort_by_key(|(freq, cpus)| (std::cmp::Reverse(*freq), cpus[0]));
+    let top = cores.first().map_or(0, |c| c.0);
+    let fast = cores
+        .iter()
+        .filter(|c| c.0.saturating_mul(10) >= top.saturating_mul(9))
+        .count();
+    let mut order: Vec<usize> = cores.iter().map(|c| c.1[0]).collect();
+    order.extend(cores.iter().flat_map(|c| c.1[1..].iter().copied()));
+    (order, fast)
+}
+
+/// CPUs this process may run on.
+fn allowed_cpus() -> Vec<usize> {
+    // SAFETY: cpu_set_t is a plain bit array, all zeroes is the empty set, the
+    // kernel writes at most the size passed, and every index is below CPU_SETSIZE.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+            .collect()
+    }
+}
+
+/// Keeps the calling thread on one CPU; on failure it stays where it was.
+pub fn pin(cpu: usize) {
+    // SAFETY: as in `allowed_cpus`; `cpu` came from the allowed set.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
