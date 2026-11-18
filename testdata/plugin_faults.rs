@@ -1,7 +1,8 @@
 //! Test-only fault injection, and the fault contract of `plugin-guard` checked
 //! through a plugin's C ABI as a host calls it. Included with `#[path]` at a plugin
 //! crate's root under `cfg(test)`: the plugin calls [`hit`] where its model runs, and
-//! its tests call the three checks with a [`Plugin`].
+//! its tests call the three checks with a LADSPA [`Plugin`], or the `*_contract`
+//! forms with any other [`Instance`], such as an SPA plugin's.
 //!
 //! Each check runs in a child process of the test binary whose `XDG_RUNTIME_DIR` is
 //! a fresh directory: a fault file never reaches the session's own, where BigSound
@@ -54,7 +55,17 @@ pub struct Plugin {
 }
 
 /// The host's block: 10 ms at 48 kHz.
-const BLOCK: usize = 480;
+pub const BLOCK: usize = 480;
+
+/// A plugin instance as a host drives it through its C interface: built and
+/// activated, cleaned up when dropped.
+pub trait Instance {
+    /// Runs one block of at most `BLOCK` samples; returns its output.
+    fn run(&mut self, x: &[f32]) -> Vec<f32>;
+    fn activate(&mut self);
+    /// The label the instance's fault file holds.
+    fn label(&self) -> &'static CStr;
+}
 const CHILD: &str = "PLUGIN_FAULTS_CHILD";
 
 #[repr(C)]
@@ -152,7 +163,7 @@ impl Host {
             // SAFETY: `h` is live; every buffer is boxed and outlives it.
             unsafe { connect(h, port as c_ulong, buffer) };
         }
-        let host = Self {
+        let mut host = Self {
             d,
             h,
             _controls: controls,
@@ -162,13 +173,14 @@ impl Host {
         host.activate();
         host
     }
+}
 
-    fn activate(&self) {
+impl Instance for Host {
+    fn activate(&mut self) {
         // SAFETY: `h` is live until drop.
         unsafe { self.d.activate.unwrap()(self.h) };
     }
 
-    /// Runs one block of at most `BLOCK` samples; returns its output.
     fn run(&mut self, x: &[f32]) -> Vec<f32> {
         self.input[..x.len()].copy_from_slice(x);
         // SAFETY: `h` is live, and the connected buffers hold `BLOCK` samples.
@@ -227,7 +239,7 @@ fn fault_files() -> Vec<String> {
 
 /// Runs `check` in a child process of this test binary, test `test` (its
 /// `module_path!()` and name) alone, with a fresh `XDG_RUNTIME_DIR`.
-fn in_child(test: &str, plugin: &Plugin, check: impl FnOnce()) {
+fn in_child(test: &str, env: &[(&str, &str)], check: impl FnOnce()) {
     if std::env::var_os(CHILD).is_some() {
         check();
         return;
@@ -244,7 +256,7 @@ fn in_child(test: &str, plugin: &Plugin, check: impl FnOnce()) {
         .args([name, "--exact", "--test-threads=1"])
         .env(CHILD, "1")
         .env("XDG_RUNTIME_DIR", &dir)
-        .envs(plugin.env.iter().copied())
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -260,10 +272,15 @@ fn in_child(test: &str, plugin: &Plugin, check: impl FnOnce()) {
 /// A panic in the model fails the instance into passing its input through, with a
 /// fault file holding its label until cleanup, and its model never runs again.
 pub fn panic_passes_input_through(plugin: &Plugin, test: &str) {
-    in_child(test, plugin, || {
+    panic_contract(test, plugin.env, || Host::new(plugin));
+}
+
+/// [`panic_passes_input_through`] for any instance `new` builds.
+pub fn panic_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl Fn() -> I) {
+    in_child(test, env, || {
         let x = noisy_speech(2);
         let blocks = x.as_chunks::<BLOCK>().0;
-        let mut host = Host::new(plugin);
+        let mut host = new();
         for block in &blocks[..50] {
             host.run(block);
         }
@@ -294,7 +311,12 @@ pub fn panic_passes_input_through(plugin: &Plugin, test: &str) {
 /// NaN, ±Inf, subnormal, huge and full-scale square input never make the output
 /// non-finite or fail the instance, and the model keeps running.
 pub fn hostile_input_stays_finite(plugin: &Plugin, test: &str) {
-    in_child(test, plugin, || {
+    hostile_contract(test, plugin.env, || Host::new(plugin));
+}
+
+/// [`hostile_input_stays_finite`] for any instance `new` builds.
+pub fn hostile_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl Fn() -> I) {
+    in_child(test, env, || {
         let mut x = noisy_speech(4);
         let square = |i: usize| {
             if (i / 24).is_multiple_of(2) {
@@ -320,7 +342,7 @@ pub fn hostile_input_stays_finite(plugin: &Plugin, test: &str) {
         }
         x[230 * BLOCK + 7] = f32::NAN;
         x[240 * BLOCK + 9] = f32::INFINITY;
-        let mut host = Host::new(plugin);
+        let mut host = new();
         for (k, block) in x.as_chunks::<BLOCK>().0.iter().enumerate() {
             let y = host.run(block);
             assert!(y.iter().all(|v| v.is_finite()), "block {k}");
@@ -339,11 +361,23 @@ pub fn hostile_input_stays_finite(plugin: &Plugin, test: &str) {
 /// normal again within `recovery_blocks`: its level within 6 dB of an unpoisoned
 /// instance's over the next second.
 pub fn poisoned_state_recovers(plugin: &Plugin, test: &str) {
-    in_child(test, plugin, || {
+    poison_contract(test, plugin.env, plugin.recovery_blocks, || {
+        Host::new(plugin)
+    });
+}
+
+/// [`poisoned_state_recovers`] for any instance `new` builds.
+pub fn poison_contract<I: Instance>(
+    test: &str,
+    env: &[(&str, &str)],
+    recovery_blocks: usize,
+    new: impl Fn() -> I,
+) {
+    in_child(test, env, || {
         let x = noisy_speech(6);
         let blocks = x.as_chunks::<BLOCK>().0;
         let run = |poison_at: Option<usize>| -> Vec<f32> {
-            let mut host = Host::new(plugin);
+            let mut host = new();
             let mut out = Vec::with_capacity(x.len());
             for (k, block) in blocks.iter().enumerate() {
                 if Some(k) == poison_at {
@@ -358,7 +392,7 @@ pub fn poisoned_state_recovers(plugin: &Plugin, test: &str) {
         let poisoned = run(Some(poison_at));
         assert!(ARMED.get().is_none(), "the model never reached the poison");
         assert!(poisoned.iter().all(|v| v.is_finite()), "non-finite output");
-        let start = (poison_at + plugin.recovery_blocks) * BLOCK;
+        let start = (poison_at + recovery_blocks) * BLOCK;
         let window = start..start + 100 * BLOCK;
         let rms = |y: &[f32]| (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
         let ratio = rms(&poisoned[window.clone()]) / rms(&clean[window]);

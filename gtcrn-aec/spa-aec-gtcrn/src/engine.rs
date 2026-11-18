@@ -95,6 +95,59 @@ impl Engine {
         })
     }
 
+    /// Returns to the state `new` leaves, keeping the model, without allocating.
+    pub(crate) fn reset(&mut self) {
+        // Every field is named, so a new one cannot be left out.
+        let Self {
+            model: _,
+            streamer,
+            down_mic,
+            down_ref,
+            up_out,
+            fifo_mic,
+            fifo_ref,
+            fifo_out,
+            lpf: _,
+            mic_hist,
+            in_count,
+            out_count,
+            rs,
+            fifo_gain,
+            gain_scratch,
+            hb_gain,
+            ref_hist,
+            hb,
+            hb_mic,
+            hb_ref,
+            hbout,
+            hb_t,
+            hop_gain,
+            hops,
+            previous_mic_energy,
+            hb_blk,
+        } = self;
+        streamer.reset();
+        down_mic.reset();
+        down_ref.reset();
+        up_out.reset();
+        hb.reset();
+        for buffer in [fifo_mic, fifo_ref, rs, gain_scratch, hb_mic, hb_ref] {
+            buffer.clear();
+        }
+        fifo_out.clear();
+        fifo_out.resize(MAX_CHUNK, 0.0);
+        fifo_gain.clear();
+        fifo_gain.resize(MAX_CHUNK, 1.0);
+        for ring in [mic_hist, ref_hist, hbout] {
+            ring.fill(0.0);
+        }
+        hb_blk.fill(0.0);
+        (*in_count, *out_count, *hb_t, *hops) = (0, 0, 0, 0);
+        *hb_gain = 1.0;
+        *hop_gain = [1.0; 4];
+        *previous_mic_energy = 0.0;
+    }
+
     /// High band (above ~8 kHz) of `hist[bi]`: the sample minus its zero-phase
     /// low-pass. Reads forward to `bi + LPF_DELAY`, so the caller must have
     /// that much history.
@@ -150,7 +203,19 @@ impl Engine {
 
     /// Process one host block of at most `MAX_CHUNK` samples; the bound keeps
     /// the history rings from wrapping before the high band has consumed them.
+    /// A block that the state turns non-finite resets the engine and passes
+    /// `rec`, which the caller has made finite, through.
     pub(crate) fn run(&mut self, rec: &[f32], play: &[f32], out: &mut [f32]) {
+        #[cfg(test)]
+        crate::plugin_faults::hit(std::slice::from_mut(&mut self.hb_gain));
+        self.cancel(rec, play, out);
+        if !self.hb_gain.is_finite() || out.iter().any(|v| !v.is_finite()) {
+            self.reset();
+            out.copy_from_slice(rec);
+        }
+    }
+
+    fn cancel(&mut self, rec: &[f32], play: &[f32], out: &mut [f32]) {
         assert!(rec.len() <= MAX_CHUNK && play.len() == rec.len() && out.len() == rec.len());
         for (&m, &r) in rec.iter().zip(play.iter()) {
             self.mic_hist[self.in_count % MIC_RING] = m;
@@ -296,6 +361,20 @@ mod split_band_tests {
             hi += f64::from(high) * f64::from(high);
         }
         (lo, hi)
+    }
+
+    /// A fresh engine is the oracle of `Engine::reset`.
+    #[test]
+    fn reset_engine_matches_a_fresh_one() {
+        let mic = sine(300.0, 0.2, 4 * 48_000);
+        let far = sine(1_000.0, 0.3, 4 * 48_000);
+        let (before, after) = (2 * 48_000, 2 * 48_000..);
+        let mut used = test_engine();
+        drive(&mut used, &mic[..before], &far[..before]);
+        used.reset();
+        let mut fresh = test_engine();
+        let expected = drive(&mut fresh, &mic[after.clone()], &far[after.clone()]);
+        assert!(drive(&mut used, &mic[after.clone()], &far[after]) == expected);
     }
 
     #[test]

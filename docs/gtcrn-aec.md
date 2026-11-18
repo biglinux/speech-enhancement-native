@@ -93,10 +93,22 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
   them from the main thread while the data thread may be running, so they
   cannot reset the engine; after a pause it continues from its buffered and
   adapted state, including the locked delay.
-- Faults: input samples that are not finite become silence. A non-finite value
-  inside the network path or the high-band filter resets that part and
-  silences its output for one hop or block; the DAF then re-acquires the delay
-  as at start-up.
+- Faults: input samples take the plugins' shared policy (`plugin-guard`):
+  NaN, ±Inf and subnormals become silence and the rest is clamped to ±8. A
+  non-finite value inside the network path or the high-band filter resets that
+  part and silences its output for one hop or block; the DAF then re-acquires
+  the delay as at start-up. A block whose output or high-band gain is still not
+  finite resets the whole engine and passes the microphone through for that
+  block.
+- Panics: every entry point with code that can panic catches it through
+  `plugin-guard` (`activate`, `deactivate` and `get_size` only return a
+  constant). A panic in `init` or `init2` makes it return `-EINVAL`, and
+  `module-echo-cancel` fails to load as for a missing model. A panic in `run`
+  fails the instance: it never calls the engine again and passes the
+  microphone through uncancelled, so the echo comes back but the microphone
+  keeps working, until `clear`. It also writes
+  `$XDG_RUNTIME_DIR/bigsound/faults/<pid>-<instance>` holding `spa_aec_gtcrn`,
+  which `clear` removes.
 
 `Engine::run`, `Streamer::process_hop` and the DAF allocate nothing after
 warm-up, also on the first call from a thread other than the one that built

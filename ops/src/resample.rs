@@ -74,6 +74,12 @@ impl Down3 {
         }
     }
 
+    /// Forgets the input heard so far, as `new` leaves it, without allocating.
+    pub fn reset(&mut self) {
+        self.hist.fill(0.0);
+        self.phase = 0;
+    }
+
     /// Feed 48 kHz samples; writes the 16 kHz samples produced into `out`.
     /// `out` and the internal work buffer are reused, so the RT path never
     /// allocates here after warmup.
@@ -121,6 +127,11 @@ impl Up3 {
                     .expect("resampler capacity overflow"),
             ),
         }
+    }
+
+    /// Forgets the input heard so far, as `new` leaves it, without allocating.
+    pub fn reset(&mut self) {
+        self.hist.fill(0.0);
     }
 
     /// Feed 16 kHz samples; writes `3×` as many 48 kHz samples into `out`.

@@ -299,6 +299,7 @@ version = "0.1.0"
 dependencies = [
  "gtcrn-aec",
  "ops",
+ "plugin-guard",
 ]
 
 [[package]]
