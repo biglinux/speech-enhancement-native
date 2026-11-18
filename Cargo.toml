@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "ops",
+    "plugin-guard",
     "deepfilternet3/dfn3-plugin",
     "deepfilternet3/dfn3-ladspa",
     "deepfilternet3/dfn3ll-ladspa",

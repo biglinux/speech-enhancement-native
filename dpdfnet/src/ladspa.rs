@@ -3,9 +3,9 @@
 use crate::{
     AudioProcessor, Bundle, HOP,
     audio::{LATENCY, bounded_input},
-    no_unwind,
 };
 use ops::DenormalGuard;
+use plugin_guard::no_unwind;
 use silero_vad::VoiceGate;
 use std::{
     ffi::{c_char, c_int, c_ulong, c_void},

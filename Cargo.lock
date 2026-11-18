@@ -95,6 +95,7 @@ dependencies = [
  "firered-vad",
  "libc",
  "ops",
+ "plugin-guard",
  "realfft",
  "serde_json",
  "sha2",
@@ -182,6 +183,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "plugin-guard"
+version = "0.1.0"
 
 [[package]]
 name = "primal-check"
@@ -353,6 +358,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ops",
+ "plugin-guard",
  "realfft",
  "serde_json",
  "silero-vad",

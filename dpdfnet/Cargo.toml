@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 ops = { path = "../ops" }
+plugin-guard = { path = "../plugin-guard" }
 firered-vad = { path = "../firered-vad" }
 silero-vad = { path = "../silero-vad" }
 libc = "0.2"

@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 libc = "0.2"
 ops = { path = "../ops" }
+plugin-guard = { path = "../plugin-guard" }
 realfft = "3.5"
 serde_json = "1"
 silero-vad = { path = "../silero-vad" }

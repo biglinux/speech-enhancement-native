@@ -10,9 +10,10 @@ use crate::linear::{Int8, Linear, Work};
 use crate::math::{layer_norm, sigmoid, softmax, tanh_all};
 use crate::tensors::Tensors;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
+use plugin_guard::no_unwind;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -629,9 +630,13 @@ impl Separator {
             w.thread.thread().unpark();
         }
         let scratch = &mut self.scratch;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the panic waits for the workers to let go of the job, then resumes"
+        )]
         // SAFETY: a `Model` exists, and `Model::load` refuses CPUs without AVX2
         // and FMA.
-        let ran = catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, &job) }));
+        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, &job) }));
         if ran.is_err() {
             job.failed.store(true, Ordering::Release);
         }
@@ -781,8 +786,11 @@ fn serve(mb: &Mailbox, scratch: &mut Scratch) {
         }
         // SAFETY: `frames` keeps the job alive until this worker counts itself done.
         let job = unsafe { &*job };
-        // SAFETY: a job exists only after `Model::load` checked AVX2 and FMA.
-        if catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, job) })).is_err() {
+        if !no_unwind(false, || {
+            // SAFETY: a job exists only after `Model::load` checked AVX2 and FMA.
+            unsafe { work(scratch, job) };
+            true
+        }) {
             job.failed.store(true, Ordering::Release);
         }
         job.done.fetch_add(1, Ordering::AcqRel);

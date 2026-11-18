@@ -16,9 +16,9 @@
 use crate::stream::{DELAY, Separate, Stream};
 use crate::{HOP, MAX_FRAMES, Model, SAMPLE_RATE, VOICE_LEN, Voice};
 use ops::resample::{Down3, LPF_DELAY, Up3};
+use plugin_guard::no_unwind;
 use silero_vad::{CHUNK, Detector, Hysteresis, VoiceGate};
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -244,11 +244,6 @@ static MEDIA_DESC: Descriptor = descriptor(
     c"VoxLock native speaker isolation, voice learned from the audio",
     MONO_PORTS,
 );
-
-/// Runs the body of an `extern "C"` entry: a panic must not unwind into the host.
-fn no_unwind<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
-    catch_unwind(AssertUnwindSafe(body)).unwrap_or(on_panic)
-}
 
 // Weak cache: share a live model, release it when the last instance is destroyed.
 // Only instantiate and cleanup take this mutex.
