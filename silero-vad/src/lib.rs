@@ -300,8 +300,19 @@ impl Detector {
         self.chunks = 0;
     }
 
-    /// Speech probability of the next `CHUNK` samples.
+    /// Speech probability of the next `CHUNK` samples. A chunk that leaves a model's
+    /// state non-finite resets both models and hears no speech.
     pub fn process(&mut self, chunk: &[f32; CHUNK]) -> f32 {
+        let p = self.probability(chunk);
+        if p.is_finite() {
+            p
+        } else {
+            self.reset();
+            0.0
+        }
+    }
+
+    fn probability(&mut self, chunk: &[f32; CHUNK]) -> f32 {
         let age = self.chunks % self.restart;
         if age == 0 {
             self.models[0].reset();
@@ -567,6 +578,32 @@ impl VoiceGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh detector is the oracle of the one a poisoned state resets.
+    #[test]
+    fn poisoned_detector_starts_over() {
+        let pcm = include_bytes!("../../testdata/speech.pcm");
+        let speech: Vec<f32> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .step_by(3)
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect();
+        let chunks = speech.as_chunks::<CHUNK>().0;
+        let mut detector = Detector::new(GATE_RESTART_CHUNKS);
+        for chunk in &chunks[..10] {
+            detector.process(chunk);
+        }
+        for model in &mut detector.models {
+            model.h.fill(f32::NAN);
+        }
+        assert_eq!(detector.process(&chunks[10]), 0.0);
+        let mut fresh = Detector::new(GATE_RESTART_CHUNKS);
+        for chunk in &chunks[11..] {
+            assert_eq!(detector.process(chunk), fresh.process(chunk));
+        }
+    }
 
     #[test]
     fn silence_skips_network_and_stays_closed() {
