@@ -1,11 +1,8 @@
 //! LADSPA 1.1 plugin. The ABI uses int for bitfields and unsigned long for indices.
 //! No initialization, locks, files, logging, worker waits or allocations in run().
-use crate::{
-    AudioProcessor, Bundle, HOP,
-    audio::{LATENCY, bounded_input},
-};
+use crate::{AudioProcessor, Bundle, HOP, audio::LATENCY};
 use ops::DenormalGuard;
-use plugin_guard::no_unwind;
+use plugin_guard::{Guarded, input_sample, no_unwind};
 use silero_vad::VoiceGate;
 use std::{
     ffi::{c_char, c_int, c_ulong, c_void},
@@ -191,105 +188,46 @@ impl Instance {
             .then(|| unsafe { *p })
             .filter(|v| v.is_finite())
     }
-}
-unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
-    if rate != 48000 {
-        return std::ptr::null_mut();
+    /// A new stream: the engine and the gate start over, and the gate is chosen
+    /// again at the first run.
+    fn reset(&mut self) {
+        self.audio.reset();
+        self.gate = VoiceGate::new(0.0, HOP);
+        self.gate_line.fill(0.0);
+        self.first_run = true;
+        self.gate_on = false;
+        self.gate_pos = 0;
+        self.out_index = 0;
     }
-    no_unwind(std::ptr::null_mut(), || {
-        let dir = Bundle::default_dir();
-        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let b = cache
-            .as_ref()
-            .filter(|(path, _)| path == &dir)
-            .and_then(|(_, weak)| weak.upgrade());
-        let b = match b {
-            Some(b) => b,
-            None => {
-                let Ok(b) = Bundle::open(&dir) else {
-                    return std::ptr::null_mut();
-                };
-                *cache = Some((dir, Arc::downgrade(&b)));
-                b
-            }
+    /// Processes `n` samples.
+    ///
+    /// # Safety
+    /// The audio ports are connected to at least `n` samples, each connected
+    /// control port to one.
+    unsafe fn run(&mut self, n: usize) {
+        let [input, output, control, latency, fault, ..] = self.ports;
+        let _denormals = DenormalGuard::new();
+        let db = if control.is_null() {
+            100.0
+        } else {
+            // SAFETY: a connected control port points to one float.
+            unsafe { *control }
         };
-        drop(cache);
-        let Ok(audio) = AudioProcessor::new(b) else {
-            return std::ptr::null_mut();
-        };
-        Box::into_raw(Box::new(Instance::new(audio))).cast()
-    })
-}
-unsafe extern "C" fn connect(h: *mut c_void, p: c_ulong, data: *mut f32) {
-    // SAFETY: the host passes null or a handle from instantiate() that is not
-    // used concurrently (LADSPA 1.1 instance contract).
-    if let Some(i) = unsafe { h.cast::<Instance>().as_mut() }
-        && (p as usize) < PORT_COUNT
-    {
-        i.ports[p as usize] = data;
-    }
-}
-// Ports may be connected after activate, so the control is first read by the
-// next run, where it applies without a ramp.
-unsafe extern "C" fn activate(h: *mut c_void) {
-    // SAFETY: the host passes null or a handle from instantiate() that is not
-    // used concurrently (LADSPA 1.1 instance contract).
-    let Some(i) = (unsafe { h.cast::<Instance>().as_mut() }) else {
-        return;
-    };
-    // A new stream: the gate starts over and is chosen again at the first run.
-    let Instance {
-        audio,
-        gate,
-        gate_line,
-        ..
-    } = &mut *i;
-    if !no_unwind(false, || {
-        audio.reset();
-        *gate = VoiceGate::new(0.0, HOP);
-        gate_line.fill(0.0);
-        true
-    }) {
-        audio.latch_fault();
-    }
-    i.first_run = true;
-    i.gate_on = false;
-    i.gate_pos = 0;
-    i.out_index = 0;
-}
-unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
-    // SAFETY: the host passes null or a handle from instantiate() that is not
-    // used concurrently (LADSPA 1.1 instance contract).
-    let Some(i) = (unsafe { h.cast::<Instance>().as_mut() }) else {
-        return;
-    };
-    let [input, output, control, latency, fault, ..] = i.ports;
-    if input.is_null() || output.is_null() {
-        return;
-    }
-    let n = n as usize;
-    let _denormals = DenormalGuard::new();
-    let db = if control.is_null() {
-        100.0
-    } else {
-        // SAFETY: a connected control port points to one float.
-        unsafe { *control }
-    };
-    let gate_db = i.control(VOICE_GATE).map_or(0.0, |v| v.max(0.0));
-    let sensitivity = i.control(VOICE_SENSITIVITY);
-    // Read once, so a live control change never changes the delay the gate adds.
-    if i.first_run && n > 0 {
-        i.gate_on = gate_db > 0.0;
-        i.gate
-            .use_firered(i.control(VOICE_DETECTOR).is_some_and(|v| v >= 0.5));
-        i.first_run = false;
-    }
-    let ran = no_unwind(false, || {
-        i.audio.set_attenuation_db(db);
-        if i.gate_on {
-            i.gate.set_depth(gate_db);
+        let gate_db = self.control(VOICE_GATE).map_or(0.0, |v| v.max(0.0));
+        let sensitivity = self.control(VOICE_SENSITIVITY);
+        // Read once, so a live control change never changes the delay the gate adds.
+        if self.first_run && n > 0 {
+            self.gate_on = gate_db > 0.0;
+            self.gate
+                .use_firered(self.control(VOICE_DETECTOR).is_some_and(|v| v >= 0.5));
+            self.first_run = false;
+        }
+        self.audio.set_attenuation_db(db);
+        if self.gate_on {
+            self.gate.set_depth(gate_db);
             if let Some(level) = sensitivity {
-                i.gate.set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
+                self.gate
+                    .set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
             }
         }
         // In slices of at most a hop: the detector hears each slice before any of
@@ -301,52 +239,115 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
             let mut slice = [0.0f32; HOP];
             for (k, s) in slice[..len].iter_mut().enumerate() {
                 // SAFETY: the host connects audio buffers of at least `n` samples.
-                *s = bounded_input(unsafe { input.add(start + k).read() });
+                *s = input_sample(unsafe { input.add(start + k).read() });
             }
-            if i.gate_on {
-                i.gate.feed(&slice[..len]);
+            if self.gate_on {
+                self.gate.feed(&slice[..len]);
             }
             for (k, &x) in slice[..len].iter().enumerate() {
-                let mut y = i.audio.sample(x);
-                if i.gate_on {
-                    let delayed = std::mem::replace(&mut i.gate_line[i.gate_pos], y);
-                    i.gate_pos = (i.gate_pos + 1) % i.gate_line.len();
-                    y = delayed * i.gate.gain(i.out_index - VoiceGate::LAG as i64);
+                let mut y = self.audio.sample(x);
+                if self.gate_on {
+                    let delayed = std::mem::replace(&mut self.gate_line[self.gate_pos], y);
+                    self.gate_pos = (self.gate_pos + 1) % self.gate_line.len();
+                    y = delayed * self.gate.gain(self.out_index - VoiceGate::LAG as i64);
                 }
-                i.out_index += 1;
+                self.out_index += 1;
                 // SAFETY: as above.
                 unsafe { output.add(start + k).write(y) };
             }
         }
-        true
-    });
-    let audio = &mut i.audio;
-    if !ran {
-        audio.latch_fault();
-        // SAFETY: the output buffer holds at least `n` samples.
-        unsafe { std::ptr::write_bytes(output, 0, n) };
-    }
-    if !latency.is_null() {
-        let delay = if i.gate_on || (i.first_run && gate_db > 0.0) {
+        let delay = if self.gate_on || (self.first_run && gate_db > 0.0) {
             VoiceGate::LAG
         } else {
             LATENCY
         };
-        // SAFETY: connected control ports point to one float each.
-        unsafe { *latency = delay as f32 };
-    }
-    if !fault.is_null() {
-        // SAFETY: as above.
-        unsafe { *fault = if audio.faulted() { 1.0 } else { 0.0 } };
+        for (port, value) in [(latency, delay as f32), (fault, 0.0)] {
+            if !port.is_null() {
+                // SAFETY: connected control ports point to one float each.
+                unsafe { *port = value };
+            }
+        }
     }
 }
+/// The instance behind a handle from `instantiate`.
+///
+/// # Safety
+/// `h` is null or a live handle from `instantiate`, not used concurrently (LADSPA
+/// 1.1 instance contract).
+unsafe fn instance<'a>(h: *mut c_void) -> Option<&'a mut Guarded<Instance>> {
+    // SAFETY: the caller's contract.
+    unsafe { plugin_guard::instance(h) }
+}
+unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
+    if rate != 48000 {
+        return std::ptr::null_mut();
+    }
+    plugin_guard::instantiate(c"dpdfnet_native_48hr", || {
+        let dir = Bundle::default_dir();
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = cache
+            .as_ref()
+            .filter(|(path, _)| path == &dir)
+            .and_then(|(_, weak)| weak.upgrade());
+        let b = match b {
+            Some(b) => b,
+            None => {
+                let b = Bundle::open(&dir).ok()?;
+                *cache = Some((dir, Arc::downgrade(&b)));
+                b
+            }
+        };
+        drop(cache);
+        let audio = AudioProcessor::new(b).ok()?;
+        Some(Instance::new(audio))
+    })
+}
+unsafe extern "C" fn connect(h: *mut c_void, p: c_ulong, data: *mut f32) {
+    // SAFETY: the host passes null or a handle from instantiate().
+    if let Some(i) = unsafe { instance(h) }
+        && let Some(port) = i.plugin().ports.get_mut(p as usize)
+    {
+        *port = data;
+    }
+}
+// Ports may be connected after activate, so the control is first read by the
+// next run, where it applies without a ramp.
+unsafe extern "C" fn activate(h: *mut c_void) {
+    // SAFETY: the host passes null or a handle from instantiate().
+    if let Some(i) = unsafe { instance(h) } {
+        i.activate(Instance::reset);
+    }
+}
+unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
+    // SAFETY: the host passes null or a handle from instantiate().
+    let Some(i) = (unsafe { instance(h) }) else {
+        return;
+    };
+    let [input, output, _, latency, fault, ..] = i.plugin().ports;
+    if input.is_null() || output.is_null() {
+        return;
+    }
+    let n = n as usize;
+    i.run(
+        // SAFETY: the host connects audio buffers of at least `n` samples and
+        // control ports of one float.
+        |i| unsafe { i.run(n) },
+        |_| {
+            // SAFETY: as above.
+            unsafe { plugin_guard::pass_through(input, output, n) };
+            for (port, value) in [(latency, 0.0), (fault, 1.0)] {
+                if !port.is_null() {
+                    // SAFETY: as above.
+                    unsafe { *port = value };
+                }
+            }
+        },
+    );
+}
 unsafe extern "C" fn cleanup(h: *mut c_void) {
+    // SAFETY: the host calls cleanup once and never uses the handle afterwards.
+    unsafe { plugin_guard::cleanup::<Instance>(h) };
     no_unwind((), || {
-        if !h.is_null() {
-            // SAFETY: `h` came from `Box::into_raw` in instantiate(), and the host
-            // calls cleanup once and never uses the handle afterwards.
-            drop(unsafe { Box::from_raw(h.cast::<Instance>()) });
-        }
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
             *cache = None;
@@ -360,6 +361,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_faults::{self, Plugin};
 
     const ATTEN: usize = 2;
     const LATENCY_PORT: usize = 3;
@@ -412,7 +414,7 @@ mod tests {
     /// and the latency it reported.
     fn run_plugin(controls: &[(usize, f32)], input: &[f32], block: usize) -> (Vec<f32>, f32) {
         let audio = AudioProcessor::new(bundle()).unwrap();
-        let h: *mut c_void = Box::into_raw(Box::new(Instance::new(audio))).cast();
+        let h = plugin_guard::instantiate(c"dpdfnet_native_48hr", || Some(Instance::new(audio)));
         let mut values: Vec<f32> = controls.iter().map(|&(_, v)| v).collect();
         let mut latency = -1.0f32;
         let mut inbuf = vec![0.0f32; block];
@@ -486,7 +488,8 @@ mod tests {
         let input = noisy_speech()[96_000 - 24_000..96_000 + 24_000].to_vec();
         for detector in [0.0f32, 1.0] {
             let audio = AudioProcessor::new(bundle()).unwrap();
-            let h: *mut c_void = Box::into_raw(Box::new(Instance::new(audio))).cast();
+            let h =
+                plugin_guard::instantiate(c"dpdfnet_native_48hr", || Some(Instance::new(audio)));
             let mut controls = [48.0f32, 40.0, detector, 1.0];
             let ports = [ATTEN, VOICE_GATE, VOICE_DETECTOR, VOICE_SENSITIVITY];
             let (mut latency, mut fault) = (0.0f32, 0.0f32);
@@ -518,6 +521,43 @@ mod tests {
                 cleanup(h);
             }
         }
+    }
+
+    fn plugin() -> Plugin {
+        Plugin {
+            descriptor: (&raw const DESC).cast(),
+            instantiate: None,
+            controls: &[],
+            env: &[(
+                "DPDFNET_NATIVE_MODEL",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16"),
+            )],
+            recovery_blocks: 100,
+        }
+    }
+
+    #[test]
+    fn panic_in_run_passes_input_through() {
+        plugin_faults::panic_passes_input_through(
+            &plugin(),
+            concat!(module_path!(), "::panic_in_run_passes_input_through"),
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite() {
+        plugin_faults::hostile_input_stays_finite(
+            &plugin(),
+            concat!(module_path!(), "::hostile_input_stays_finite"),
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers() {
+        plugin_faults::poisoned_state_recovers(
+            &plugin(),
+            concat!(module_path!(), "::poisoned_state_recovers"),
+        );
     }
 
     #[test]

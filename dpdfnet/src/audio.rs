@@ -119,15 +119,6 @@ impl Synthesis {
     }
 }
 
-/// Input as the plugin takes it: non-finite samples become 0, huge ones are bounded.
-pub(crate) fn bounded_input(x: f32) -> f32 {
-    if x.is_finite() {
-        x.clamp(-1e6, 1e6)
-    } else {
-        0.0
-    }
-}
-
 /// The streaming engine behind the plugin: 48 kHz mono in, the enhanced signal
 /// `LATENCY` samples later out, for any block size.
 pub struct AudioProcessor {
@@ -194,9 +185,7 @@ impl AudioProcessor {
     }
     /// Clears the stream state and a latched fault, as LADSPA `activate` does.
     pub fn reset(&mut self) {
-        self.model.reset();
-        self.analysis.history.fill(0.0);
-        self.synthesis.ola.fill(0.0);
+        self.restart_model();
         self.pending_in.fill(0.0);
         self.pending_out.fill(0.0);
         self.position = 0;
@@ -204,7 +193,14 @@ impl AudioProcessor {
         self.snap = true;
         self.fault = false;
     }
-    /// Whether a fault silenced the output until the next `reset`.
+    /// Forgets the model's state and the transforms' overlap, as at the start of a
+    /// stream, without allocating.
+    fn restart_model(&mut self) {
+        self.model.reset();
+        self.analysis.history.fill(0.0);
+        self.synthesis.ola.fill(0.0);
+    }
+    /// Whether a panic silenced the output until the next `reset`.
     pub fn faulted(&self) -> bool {
         self.fault
     }
@@ -218,9 +214,9 @@ impl AudioProcessor {
     /// plugin's bits.
     #[inline]
     pub fn sample(&mut self, x: f32) -> f32 {
-        // `Synthesis::run` only emits finite hops, and a fault zeroes them.
+        // `process_hop` only emits finite hops, and a fault zeroes them.
         let y = self.pending_out[self.position];
-        self.pending_in[self.position] = bounded_input(x);
+        self.pending_in[self.position] = plugin_guard::input_sample(x);
         self.position += 1;
         if self.position == HOP {
             self.position = 0;
@@ -239,12 +235,16 @@ impl AudioProcessor {
             *y = self.sample(x);
         }
     }
+    /// Enhances the hop in `pending_in` into `pending_out`. A hop whose result is not
+    /// finite, from a poisoned state, restarts the model and passes the hop dry.
     fn process_hop(&mut self) {
-        if !self.fault {
-            self.fault = !self.enhance_hop();
-        }
+        #[cfg(test)]
+        crate::plugin_faults::hit(&mut self.analysis.history);
         if self.fault {
             self.pending_out.fill(0.0);
+        } else if !self.enhance_hop() {
+            self.restart_model();
+            self.pending_out.copy_from_slice(&self.pending_in);
         }
     }
     fn enhance_hop(&mut self) -> bool {

@@ -16,4 +16,7 @@ pub use weights::{Bundle, Error, Result};
 #[path = "../../testdata/heap_calls.rs"]
 mod heap_calls;
 #[cfg(test)]
+#[path = "../../testdata/plugin_faults.rs"]
+mod plugin_faults;
+#[cfg(test)]
 mod test_support;

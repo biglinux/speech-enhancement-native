@@ -119,10 +119,14 @@ Splitting the same input into blocks of 1, 7, 64, 128, 256, 480, 512, 960, 1024
 or 8192 samples gives identical output. Attenuation 0 dB is the aligned dry
 signal, 100 dB full enhancement; changes are smoothed over up to five hops and
 every frame is still inferred. The first control after `activate` applies at
-once, since the ports may be connected after `activate`. NaN/Inf input is replaced by zero. An FFT error,
-a non-finite result or a panic sets the `Processing fault` port and outputs
-silence until reset; the plugin never falls back to raw audio, and no panic
-unwinds into the host.
+once, since the ports may be connected after `activate`. NaN/Inf and subnormal
+input is replaced by zero, and samples beyond ±8 are clamped. A hop whose
+result is not finite, from a poisoned state, restarts the model and passes that
+hop's input through. A panic never unwinds into the host (`plugin-guard`): the
+instance passes its input through unprocessed until `cleanup`, sets the
+`Processing fault` port to 1 and `latency` to 0, and keeps a fault file for
+BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`. The C API still answers a panic
+with silence and -2 until reset.
 
 ## Voice gate
 
