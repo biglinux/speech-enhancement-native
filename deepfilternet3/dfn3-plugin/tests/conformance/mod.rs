@@ -412,6 +412,26 @@ fn the_engine_suppresses_stationary_noise() {
     assert!(out_e < in_e * 0.5, "in {in_e:.3}, out {out_e:.3}");
 }
 
+/// A fresh engine is the oracle of `Denoiser::reset`.
+#[test]
+fn reset_engine_matches_a_fresh_one() {
+    let input = noisy_speech();
+    let (before, after) = input.as_chunks::<HOP>().0.split_at(250);
+    let mut used = Denoiser::<Net>::new();
+    let mut out = [0.0; HOP];
+    for hop in before {
+        used.process(hop, &mut out);
+    }
+    used.reset();
+    let mut fresh = Denoiser::<Net>::new();
+    let mut expected = [0.0; HOP];
+    for (k, hop) in after.iter().enumerate() {
+        used.process(hop, &mut out);
+        fresh.process(hop, &mut expected);
+        assert!(out == expected, "hop {k} after the reset");
+    }
+}
+
 #[test]
 fn speech_passes_after_long_noise() {
     let speech = speech();

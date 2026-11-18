@@ -41,9 +41,15 @@ but it already spends under 2% of a core on DeepFilterNet3.
 - Buffers any host block size into 480-sample frames; the output does not
   depend on the block size (tested from 1 to 65536 samples, with the voice gate
   on and off).
-- Replaces NaN/Inf input samples with silence and clamps samples beyond ±8
-  (+18 dBFS), so a corrupt sample cannot poison the network state. A
+- Replaces NaN/Inf and subnormal input samples with silence and clamps samples
+  beyond ±8 (+18 dBFS), so a corrupt sample cannot poison the network state. A
   non-finite control value counts as unconnected.
+- Checks every hop: one whose output or LSNR is not finite resets the engine and
+  passes that hop's input through, so the output is always finite and the
+  network starts over instead of staying poisoned.
+- Catches a panic at every entry point (`plugin-guard`): the instance then
+  passes its input through unprocessed until `cleanup`, reports 0 on `latency`
+  and keeps a fault file for BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`.
 - Skips the network after 2 s of digital silence (mean square below 1e-7,
   about -70 dBFS) and outputs zeros until the input returns, so a muted
   microphone costs almost nothing. The first 2 s still run the network to let
@@ -235,8 +241,9 @@ skip, a golden output per engine, the LADSPA ABI of both plugins
 on and off, in-place processing, rate gate, NaN/Inf and out-of-range input,
 non-finite controls, reactivation, the measured delay against the `latency`
 port, port defaults against engine defaults, attenuation semantics, the voice
-gate's effect, no allocation in `run()`) and bit identity of each SIMD kernel
-against the scalar loop. The
+gate's effect, no allocation in `run()`), a reset engine against a fresh one,
+the fault contract with a panic and a poisoned state injected in tests, and bit
+identity of each SIMD kernel against the scalar loop. The
 quantized path was compared stage by stage with the upstream ONNX model
 (encoder and mask at 100–140 dB SNR); that comparison needs ONNX Runtime and is
 not part of the test suite.

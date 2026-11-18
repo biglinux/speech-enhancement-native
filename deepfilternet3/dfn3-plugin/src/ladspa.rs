@@ -3,11 +3,14 @@
 //! Buffers the host's block size into 480-sample hops, ducks the residual floor in
 //! pauses (`SilenceExpander`) and mutes the output while Silero hears no speech
 //! in the raw input ([`VoiceGate`]). Each plugin crate builds its descriptor with
-//! [`descriptor`] and exports it from `ladspa_descriptor`.
+//! [`descriptor`] and exports it from `ladspa_descriptor`. The entry points keep
+//! `plugin-guard`'s contract: a panic fails the instance into passing its input
+//! through.
 
 use crate::expander::SilenceExpander;
 use crate::{Denoiser, ERB_WIDTHS, FFT, HOP, NB_ERB, Network, SR};
 use ops::{DenormalGuard, atten_lim_from_db};
+use plugin_guard::{Guarded, input_sample};
 use silero_vad::VoiceGate;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_ulong, c_void};
@@ -84,9 +87,6 @@ const VOICE_DETECTOR: usize = LATENCY + 1;
 /// The voice gate's sensitivity level, 1 to 5 (`VoiceGate::set_sensitivity`).
 const VOICE_SENSITIVITY: usize = VOICE_DETECTOR + 1;
 const PORT_COUNT: usize = VOICE_SENSITIVITY + 1;
-
-/// Input samples are clamped to ±8 (+18 dBFS): anything beyond is not audio.
-const MAX_INPUT: f32 = 8.0;
 
 /// Frequencies of the silence-floor curve's anchors.
 const NUM_ANCHORS: usize = 10;
@@ -346,6 +346,69 @@ impl<N: Network> Instance<N> {
         let anchors = std::array::from_fn(|k| self.control(ANCHORS + k).unwrap_or(ANCHOR_SENTINEL));
         (depth, anchors)
     }
+
+    /// Processes `n` samples.
+    ///
+    /// # Safety
+    /// Each connected audio port holds at least `n` samples, each control port one.
+    unsafe fn run(&mut self, n: usize) {
+        let (input, output) = (self.ports[IN], self.ports[OUT]);
+        if input.is_null() || output.is_null() {
+            return;
+        }
+        let _fp_env = DenormalGuard::new();
+        let (depth, anchors) = self.read_controls(n);
+
+        // In slices of at most a hop: the detector hears each slice before any of it
+        // leaves, so every decision an output waits for exists, and it never runs so
+        // far ahead that the gate has forgotten the decisions the output needs.
+        for start in (0..n).step_by(HOP) {
+            let len = HOP.min(n - start);
+            // Copied out first, since the host may pass one buffer as input and output.
+            let mut slice = [0.0f32; HOP];
+            for (k, s) in slice[..len].iter_mut().enumerate() {
+                // SAFETY: the host connected the input to at least `n` samples.
+                *s = input_sample(unsafe { *input.add(start + k) });
+            }
+            if self.gate_on {
+                self.gate.feed(&slice[..len]);
+            }
+            for (k, &x) in slice[..len].iter().enumerate() {
+                self.acc[self.acc_n] = x;
+                self.acc_n += 1;
+                if self.acc_n == HOP {
+                    self.eng.process(&self.acc, &mut self.frame);
+                    let open = floor_open(&self.eng.band_db, &anchors);
+                    self.expander.process_hop(
+                        &mut self.frame,
+                        depth,
+                        self.eng.lsnr,
+                        self.eng.min_db,
+                        open,
+                    );
+                    self.acc_n = 0;
+                }
+                // A hop is complete exactly when the previous one has been read out.
+                let mut y = self.frame[self.acc_n];
+                if self.gate_on {
+                    let delayed = std::mem::replace(&mut self.gate_line[self.gate_pos], y);
+                    self.gate_pos += 1;
+                    if self.gate_pos == self.gate_line.len() {
+                        self.gate_pos = 0;
+                    }
+                    y = delayed * self.gate.gain(self.out_index - VoiceGate::LAG as i64);
+                }
+                self.out_index += 1;
+                // The muted audio is still processed, so it is discarded, not delayed.
+                if self.startup_samples > 0 {
+                    self.startup_samples -= 1;
+                    y = 0.0;
+                }
+                // SAFETY: the host connected the output to at least `n` samples.
+                unsafe { *output.add(start + k) = y };
+            }
+        }
+    }
 }
 
 /// Whether the processed spectrum rises above the user's silence-floor curve this
@@ -402,103 +465,71 @@ fn floor_open(band_db: &[f32; NB_ERB], anchors: &[f32; NUM_ANCHORS]) -> bool {
     excess > EXCESS_MARGIN || adjacency
 }
 
-extern "C" fn instantiate<N: Network>(_: *const Descriptor, sr: c_ulong) -> Handle {
+/// LADSPA `instantiate`: null for a rate other than 48 kHz or a panic.
+///
+/// # Safety
+/// `d` is null or the descriptor [`descriptor`] built.
+unsafe extern "C" fn instantiate<N: Network>(d: *const Descriptor, sr: c_ulong) -> Handle {
     // The model is fixed at 48 kHz; hosts resample around it.
     if sr != SR as c_ulong {
         return ptr::null_mut();
     }
-    Box::into_raw(Box::new(Instance::<N>::new())).cast()
+    // SAFETY: a descriptor from `descriptor` points at a static C string label.
+    let label = unsafe { d.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
+    plugin_guard::instantiate(label, || Some(Instance::<N>::new()))
+}
+
+/// The instance behind a handle from [`instantiate`].
+///
+/// # Safety
+/// `h` is null or a live handle from `instantiate::<N>`, not used concurrently.
+unsafe fn instance<'a, N: Network>(h: Handle) -> Option<&'a mut Guarded<Instance<N>>> {
+    // SAFETY: the caller's contract.
+    unsafe { plugin_guard::instance(h) }
 }
 
 unsafe extern "C" fn connect_port<N: Network>(h: Handle, port: c_ulong, data: *mut f32) {
-    // SAFETY: `h` is the Instance leaked by instantiate(), alive until cleanup().
-    let inst = unsafe { &mut *h.cast::<Instance<N>>() };
-    if let Some(p) = inst.ports.get_mut(port as usize) {
+    // SAFETY: the host passes a handle from instantiate(), alive until cleanup().
+    if let Some(inst) = unsafe { instance::<N>(h) }
+        && let Some(p) = inst.plugin().ports.get_mut(port as usize)
+    {
         *p = data;
     }
 }
 
 unsafe extern "C" fn activate<N: Network>(h: Handle) {
-    // SAFETY: `h` is the Instance leaked by instantiate(), alive until cleanup().
-    let inst = unsafe { &mut *h.cast::<Instance<N>>() };
-    // A new stream: everything but the port connections starts over.
-    let ports = inst.ports;
-    *inst = Instance::new();
-    inst.ports = ports;
+    // SAFETY: the host passes a handle from instantiate(), alive until cleanup().
+    if let Some(inst) = unsafe { instance::<N>(h) } {
+        // A new stream: everything but the port connections starts over.
+        inst.activate(|inst| {
+            let ports = inst.ports;
+            *inst = Instance::new();
+            inst.ports = ports;
+        });
+    }
 }
 
 unsafe extern "C" fn run<N: Network>(h: Handle, n: c_ulong) {
-    // SAFETY: `h` is the Instance leaked by instantiate(), alive until cleanup().
-    let inst = unsafe { &mut *h.cast::<Instance<N>>() };
-    let (input, output) = (inst.ports[IN], inst.ports[OUT]);
-    if input.is_null() || output.is_null() {
+    // SAFETY: the host passes a handle from instantiate(), alive until cleanup().
+    let Some(inst) = (unsafe { instance::<N>(h) }) else {
         return;
-    }
-    let _fp_env = DenormalGuard::new();
+    };
     let n = n as usize;
-    let (depth, anchors) = inst.read_controls(n);
-
-    // In slices of at most a hop: the detector hears each slice before any of it
-    // leaves, so every decision an output waits for exists, and it never runs so
-    // far ahead that the gate has forgotten the decisions the output needs.
-    for start in (0..n).step_by(HOP) {
-        let len = HOP.min(n - start);
-        // Copied out first, since the host may pass one buffer as input and output.
-        let mut slice = [0.0f32; HOP];
-        for (k, s) in slice[..len].iter_mut().enumerate() {
-            // SAFETY: the host connected the input to at least `n` samples.
-            let x = unsafe { *input.add(start + k) };
-            // A NaN would pass the silence test and poison the GRU state for good,
-            // and so would a finite value large enough to overflow the spectrum.
-            *s = if x.is_finite() {
-                x.clamp(-MAX_INPUT, MAX_INPUT)
-            } else {
-                0.0
-            };
-        }
-        if inst.gate_on {
-            inst.gate.feed(&slice[..len]);
-        }
-        for (k, &x) in slice[..len].iter().enumerate() {
-            inst.acc[inst.acc_n] = x;
-            inst.acc_n += 1;
-            if inst.acc_n == HOP {
-                inst.eng.process(&inst.acc, &mut inst.frame);
-                let open = floor_open(&inst.eng.band_db, &anchors);
-                inst.expander.process_hop(
-                    &mut inst.frame,
-                    depth,
-                    inst.eng.lsnr,
-                    inst.eng.min_db,
-                    open,
-                );
-                inst.acc_n = 0;
+    inst.run(
+        // SAFETY: the host connected the audio ports to at least `n` samples.
+        |inst| unsafe { inst.run(n) },
+        |inst| {
+            // SAFETY: as above.
+            unsafe { plugin_guard::pass_through(inst.ports[IN], inst.ports[OUT], n) };
+            // SAFETY: a connected control port is one float.
+            if let Some(latency) = unsafe { inst.ports[LATENCY].as_mut() } {
+                *latency = 0.0;
             }
-            // A hop is complete exactly when the previous one has been read out.
-            let mut y = inst.frame[inst.acc_n];
-            if inst.gate_on {
-                let delayed = std::mem::replace(&mut inst.gate_line[inst.gate_pos], y);
-                inst.gate_pos += 1;
-                if inst.gate_pos == inst.gate_line.len() {
-                    inst.gate_pos = 0;
-                }
-                y = delayed * inst.gate.gain(inst.out_index - VoiceGate::LAG as i64);
-            }
-            inst.out_index += 1;
-            // The muted audio is still processed, so it is discarded, not delayed.
-            if inst.startup_samples > 0 {
-                inst.startup_samples -= 1;
-                y = 0.0;
-            }
-            // SAFETY: the host connected the output to at least `n` samples.
-            unsafe { *output.add(start + k) = y };
-        }
-    }
+        },
+    );
 }
 
 unsafe extern "C" fn cleanup<N: Network>(h: Handle) {
-    if !h.is_null() {
-        // SAFETY: `h` is the Box leaked by instantiate(), reclaimed exactly once.
-        unsafe { drop(Box::from_raw(h.cast::<Instance<N>>())) };
-    }
+    // SAFETY: the host passes a handle from instantiate() and never uses it again.
+    unsafe { plugin_guard::cleanup::<Instance<N>>(h) };
 }

@@ -56,6 +56,7 @@ name = "dfn3-plugin"
 version = "0.1.0"
 dependencies = [
  "ops",
+ "plugin-guard",
  "realfft",
  "silero-vad",
 ]
@@ -143,6 +144,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 [[package]]
 name = "limiter-ladspa"
 version = "0.1.0"
+dependencies = [
+ "plugin-guard",
+]
 
 [[package]]
 name = "memchr"

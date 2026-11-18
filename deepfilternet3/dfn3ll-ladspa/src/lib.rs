@@ -7,6 +7,9 @@
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 
+#[cfg(test)]
+#[path = "../../../testdata/plugin_faults.rs"]
+mod plugin_faults;
 mod weights;
 
 use dfn3_plugin::ladspa::{Descriptor, descriptor};
@@ -134,6 +137,77 @@ impl dfn3_plugin::Network for Dfn3LlNetwork {
         }
     }
 
+    fn reset(&mut self) {
+        // Every field is named, so a new one cannot be left out.
+        let Self {
+            w: _,
+            erb0_pad,
+            df0_pad,
+            erb1_pad,
+            erb2_pad,
+            erb3_pad,
+            df1_pad,
+            convt3_pad,
+            conv0out_pad,
+            e0,
+            e1,
+            e2,
+            e3,
+            c0,
+            emb,
+            enc_h,
+            erb0_h,
+            erb1_h,
+            df0_h,
+            df1_h,
+            df2_h,
+            gru_scratch,
+            i16q,
+            convp,
+            s1,
+            s2,
+            sc_flat,
+            sc_512a,
+            sc_512b,
+            sc_512c,
+            sc_trans,
+        } = self;
+        for buffer in [
+            erb0_pad,
+            df0_pad,
+            erb1_pad,
+            erb2_pad,
+            erb3_pad,
+            df1_pad,
+            convt3_pad,
+            conv0out_pad,
+            e0,
+            e1,
+            e2,
+            e3,
+            c0,
+            emb,
+            enc_h,
+            erb0_h,
+            erb1_h,
+            df0_h,
+            df1_h,
+            df2_h,
+            gru_scratch,
+            s1,
+            s2,
+            sc_flat,
+            sc_512a,
+            sc_512b,
+            sc_512c,
+            sc_trans,
+        ] {
+            buffer.fill(0.0);
+        }
+        i16q.fill(0);
+        convp.reset();
+    }
+
     fn infer(
         &mut self,
         feat_erb: &[f32; NB_ERB],
@@ -141,6 +215,8 @@ impl dfn3_plugin::Network for Dfn3LlNetwork {
         erb_mask: &mut [f32; NB_ERB],
         coefs: &mut [f32; DF_COEFS],
     ) -> f32 {
+        #[cfg(test)]
+        crate::plugin_faults::hit(&mut self.enc_h);
         let lsnr = self.encoder(feat_erb, feat_spec);
         self.erb_decoder(erb_mask);
         self.df_decoder(coefs);
@@ -542,4 +618,46 @@ fn convt3_k2(
     pad[..CH * w_io].copy_from_slice(&sio[..CH * w_io]);
     pointwise_conv2d(sio, scr, pw, pb, CH, CH, w_io);
     relu_inplace(&mut sio[..CH * w_io]);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::DESCRIPTOR;
+    use crate::plugin_faults::{self, Plugin};
+
+    const STARTUP_MS: std::ffi::c_ulong = 8;
+
+    fn plugin() -> Plugin {
+        Plugin {
+            descriptor: (&raw const DESCRIPTOR).cast(),
+            instantiate: None,
+            controls: &[(STARTUP_MS, 0.0)],
+            env: &[],
+            recovery_blocks: 100,
+        }
+    }
+
+    #[test]
+    fn panic_in_run_passes_input_through() {
+        plugin_faults::panic_passes_input_through(
+            &plugin(),
+            concat!(module_path!(), "::panic_in_run_passes_input_through"),
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite() {
+        plugin_faults::hostile_input_stays_finite(
+            &plugin(),
+            concat!(module_path!(), "::hostile_input_stays_finite"),
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers() {
+        plugin_faults::poisoned_state_recovers(
+            &plugin(),
+            concat!(module_path!(), "::poisoned_state_recovers"),
+        );
+    }
 }

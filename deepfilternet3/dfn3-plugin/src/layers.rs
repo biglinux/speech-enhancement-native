@@ -145,6 +145,20 @@ impl DfConvp {
         }
     }
 
+    /// Forgets the previous frames without allocating.
+    pub fn reset(&mut self) {
+        let Self {
+            pad,
+            head,
+            dw_out,
+            pw_out,
+        } = self;
+        pad.fill(0.0);
+        *head = 0;
+        dw_out.fill(0.0);
+        pw_out.fill(0.0);
+    }
+
     /// Adds the layer's output on `c0` to `coefs` (`[NB_DF][CONVP_OUT]`).
     pub fn add_to(&mut self, coefs: &mut [f32], c0: &[f32], dw: &[f32], pw: &[f32], pb: &[f32]) {
         let cpg_in = CH / 2;

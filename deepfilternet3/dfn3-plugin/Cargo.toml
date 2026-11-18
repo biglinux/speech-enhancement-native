@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 realfft = "3"
 ops = { path = "../../ops" }
+plugin-guard = { path = "../../plugin-guard" }
 silero-vad = { path = "../../silero-vad" }
 
 [lints]
