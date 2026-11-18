@@ -30,11 +30,5 @@ undocumented_unsafe_blocks = "warn"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-# Unwinding slows the GTCRN-AEC streaming path by 37% (docs/performance.md).
-panic = "abort"
-
-# The LADSPA plugins catch panics at the C ABI (plugin-guard), which needs
-# unwinding; plugin-guard refuses to build without it.
-[profile.release-unwind]
-inherits = "release"
-panic = "unwind"
+# Unwinding, the default: every plugin catches panics at its C ABI
+# (plugin-guard), which refuses to build with panic = "abort".

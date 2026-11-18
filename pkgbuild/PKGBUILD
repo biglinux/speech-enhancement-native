@@ -18,19 +18,15 @@ prepare() {
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 }
 
-# The LADSPA plugins catch panics, which needs unwinding; the AEC aborts, as
-# unwinding slows it by a third.
-_plugins=(-p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native)
-
 build() {
     cd "${srcdir}/${pkgbase}" || return
-    cargo build --frozen --release -p spa-aec-gtcrn
-    cargo build --frozen --profile release-unwind "${_plugins[@]}"
+    cargo build --frozen --release \
+        -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn
 }
 
 check() {
     cd "${srcdir}/${pkgbase}" || return
-    cargo test --frozen --profile release-unwind --workspace
+    cargo test --frozen --release --workspace
     # The Rust SPA structs against the installed C headers.
     cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libspa-0.2) \
         gtcrn-aec/tools/spa-aec-abi-check.c -ldl -o "${srcdir}/spa-aec-abi-check"
@@ -54,8 +50,8 @@ package_deepfilternet3-native() {
 
     cd "${srcdir}/${pkgbase}" || return
     install -Dm755 -t "${pkgdir}/usr/lib/ladspa" \
-        target/release-unwind/libdfn3_ladspa.so \
-        target/release-unwind/liblimiter_ladspa.so
+        target/release/libdfn3_ladspa.so \
+        target/release/liblimiter_ladspa.so
     _licenses
     install -Dm644 deepfilternet3/LICENSE-DeepFilterNet-MIT \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-DeepFilterNet-MIT"
@@ -71,8 +67,8 @@ package_dpdfnet-native() {
     depends=('libgcc' 'glibc')
 
     cd "${srcdir}/${pkgbase}" || return
-    install -Dm755 target/release-unwind/libdpdfnet_native.so "${pkgdir}/usr/lib/ladspa/libdpdfnet_native.so"
-    install -Dm755 target/release-unwind/dpdfnet-enhance "${pkgdir}/usr/bin/dpdfnet-enhance"
+    install -Dm755 target/release/libdpdfnet_native.so "${pkgdir}/usr/lib/ladspa/libdpdfnet_native.so"
+    install -Dm755 target/release/dpdfnet-enhance "${pkgdir}/usr/bin/dpdfnet-enhance"
     install -Dm644 -t "${pkgdir}/usr/share/dpdfnet-native/dpdfnet2_48khz_hr-w8a16" \
         dpdfnet/model/dpdfnet2_48khz_hr-w8a16/{manifest.json,packing.json,weights.bin}
     _licenses

@@ -272,8 +272,8 @@ points that `dpdfnet_native_trace` exposes (listed in
 ## Diagnostics
 
 ```sh
-cargo run --profile release-unwind -p dpdfnet-native --example inspect -- BUNDLE
-cargo run --profile release-unwind -p dpdfnet-native --example benchmark -- BUNDLE [SECONDS]
+cargo run --release -p dpdfnet-native --example inspect -- BUNDLE
+cargo run --release -p dpdfnet-native --example benchmark -- BUNDLE [SECONDS]
 python dpdfnet/tools/check_abi.py --bundle BUNDLE
 ```
 

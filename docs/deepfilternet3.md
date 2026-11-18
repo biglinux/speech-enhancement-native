@@ -201,9 +201,9 @@ For DPDFNet use `libdpdfnet_native` / `dpdfnet_native_48hr`.
 ## Tools
 
 ```sh
-cargo build --profile release-unwind -p dfn3-tools
-target/release-unwind/dfn3_cli denoise in.wav out.wav
-target/release-unwind/dfn3_cli bench
+cargo build --release -p dfn3-tools
+target/release/dfn3_cli denoise in.wav out.wav
+target/release/dfn3_cli bench
 ```
 
 It uses the embedded weights; `DFN3_WEIGHTS` at build time embeds another blob.

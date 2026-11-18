@@ -51,16 +51,15 @@ CPU seconds per minute of audio, one core, measured with `perf stat`
 Rust 1.98.1 or newer (`rust-toolchain.toml`).
 
 ```sh
-cargo build --release --locked -p spa-aec-gtcrn
-cargo build --locked --profile release-unwind \
-    -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native
+cargo build --release --locked \
+    -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn
 
-cargo test --locked --profile release-unwind --workspace
+cargo test --release --locked --workspace
 ```
 
-The LADSPA plugins need `release-unwind`: they catch a panic at every entry
-point and pass the input through instead of taking the audio server down
-(`plugin-guard`), and they refuse to build with `panic = "abort"`.
+Every plugin catches a panic at each entry point and passes the microphone
+through instead of taking the audio server down (`plugin-guard`), which needs
+unwinding: the plugins refuse to build with `panic = "abort"`.
 
 The tests use the models in the repository.
 

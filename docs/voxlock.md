@@ -201,9 +201,9 @@ more.
 | `voxlock_native_raw` | `Input`, `Raw` | as `voxlock_native`, with the voice gate on `Raw` below |
 | `voxlock_native_media` | `Input` | the first speaker heard, kept in the process and never saved |
 
-Build it with `cargo build --profile release-unwind -p voxlock`: unwinding lets
-it catch a panic at the C ABI (`plugin-guard`), as every plugin here does, and
-costs it nothing measurable. A panic fails `instantiate`, or turns a running
+Build it with `cargo build --release -p voxlock`: unwinding, the release
+default here, lets it catch a panic at the C ABI (`plugin-guard`), as every
+plugin here does, and costs it nothing measurable. A panic fails `instantiate`, or turns a running
 instance into a pass-through of its input until `cleanup`, with a fault file for
 BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`. It resamples to 16 kHz, streams through
 the separator one hop to `MAX_FRAMES` frames per call, as many as the host's

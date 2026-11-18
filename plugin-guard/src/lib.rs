@@ -8,8 +8,7 @@
 //! [`Guarded::activate`] or [`Guarded::run`] marks the instance failed. A failed
 //! instance never calls the DSP again: its `run` passes the input through
 //! ([`pass_through`]), so the microphone keeps working unfiltered until `cleanup`.
-//! Catching needs `panic = "unwind"`, which the plugins' `release-unwind` profile
-//! sets. The default panic hook still reports the panic on stderr.
+//! Catching needs `panic = "unwind"`, the release profile's. The default panic hook still reports the panic on stderr.
 //!
 //! # Faults
 //! At the panic a failed instance writes `$XDG_RUNTIME_DIR/bigsound/faults/
@@ -24,7 +23,7 @@
 
 #[cfg(panic = "abort")]
 compile_error!(
-    "plugin-guard cannot catch a panic with panic = \"abort\": build the plugins with --profile release-unwind"
+    "plugin-guard cannot catch a panic with panic = \"abort\": keep unwinding in the release profile"
 );
 
 use std::ffi::{CStr, c_void};

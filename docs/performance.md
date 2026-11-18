@@ -42,11 +42,10 @@ taskset -c 4 perf stat -e task-clock,cycles:u,instructions:u -- <command>
 - **Bit identity across tiers:** exact kernels use separate multiply and add
   (no FMA) and the scalar loop's summation order. The int8 × int16 products
   accumulate exactly in `i32` and have no such restriction.
-- **`panic = "abort"`** for the release profile. With unwinding the GTCRN-AEC
-  streaming path is 37% slower on the i3 (RTF 0.166 against 0.121; DeepFilterNet3
-  and DPDFNet do not change). The LADSPA plugins and the tools built on them use
-  `--profile release-unwind`, because they catch panics at the C ABI
-  (`plugin-guard` refuses `panic = "abort"`); only the AEC uses `--release`.
+- **Unwinding** in the release profile: every plugin catches panics at its C
+  ABI (`plugin-guard` refuses `panic = "abort"`). A bounds check that can unwind
+  after a store keeps a loop scalar, which made the GTCRN-AEC DAF 18% slower in
+  instructions; its update loops cut their slices to length before the loop.
 - `cargo test` always builds with unwinding. Do not benchmark binaries that were
   left in `target/` by a test run.
 
