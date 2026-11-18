@@ -4,6 +4,9 @@
 //! separable convs with temporal kernel 2 (one past frame), depthwise transposed
 //! convs and no lookahead. The weights are traced from the upstream LL ONNX and
 //! embedded in the `.so`; the port was validated stage by stage against ONNX Runtime.
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
+//! the model runs and checks the fault contract through the C ABI.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 

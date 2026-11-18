@@ -1,6 +1,9 @@
 //! DeepFilterNet3 as a mono LADSPA plugin: the network (GRU hidden size 256, two
 //! frames of lookahead) over the shared pipeline in `dfn3-plugin`. The weights are
 //! derived from the upstream DeepFilterNet3 ONNX and embedded in the `.so`.
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
+//! the model runs and checks the fault contract through the C ABI.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 

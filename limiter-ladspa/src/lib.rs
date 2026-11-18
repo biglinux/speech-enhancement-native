@@ -4,6 +4,9 @@
 //! peak reaches the output instead of clipping it. A final clamp at the ceiling
 //! catches rounding. The `latency` output control reports the delay in samples,
 //! which PipeWire's filter-chain adds to the node's latency.
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
+//! the model runs and checks the fault contract through the C ABI.
 
 use plugin_guard::Guarded;
 use std::collections::VecDeque;

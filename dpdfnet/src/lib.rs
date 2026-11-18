@@ -1,4 +1,7 @@
 //! Streaming DPDFNet-2 48 kHz HR engine, its LADSPA plugin and a C API.
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
+//! the model runs and checks the fault contract through the C ABI.
 pub mod audio;
 mod ffi;
 mod kernels;
