@@ -16,7 +16,7 @@
 use crate::stream::{DELAY, Separate, Stream};
 use crate::{HOP, MAX_FRAMES, Model, SAMPLE_RATE, VOICE_LEN, Voice};
 use ops::resample::{Down3, LPF_DELAY, Up3};
-use plugin_guard::no_unwind;
+use plugin_guard::{Guarded, input_sample, no_unwind};
 use silero_vad::{CHUNK, Detector, Hysteresis, VoiceGate};
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::path::{Path, PathBuf};
@@ -245,6 +245,10 @@ static MEDIA_DESC: Descriptor = descriptor(
     MONO_PORTS,
 );
 
+#[cfg(test)]
+#[path = "../../testdata/plugin_faults.rs"]
+mod plugin_faults;
+
 // Weak cache: share a live model, release it when the last instance is destroyed.
 // Only instantiate and cleanup take this mutex.
 static CACHE: Mutex<Option<(PathBuf, Weak<Model>)>> = Mutex::new(None);
@@ -374,7 +378,6 @@ struct Instance {
     /// The separated output's share of the output, sliding over [`FADE`] samples.
     wet: f32,
     ports: [*mut f32; PORT_COUNT],
-    fault: bool,
 }
 
 impl Instance {
@@ -441,7 +444,6 @@ impl Instance {
             dry_at: 0,
             wet: 0.0,
             ports: [std::ptr::null_mut(); PORT_COUNT],
-            fault: false,
         }
     }
 
@@ -456,7 +458,6 @@ impl Instance {
         self.dry.fill(0.0);
         self.dry_at = 0;
         self.wet = 0.0;
-        self.fault = false;
         self.voice_gate = VoiceGate::new(0.0, SLICE);
         self.raw_gated = false;
         self.gain = 0.0;
@@ -540,6 +541,64 @@ impl Instance {
         self.stream.process(&self.model, voice, which, x, y, sep);
     }
 
+    /// Processes `n` samples.
+    ///
+    /// # Safety
+    /// The audio ports are connected to at least `n` samples, each connected
+    /// control port to one.
+    unsafe fn run(&mut self, n: usize) {
+        let [input, output, latency, fault, isolating, gate, ..] = self.ports;
+        let raw = self.ports[RAW_PORT];
+        // A control's value; unconnected and non-finite both read as `None`.
+        let control = |p: *mut f32| {
+            // SAFETY: a connected control port points to one float.
+            (!p.is_null())
+                .then(|| unsafe { *p })
+                .filter(|v| v.is_finite())
+        };
+        self.gated = control(gate).is_none_or(|v| v >= 0.5);
+        let depth = control(self.ports[DEPTH_PORT]).map_or(0.0, |v| v.max(0.0));
+        // Read once, so a live control change never moves the gate against the output.
+        if self.first_run && n > 0 {
+            self.raw_gated = !raw.is_null() && depth > 0.0;
+            self.lead = control(self.ports[LEAD_PORT])
+                .map_or(0.0, |v| v.clamp(0.0, 48000.0).round()) as usize;
+            let firered = control(self.ports[DETECTOR_PORT]).is_some_and(|v| v >= 0.5);
+            self.voice_gate.use_firered(firered);
+            self.first_run = false;
+        }
+        if self.raw_gated {
+            self.voice_gate.set_depth(depth);
+            if let Some(level) = control(self.ports[SENSITIVITY_PORT]) {
+                self.voice_gate
+                    .set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
+            }
+        }
+        for start in (0..n).step_by(SLICE) {
+            // SAFETY: the host connects audio buffers of at least `n` samples;
+            // `raw` is only offset when connected.
+            let (x, y) = unsafe { (input.add(start), output.add(start)) };
+            let r = if raw.is_null() {
+                raw
+            } else {
+                // SAFETY: as above, for the connected `Raw`.
+                unsafe { raw.add(start) }
+            };
+            self.slice(x, r, y, SLICE.min(n - start));
+        }
+        let isolating_now = f32::from(u8::from(self.enrollment.voice.get().is_some()));
+        for (port, value) in [
+            (latency, LATENCY as f32),
+            (fault, 0.0),
+            (isolating, isolating_now),
+        ] {
+            if !port.is_null() {
+                // SAFETY: connected control ports point to one float each.
+                unsafe { *port = value };
+            }
+        }
+    }
+
     /// Up to [`SLICE`] samples from `input`, and `raw` if it is connected, to
     /// `output`, which may be either.
     fn slice(&mut self, input: *const f32, raw: *const f32, output: *mut f32, n: usize) {
@@ -547,12 +606,7 @@ impl Instance {
             let mut x = [0.0f32; SLICE];
             for (k, s) in x[..n].iter_mut().enumerate() {
                 // SAFETY: the caller passes buffers of at least `n` samples.
-                let v = unsafe { p.add(k).read() };
-                *s = if v.is_finite() {
-                    v.clamp(-1e6, 1e6)
-                } else {
-                    0.0
-                };
+                *s = input_sample(unsafe { p.add(k).read() });
             }
             x
         };
@@ -582,8 +636,13 @@ impl Instance {
             self.separate(start..m, w);
         }
         self.low_at += m as i64;
+        #[cfg(test)]
+        plugin_faults::hit(&mut self.separated[..m]);
         if !self.separated[..m].iter().all(|v| v.is_finite()) {
-            self.fault = true;
+            // A poisoned separator starts over, and the output fades to the input.
+            self.stream.reset();
+            self.separated[..m].fill(0.0);
+            self.from_separator[..m].fill(false);
         }
         self.up.process(&self.separated[..m], &mut self.high);
         for (j, three) in self.high.as_chunks::<3>().0.iter().enumerate() {
@@ -605,11 +664,7 @@ impl Instance {
             };
             let step = (target - self.wet).clamp(-1.0 / FADE, 1.0 / FADE);
             self.wet = (self.wet + step).clamp(0.0, 1.0);
-            let mut v = if self.fault {
-                0.0
-            } else {
-                self.wet * self.queue[self.head] + (1.0 - self.wet) * dry
-            };
+            let mut v = self.wet * self.queue[self.head] + (1.0 - self.wet) * dry;
             if self.raw_gated {
                 // Output `out_at` stands for `Raw` sample `out_at - lead - LATENCY`.
                 self.gain = self
@@ -724,7 +779,10 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     if rate != 48000 {
         return std::ptr::null_mut();
     }
-    no_unwind(std::ptr::null_mut(), || {
+    // SAFETY: the host passes one of this library's static descriptors, whose
+    // label is a static C string.
+    let label = unsafe { desc.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
+    plugin_guard::instantiate(label, || {
         let path = model_path();
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         let cached = cache
@@ -734,18 +792,13 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         let model = match cached {
             Some(m) => m,
             None => {
-                let Ok(m) = Model::load(&path) else {
-                    return std::ptr::null_mut();
-                };
-                let m = Arc::new(m);
+                let m = Arc::new(Model::load(&path).ok()?);
                 *cache = Some((path, Arc::downgrade(&m)));
                 m
             }
         };
         drop(cache);
-        let Ok(threads) = threads() else {
-            return std::ptr::null_mut();
-        };
+        let threads = threads().ok()?;
         let source = if std::ptr::eq(desc, &MEDIA_DESC) {
             let learned = LEARNED
                 .lock()
@@ -755,121 +808,73 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         } else {
             voice_source()
         };
-        let instance = match source {
-            Ok(VoiceSource::File(sample)) => match model.enroll(&sample) {
-                Ok(v) => Instance::new(model, Some(v), Keep::Nowhere, threads),
-                Err(_) => return std::ptr::null_mut(),
-            },
-            Ok(VoiceSource::Heard(keep)) => Instance::new(model, None, keep, threads),
-            Err(_) => return std::ptr::null_mut(),
-        };
-        Box::into_raw(Box::new(instance)).cast()
+        match source.ok()? {
+            VoiceSource::File(sample) => {
+                let voice = model.enroll(&sample).ok()?;
+                Some(Instance::new(model, Some(voice), Keep::Nowhere, threads))
+            }
+            VoiceSource::Heard(keep) => Some(Instance::new(model, None, keep, threads)),
+        }
     })
 }
 
+/// The instance behind a handle from `instantiate`.
+///
+/// # Safety
+/// `h` is null or a live handle from `instantiate`, not used concurrently (LADSPA
+/// 1.1 instance contract).
+unsafe fn instance<'a>(h: *mut c_void) -> Option<&'a mut Guarded<Instance>> {
+    // SAFETY: the caller's contract.
+    unsafe { plugin_guard::instance(h) }
+}
+
 unsafe extern "C" fn connect(h: *mut c_void, p: c_ulong, data: *mut f32) {
-    // SAFETY: the host passes null or a handle from instantiate() that is not
-    // used concurrently (LADSPA 1.1 instance contract).
-    if let Some(i) = unsafe { h.cast::<Instance>().as_mut() }
-        && (p as usize) < PORT_COUNT
+    // SAFETY: the host passes null or a handle from instantiate().
+    if let Some(i) = unsafe { instance(h) }
+        && let Some(port) = i.plugin().ports.get_mut(p as usize)
     {
-        i.ports[p as usize] = data;
+        *port = data;
     }
 }
 
 unsafe extern "C" fn activate(h: *mut c_void) {
-    // SAFETY: the host passes null or a handle from instantiate() that is not
-    // used concurrently (LADSPA 1.1 instance contract).
-    if let Some(i) = unsafe { h.cast::<Instance>().as_mut() }
-        && !no_unwind(false, || {
-            i.reset();
-            true
-        })
-    {
-        i.fault = true;
+    // SAFETY: the host passes null or a handle from instantiate().
+    if let Some(i) = unsafe { instance(h) } {
+        i.activate(Instance::reset);
     }
 }
 
 unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
-    // SAFETY: the host passes null or a handle from instantiate() that is not
-    // used concurrently (LADSPA 1.1 instance contract).
-    let Some(i) = (unsafe { h.cast::<Instance>().as_mut() }) else {
+    // SAFETY: the host passes null or a handle from instantiate().
+    let Some(i) = (unsafe { instance(h) }) else {
         return;
     };
-    let [input, output, latency, fault, isolating, gate, ..] = i.ports;
-    let raw = i.ports[RAW_PORT];
+    let [input, output, latency, fault, isolating, ..] = i.plugin().ports;
     if input.is_null() || output.is_null() {
         return;
     }
-    // A control's value; unconnected and non-finite both read as `None`.
-    let control = |p: *mut f32| {
-        // SAFETY: a connected control port points to one float.
-        (!p.is_null())
-            .then(|| unsafe { *p })
-            .filter(|v| v.is_finite())
-    };
-    i.gated = control(gate).is_none_or(|v| v >= 0.5);
-    let depth = control(i.ports[DEPTH_PORT]).map_or(0.0, |v| v.max(0.0));
-    // Read once, so a live control change never moves the gate against the output.
-    if i.first_run && n > 0 {
-        i.raw_gated = !raw.is_null() && depth > 0.0;
-        i.lead =
-            control(i.ports[LEAD_PORT]).map_or(0.0, |v| v.clamp(0.0, 48000.0).round()) as usize;
-        let firered = control(i.ports[DETECTOR_PORT]).is_some_and(|v| v >= 0.5);
-        i.voice_gate.use_firered(firered);
-        i.first_run = false;
-    }
     let n = n as usize;
-    let ran = no_unwind(false, || {
-        if i.raw_gated {
-            i.voice_gate.set_depth(depth);
-            if let Some(level) = control(i.ports[SENSITIVITY_PORT]) {
-                i.voice_gate
-                    .set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
+    i.run(
+        // SAFETY: the host connects audio buffers of at least `n` samples and
+        // control ports of one float.
+        |i| unsafe { i.run(n) },
+        |_| {
+            // SAFETY: as above.
+            unsafe { plugin_guard::pass_through(input, output, n) };
+            for (port, value) in [(latency, 0.0), (fault, 1.0), (isolating, 0.0)] {
+                if !port.is_null() {
+                    // SAFETY: as above.
+                    unsafe { *port = value };
+                }
             }
-        }
-        for start in (0..n).step_by(SLICE) {
-            // SAFETY: the host connects audio buffers of at least `n` samples;
-            // `raw` is only offset when connected.
-            let (x, y) = unsafe { (input.add(start), output.add(start)) };
-            let r = if raw.is_null() {
-                raw
-            } else {
-                // SAFETY: as above, for the connected `Raw`.
-                unsafe { raw.add(start) }
-            };
-            i.slice(x, r, y, SLICE.min(n - start));
-        }
-        true
-    });
-    if !ran {
-        i.fault = true;
-        // SAFETY: the output buffer holds at least `n` samples.
-        unsafe { std::ptr::write_bytes(output, 0, n) };
-    }
-    let controls = [
-        (latency, LATENCY as f32),
-        (fault, f32::from(u8::from(i.fault))),
-        (
-            isolating,
-            f32::from(u8::from(i.enrollment.voice.get().is_some())),
-        ),
-    ];
-    for (port, value) in controls {
-        if !port.is_null() {
-            // SAFETY: connected control ports point to one float each.
-            unsafe { *port = value };
-        }
-    }
+        },
+    );
 }
 
 unsafe extern "C" fn cleanup(h: *mut c_void) {
+    // SAFETY: the host calls cleanup once and never uses the handle afterwards.
+    unsafe { plugin_guard::cleanup::<Instance>(h) };
     no_unwind((), || {
-        if !h.is_null() {
-            // SAFETY: `h` came from `Box::into_raw` in instantiate(), and the host
-            // calls cleanup once and never uses the handle afterwards.
-            drop(unsafe { Box::from_raw(h.cast::<Instance>()) });
-        }
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
             *cache = None;
@@ -889,6 +894,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 
 #[cfg(test)]
 mod tests {
+    use super::plugin_faults::{self, Plugin};
     use super::*;
     use crate::tests::{synthetic_model, synthetic_speech};
 
@@ -901,7 +907,7 @@ mod tests {
     /// one buffer as hosts may pass them; returns the output and the latency,
     /// fault and isolating ports.
     fn run_plugin(instance: Instance, input: &[f32], block: usize) -> (Vec<f32>, [f32; 3]) {
-        let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut ports = [-1.0f32; 3];
         let mut buf = vec![0.0f32; block];
         let mut out = Vec::with_capacity(input.len());
@@ -944,6 +950,44 @@ mod tests {
         let model = Arc::new(synthetic_model());
         let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
         Instance::new(model, Some(voice), Keep::Nowhere, None)
+    }
+
+    /// VoxLock with the test model and a voice, which the plugin's `instantiate`
+    /// would read from files.
+    fn plugin() -> Plugin {
+        Plugin {
+            descriptor: (&raw const DESC).cast(),
+            instantiate: Some(|| {
+                plugin_guard::instantiate(c"voxlock_native", || Some(with_voice()))
+            }),
+            controls: &[],
+            env: &[],
+            recovery_blocks: 10,
+        }
+    }
+
+    #[test]
+    fn panic_in_run_passes_input_through() {
+        plugin_faults::panic_passes_input_through(
+            &plugin(),
+            concat!(module_path!(), "::panic_in_run_passes_input_through"),
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite() {
+        plugin_faults::hostile_input_stays_finite(
+            &plugin(),
+            concat!(module_path!(), "::hostile_input_stays_finite"),
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers() {
+        plugin_faults::poisoned_state_recovers(
+            &plugin(),
+            concat!(module_path!(), "::poisoned_state_recovers"),
+        );
     }
 
     /// The test speech, 48 kHz, repeated `times`.
@@ -1040,7 +1084,7 @@ mod tests {
             with_voice(),
             Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
         ] {
-            let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
+            let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
             let mut ports = [0.0f32; 3];
             // SAFETY: `h` is live until cleanup below, and every connected buffer
             // outlives the runs; input and output share one buffer, as hosts may.
@@ -1077,7 +1121,7 @@ mod tests {
             Keep::File(path.clone()),
             None,
         );
-        let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut isolating = -1.0f32;
         let mut buf = speech(4);
         // SAFETY: `h` is live until cleanup below, and every connected buffer
@@ -1111,7 +1155,7 @@ mod tests {
     #[test]
     fn learned_voice_outlives_its_instance() {
         let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Process, None);
-        let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut buf = speech(4);
         // SAFETY: `h` is live until cleanup below, and every connected buffer
         // outlives the runs.
@@ -1139,7 +1183,7 @@ mod tests {
         input.resize(talk + 3 * 48000, 0.0);
         input.extend(speech(1));
         for (gate, rests) in [(1.0f32, true), (0.0, false)] {
-            let h: *mut c_void = Box::into_raw(Box::new(with_voice())).cast();
+            let h = plugin_guard::instantiate(c"voxlock_native", || Some(with_voice()));
             let mut gate = gate;
             let mut buf = input.clone();
             // SAFETY: `h` is live until cleanup below, and every connected buffer
@@ -1175,7 +1219,7 @@ mod tests {
         controls: &[(usize, f32)],
         block: usize,
     ) -> Vec<f32> {
-        let h: *mut c_void = Box::into_raw(Box::new(instance)).cast();
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut values: Vec<f32> = controls.iter().map(|&(_, v)| v).collect();
         let (mut buf, mut rbuf) = (vec![0.0f32; block], vec![0.0f32; block]);
         let mut out = Vec::with_capacity(main.len());

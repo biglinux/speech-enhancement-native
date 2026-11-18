@@ -202,8 +202,10 @@ more.
 | `voxlock_native_media` | `Input` | the first speaker heard, kept in the process and never saved |
 
 Build it with `cargo build --profile release-unwind -p voxlock`: unwinding lets
-it catch a panic at the C ABI and report a failed `instantiate`, as DPDFNet
-does, and costs it nothing measurable. It resamples to 16 kHz, streams through
+it catch a panic at the C ABI (`plugin-guard`), as every plugin here does, and
+costs it nothing measurable. A panic fails `instantiate`, or turns a running
+instance into a pass-through of its input until `cleanup`, with a fault file for
+BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`. It resamples to 16 kHz, streams through
 the separator one hop to `MAX_FRAMES` frames per call, as many as the host's
 block completes under one decision, and resamples back, so the
 separated output stops at 7.6 kHz. While it does not separate, it passes the 48
@@ -247,7 +249,7 @@ read at the first run.
 |---|---|---|
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `latency` | control out | 1725 samples (35.9 ms): 511 at 16 kHz for the overlap-add and the hop, and 96 for each resampler |
-| 3 `Processing fault` | control out | 1 after a panic or a non-finite output: silence until the next `activate` |
+| 3 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`. A non-finite separator output instead restarts the separator and fades to the input |
 | 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through |
 | 5 `Speech gate` | control in | 1 (default): the separator rests while no one speaks; 0: it also works on the pauses, where alone it lowers the noise |
 | 6 `Raw` | audio in | `voxlock_native_raw` only, as are the ports below: the microphone before the denoiser, for the voice gate; may stay unconnected |
