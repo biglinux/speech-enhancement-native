@@ -231,13 +231,16 @@ impl Daf {
         for v in sc.meanp.iter_mut() {
             *v = 0.0;
         }
+        // Every slice is cut to NB first: a bounds check that can unwind would
+        // keep these loops scalar.
+        let (x2, meanp) = (&mut sc.x2[..NB], &mut sc.meanp[..NB]);
         for p in 0..N {
             let xrp = &self.xr_r[p * NB..p * NB + NB];
             let xip = &self.xr_i[p * NB..p * NB + NB];
             let pp = &self.p[p * NB..p * NB + NB];
             for k in 0..NB {
-                sc.x2[k] += xrp[k] * xrp[k] + xip[k] * xip[k];
-                sc.meanp[k] += pp[k];
+                x2[k] += xrp[k] * xrp[k] + xip[k] * xip[k];
+                meanp[k] += pp[k];
             }
         }
         for v in sc.meanp.iter_mut() {
@@ -411,6 +414,7 @@ impl Daf {
         // Kalman update. The `s > 2.0` step clamp is the rounding-sensitive edge
         // described in docs/gtcrn-aec.md ("DAF numerical note").
         let a2c = A_DECAY * A_DECAY;
+        let (er, ei, x2, gbin) = (&sc.er[..NB], &sc.ei[..NB], &sc.x2[..NB], &sc.gbin[..NB]);
         for p in 0..N {
             let sp = sc.spart[p];
             let base = p * NB;
@@ -419,15 +423,15 @@ impl Daf {
             let hip = &self.hi[base..base + NB];
             let murow = &mut sc.mu[base..base + NB];
             for k in 0..NB {
-                let rt = (sc.er[k] * sc.er[k] + sc.ei[k] * sc.ei[k]) / N as f32;
-                let pe = 0.5 * prow[k] * sc.x2[k] + rt;
+                let rt = (er[k] * er[k] + ei[k] * ei[k]) / N as f32;
+                let pe = 0.5 * prow[k] * x2[k] + rt;
                 let mut m_ = prow[k] / (pe + 1e-10);
-                m_ *= sc.gbin[k] * sp;
-                let s = m_ * sc.x2[k];
+                m_ *= gbin[k] * sp;
+                let s = m_ * x2[k];
                 if s > 2.0 {
                     m_ *= 2.0 / s;
                 }
-                let fac = (1.0 - 0.5 * m_ * sc.x2[k]).max(0.0);
+                let fac = (1.0 - 0.5 * m_ * x2[k]).max(0.0);
                 prow[k] = (a2c * fac * prow[k] + (1.0 - a2c) * (hrp[k] * hrp[k] + hip[k] * hip[k]))
                     .max(1e-12);
                 murow[k] = m_;
