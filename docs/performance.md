@@ -9,7 +9,7 @@
 ## Current cost
 
 The cost table is in the [README](../README.md#cpu-cost). Its input is one minute
-of noisy speech at 48 kHz for the denoisers (`dfn3_cli`, `dfn3ll_cli`,
+of noisy speech at 48 kHz for the denoisers (`dfn3_cli`,
 `dpdfnet-enhance --threads 1`) and two minutes of 16 kHz microphone and loopback
 signals for the AEC (`aec_run` with `AEC_STREAM=1`).
 

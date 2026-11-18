@@ -1,9 +1,7 @@
 # DeepFilterNet3
 
-Two engines with the same structure: DeepFilterNet3 (GRU hidden size 256,
-weights 2.7 MB, two frames of lookahead) and DeepFilterNet3-LL (hidden size 512,
-weights 10.7 MB, no lookahead). DeepFilterNet3 is the default; its weights fit
-the 3 MB L3 of the oldest supported CPUs.
+DeepFilterNet3: GRU hidden size 256, weights 2.7 MB, two frames of lookahead.
+Its weights fit the 3 MB L3 of the oldest supported CPUs.
 
 ## Signal path
 
@@ -11,8 +9,7 @@ The engine takes 48 kHz mono in 480-sample hops. An STFT (FFT 960) feeds ERB
 and complex features to the encoder and its GRUs; the decoders produce an ERB
 mask and a deep filter for the lowest bins, and an iSTFT returns the samples.
 `deepfilternet3/dfn3-plugin` holds this pipeline, the LADSPA plugin and the
-voice gate; `dfn3-ladspa` and `dfn3ll-ladspa` add each model's network and
-weights.
+voice gate; `dfn3-ladspa` adds the model's network and weights.
 
 Only the GRU projection matrices are quantized. They hold about 94% of the
 multiply-adds and are the part limited by memory bandwidth. Per output row:
@@ -65,8 +62,8 @@ but it already spends under 2% of a core on DeepFilterNet3.
 
 ## Controls
 
-Run `analyseplugin libdfn3_ladspa.so` for ranges and defaults. Both engines have
-the same ports; new ports are only appended, so existing indices stay valid.
+Run `analyseplugin libdfn3_ladspa.so` for ranges and defaults. New ports are
+only appended, so existing indices stay valid.
 
 | Port | Default | Effect |
 |---|---:|---|
@@ -78,7 +75,7 @@ the same ports; new ports are only appended, so existing indices stay valid.
 | Post filter beta | 0 | DeepFilterNet post-filter strength; 0 is off. |
 | Startup mute (ms) | 1000 | Output muted while the model state settles. Set 0 for file processing. |
 | Silence floor 60 Hz … 16 kHz (dB) | -200 | Optional per-band floor the output must exceed to leave silence; -200 disables it. |
-| Voice gate depth (dB) | 40 | Attenuation while the detector hears no speech ([voice gate](#voice-gate)); 0 is off, 60 or more mutes. On, it raises the latency of either engine to 66 ms. Read when the plugin starts running; switching it on or off takes effect at the next activation. |
+| Voice gate depth (dB) | 40 | Attenuation while the detector hears no speech ([voice gate](#voice-gate)); 0 is off, 60 or more mutes. On, it raises the latency to 66 ms. Read when the plugin starts running; switching it on or off takes effect at the next activation. |
 | latency (output) | | The current input-to-output delay in samples: 1919 or 959 without the voice gate, 3168 with it. |
 | Voice detector (0 Silero, 1 FireRedVAD) | 0 | The voice gate's detector. Read when the plugin starts running, like the gate. |
 | Voice sensitivity (1 sensitive, 3 normal, 5 strict) | 3 | The speech probability that opens the voice gate ([voice gate](#voice-gate)): 1 opens on the faintest voice and lets more noise through, 5 only on a clear voice. Follows live changes. |
@@ -92,7 +89,7 @@ applies the port hints starts from.
 
 ## Voice gate
 
-Both plugins run a voice detector on the raw input and attenuate the denoised
+The plugin runs a voice detector on the raw input and attenuate the denoised
 output while it hears no speech. It removes the noise bursts the denoiser lets
 through when nobody talks. The detector is Silero VAD (`silero-vad/`, a native
 f32 port of the 16 kHz model) unless the Voice detector control chooses
@@ -112,17 +109,9 @@ is the same for both, and so is the latency.
 - A FireRedVAD chunk takes its most confident 10 ms frame. A decision covers
   32 ms of input, and each sample is gated by the decision about its own chunk
   and the chunks up to 32 ms after it, so word onsets are kept.
-- The output is delayed until those decisions exist, so with the gate on both
-  engines have the same latency:
-
-  | Engine | Gate off | Gate on |
-  |---|---:|---:|
-  | DeepFilterNet3 | 1919 samples (40 ms) | 3168 samples (66 ms) |
-  | DeepFilterNet3-LL | 959 samples (20 ms) | 3168 samples (66 ms) |
-
-  The gate is on by default in both plugins. DeepFilterNet3-LL then has more
-  latency than DeepFilterNet3 without the gate and loses the point of its low
-  latency; set its voice gate depth to 0 to keep 20 ms.
+- The output is delayed until those decisions exist: the latency is 1919
+  samples (40 ms) with the gate off and 3168 samples (66 ms) with it on, as for
+  any engine that carries the gate. The gate is on by default.
 
 - Silero runs as two models that restart in turn every 32.8 s, half a
   period apart; the one restarted longer ago answers. A single model run for
@@ -134,7 +123,7 @@ is the same for both, and so is the latency.
 - Digital silence skips inference; after about 1 s of it the detector state
   is reset.
 - Cost, measured as in [performance](performance.md) on one minute of noisy
-  speech through FFmpeg, for either engine on the i5-13400: Silero +0.33 s of CPU
+  speech through FFmpeg, on the i5-13400: Silero +0.33 s of CPU
   per minute (2.5 G instructions), FireRedVAD +0.55 s (1.6 G instructions; it
   reads 2.2 MB of weights every 10 ms).
 
@@ -144,7 +133,6 @@ app's settings (bursts above -50 dBFS in the noise part):
 | Engine | Gate off | Gate on (40 dB) | Loudest burst, gate on |
 |---|---:|---:|---:|
 | DeepFilterNet3 | 52 | 3 | -40.8 dBFS |
-| DeepFilterNet3-LL | 186 | 2 | -46.5 dBFS |
 
 On speech mixed with noise, the gate leaves SI-SDR unchanged and attenuates
 at most 2.6% of speech frames by more than 6 dB. Under steady pink noise it
@@ -156,14 +144,14 @@ On film audio, three 10-minute excerpts of a 5.1 mix with the dialogue taken
 from the center channel within the subtitle times, DeepFilterNet3 at full
 strength keeps 95% of the dialogue and lets 375 s of the 30 minutes of score
 and effects alone through. With the gate at 80 dB it keeps 83% of the dialogue
-and lets 3 s through (DeepFilterNet3-LL: 84%, 7 s); a single model that never
+and lets 3 s through; a single model that never
 restarts keeps 77%. The dialogue it loses is shouting over engines and speech
 under loud music, which Silero does not hear in the raw input; listening
 to the denoised output as well would need about 42 ms more latency and let
 dozens of room-noise bursts through on the recording above.
 
 With FireRedVAD as the detector, measured at sensitivity 4 (0.9), the gate
-trades the other way. On the film it keeps 94% of the dialogue (DeepFilterNet3-LL: 95%) and lets 18 s through (23 s).
+trades the other way. On the film it keeps 94% of the dialogue and lets 18 s through.
 On the room-noise recording above it lets 6 bursts through, the loudest at
 -21.7 dBFS (5, at -19.6 dBFS), and on sixteen microphone recordings of speech it
 attenuates 0.66% of speech frames by more than 6 dB, against 0.36% with Silero
@@ -208,25 +196,24 @@ context.modules = [
 ]
 ```
 
-For DeepFilterNet3-LL use `libdfn3ll_ladspa` / `deep_filter_net3_ll_rs_mono`;
-for DPDFNet, `libdpdfnet_native` / `dpdfnet_native_48hr`.
+For DPDFNet use `libdpdfnet_native` / `dpdfnet_native_48hr`.
 
 ## Tools
 
 ```sh
-cargo run --release -p dfn3-tools --bin dfn3_cli -- denoise in.wav out.wav
-cargo run --release -p dfn3-tools --bin dfn3_cli -- bench
+cargo build --profile release-unwind -p dfn3-tools
+target/release-unwind/dfn3_cli denoise in.wav out.wav
+target/release-unwind/dfn3_cli bench
 ```
 
-`dfn3ll_cli` does the same for DeepFilterNet3-LL. Both use the embedded
-weights; `DFN3_WEIGHTS` or `DFN3LL_WEIGHTS` at build time embeds another blob.
+It uses the embedded weights; `DFN3_WEIGHTS` at build time embeds another blob.
 `denoise` takes optional post-filter beta, attenuation limit, Min SNR gate,
 Skip-all and Skip-DF values after the file names. The input must be 48 kHz mono,
 16-bit PCM or 32-bit float.
 
-`deepfilternet3/*/fuzz` (nightly toolchain, outside the workspace) fuzzes each
-plugin's `run()` as a host drives it, with any block size, in-place buffers,
-reactivation, hostile control values and NaN/Inf audio. Both crates build
+`deepfilternet3/dfn3-ladspa/fuzz` (nightly toolchain, outside the workspace)
+fuzzes the plugin's `run()` as a host drives it, with any block size, in-place
+buffers, reactivation, hostile control values and NaN/Inf audio. It builds
 `dfn3-plugin/fuzz/run.rs`:
 
 ```sh
@@ -236,7 +223,7 @@ cd deepfilternet3/dfn3-ladspa/fuzz && cargo +nightly fuzz run -O run
 ## Validation
 
 `cargo test` covers finite output, stationary-noise suppression, the silence
-skip, a golden output per engine, the LADSPA ABI of both plugins
+skip, a golden output, the plugin's LADSPA ABI
 (`dfn3-plugin/tests/conformance`: block-size independence with the voice gate
 on and off, in-place processing, rate gate, NaN/Inf and out-of-range input,
 non-finite controls, reactivation, the measured delay against the `latency`

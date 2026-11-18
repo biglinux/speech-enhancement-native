@@ -1,4 +1,4 @@
-//! Layers both networks have in the same shape. Activations are `[CH][width]`.
+//! Layers of the DeepFilterNet3 network. Activations are `[CH][width]`.
 
 use crate::{CH, NB_DF, NB_ERB};
 use ops::{dw_row_k3s1_accum, pointwise_conv2d, relu_inplace};

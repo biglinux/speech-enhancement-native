@@ -67,16 +67,6 @@ version = "0.1.0"
 dependencies = [
  "dfn3-ladspa",
  "dfn3-plugin",
- "dfn3ll-ladspa",
-]
-
-[[package]]
-name = "dfn3ll-ladspa"
-version = "0.1.0"
-dependencies = [
- "dfn3-plugin",
- "ops",
- "silero-vad",
 ]
 
 [[package]]

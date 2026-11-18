@@ -231,13 +231,12 @@ with the state it had before the pause: started from zero, it would take a
 while to hold the voice again and let other voices through meanwhile.
 
 A denoiser's voice gate quiets its pauses but adds its look-ahead: DeepFilterNet3
-delays 40 ms without its gate and 66 ms with it (DeepFilterNet3-LL 20 and 66,
-DPDFNet 60 and 66), and VoxLock adds 36. VoxLock can run that gate itself, on the
+delays 40 ms without its gate and 66 ms with it (DPDFNet 60 and 66), and VoxLock adds 36. VoxLock can run that gate itself, on the
 microphone, with the look-ahead the denoiser's delay and its own already give:
 turn the denoiser's gate off, use `voxlock_native_raw` with the microphone on
 `Raw` as well, set `Raw
 lead` to the denoiser's delay without its gate (DeepFilterNet3 1919 samples,
-DeepFilterNet3-LL 959, DPDFNet 2880) and `Voice gate depth` above 0. The gate is
+DPDFNet 2880) and `Voice gate depth` above 0. The gate is
 the denoiser's (`silero_vad::VoiceGate`), with the same detector and
 sensitivity. Its gain applies to the output, and a frame is separated while the
 gate is open anywhere over the microphone samples its window stands for, or

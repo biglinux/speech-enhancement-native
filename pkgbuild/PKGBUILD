@@ -20,7 +20,7 @@ prepare() {
 
 # The LADSPA plugins catch panics, which needs unwinding; the AEC aborts, as
 # unwinding slows it by a third.
-_plugins=(-p dfn3-ladspa -p dfn3ll-ladspa -p limiter-ladspa -p dpdfnet-native)
+_plugins=(-p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native)
 
 build() {
     cd "${srcdir}/${pkgbase}" || return
@@ -42,7 +42,7 @@ _licenses() {
 }
 
 package_deepfilternet3-native() {
-    pkgdesc='DeepFilterNet3 and DeepFilterNet3-LL noise suppression with a Silero or FireRedVAD voice gate, native int8/SIMD Rust engine (LADSPA plugins)'
+    pkgdesc='DeepFilterNet3 noise suppression with a Silero or FireRedVAD voice gate, native int8/SIMD Rust engine (LADSPA plugins)'
     license=('MIT OR Apache-2.0')
     depends=('libgcc' 'glibc')
     # Transition from deepfilternet-quantized-ladspa, which also held the AEC:
@@ -55,7 +55,6 @@ package_deepfilternet3-native() {
     cd "${srcdir}/${pkgbase}" || return
     install -Dm755 -t "${pkgdir}/usr/lib/ladspa" \
         target/release-unwind/libdfn3_ladspa.so \
-        target/release-unwind/libdfn3ll_ladspa.so \
         target/release-unwind/liblimiter_ladspa.so
     _licenses
     install -Dm644 deepfilternet3/LICENSE-DeepFilterNet-MIT \

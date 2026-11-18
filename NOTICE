@@ -7,12 +7,11 @@ gtcrn-aec crates, which are Apache-2.0 (see each Cargo.toml). The model weights
 are derived from the upstream releases and keep their upstream licenses. This
 project is not affiliated with or endorsed by the upstream authors.
 
-1. DeepFilterNet3 and DeepFilterNet3-LL
+1. DeepFilterNet3
    Hendrik Schröter, Tobias Rosenkranz, Alberto N. Escalante-B., Andreas Maier.
    https://github.com/Rikorose/DeepFilterNet
    License: MIT OR Apache-2.0 (deepfilternet3/LICENSE-DeepFilterNet-MIT).
-   Files: deepfilternet3/dfn3-ladspa/dfn3_weights.bin,
-          deepfilternet3/dfn3ll-ladspa/dfn3ll_weights.bin
+   Files: deepfilternet3/dfn3-ladspa/dfn3_weights.bin
    Changes: GRU projection matrices quantized to int8 with per-row scales
    (deepfilternet3/scripts/quantize_int8.py); other tensors kept in f32 and
    repacked into the layout the engines load.

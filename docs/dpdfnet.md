@@ -130,7 +130,7 @@ with silence and -2 until reset.
 
 ## Voice gate
 
-The plugin carries the voice gate of the DeepFilterNet3 plugins
+The plugin carries the voice gate of the DeepFilterNet3 plugin
 ([how it decides](deepfilternet3.md#voice-gate)), off by default. Off, the
 detector never runs and the latency stays 2880 samples. These controls follow
 the `Processing fault` port, in this order:

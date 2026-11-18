@@ -1,4 +1,4 @@
-//! The part of the DeepFilterNet3 streaming pipeline both models share, and the
+//! The DeepFilterNet3 streaming pipeline around the model's network, and the
 //! LADSPA plugin built on it.
 //!
 //! An independent Rust implementation of the published libDF design: STFT, ERB and
@@ -29,7 +29,7 @@ pub const NB_DF: usize = 96;
 pub const DF_ORDER: usize = 5;
 /// Deep-filter coefficients per hop, laid out `[NB_DF][DF_ORDER][re, im]`.
 pub const DF_COEFS: usize = NB_DF * DF_ORDER * 2;
-/// Convolution channels of both networks.
+/// Convolution channels of the network.
 pub const CH: usize = 64;
 pub const ERB_WIDTHS: [usize; NB_ERB] = [
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 5, 7, 7, 8, 10, 12, 13, 15, 18, 20, 24, 28, 31, 37,

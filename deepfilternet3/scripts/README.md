@@ -2,9 +2,8 @@
 
 ## `quantize_int8.py`
 
-Records how the committed `dfn3-ladspa/dfn3_weights.bin` and
-`dfn3ll-ladspa/dfn3ll_weights.bin` were made from the upstream DeepFilterNet3
-ONNX models (Rikorose/DeepFilterNet):
+Records how the committed `dfn3-ladspa/dfn3_weights.bin` was made from the
+upstream DeepFilterNet3 ONNX model (Rikorose/DeepFilterNet):
 
 1. An extraction step, not in this repository, wrote each model's tensors as an
    f32 blob and a Rust table of their offsets.
@@ -40,8 +39,7 @@ same bits on every SIMD tier.
 
 ```bash
 python3 quantize_int8.py F32_BLOB F32_TABLE HID OUT_BLOB
-#   DeepFilterNet3:     HID 256, about 2.67 MB
-#   DeepFilterNet3-LL:  HID 512, about 10.7 MB
+#   DeepFilterNet3:  HID 256, about 2.67 MB
 ```
 
 It prints the offset of every tensor in its section; `src/weights.rs` of the

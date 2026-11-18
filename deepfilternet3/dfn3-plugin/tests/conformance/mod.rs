@@ -1,8 +1,7 @@
-//! The behavior every DeepFilterNet3 plugin shows, through its LADSPA descriptor as
-//! a host drives it, and of its bare engine. Each plugin crate's
+//! The behavior of the DeepFilterNet3 plugin through its LADSPA descriptor as a
+//! host drives it, and of its bare engine. The plugin crate's
 //! `tests/conformance.rs` includes this module next to its `Net`, `DESCRIPTOR` and
-//! `ENGINE_DELAY`. (Both plugins cannot share one test binary: each exports
-//! `ladspa_descriptor`.)
+//! `ENGINE_DELAY`.
 use std::ffi::CStr;
 use std::os::raw::c_ulong;
 

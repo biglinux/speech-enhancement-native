@@ -4,7 +4,6 @@ members = [
     "plugin-guard",
     "deepfilternet3/dfn3-plugin",
     "deepfilternet3/dfn3-ladspa",
-    "deepfilternet3/dfn3ll-ladspa",
     "deepfilternet3/dfn3-tools",
     "limiter-ladspa",
     "dpdfnet",
@@ -14,7 +13,7 @@ members = [
     "firered-vad",
     "voxlock",
 ]
-exclude = ["deepfilternet3/dfn3-ladspa/fuzz", "deepfilternet3/dfn3ll-ladspa/fuzz"]
+exclude = ["deepfilternet3/dfn3-ladspa/fuzz"]
 resolver = "3"
 
 [workspace.package]
