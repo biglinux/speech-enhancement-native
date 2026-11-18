@@ -5,6 +5,7 @@
 //! catches rounding. The `latency` output control reports the delay in samples,
 //! which PipeWire's filter-chain adds to the node's latency.
 
+use plugin_guard::Guarded;
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_ulong, c_void};
@@ -79,7 +80,7 @@ impl Limiter {
     }
 
     fn process_sample(&mut self, x: f32) -> f32 {
-        let x = if x.is_finite() { x } else { 0.0 };
+        let x = plugin_guard::input_sample(x);
         // Sliding max of |x| over the sample leaving the delay line and the `look`
         // samples behind it.
         let oldest = self.idx.saturating_sub(self.look as u64);
@@ -189,6 +190,75 @@ struct Instance {
     last_release: f32,
 }
 
+impl Instance {
+    /// Limits `n` samples. A sample the limiter's state turns non-finite resets
+    /// it, and the rest of the block passes dry, clipped at the ceiling.
+    ///
+    /// # Safety
+    /// The audio ports hold at least `n` samples, each connected control port one.
+    unsafe fn run(&mut self, n: usize) {
+        #[cfg(test)]
+        crate::plugin_faults::hit(&mut self.lim.history);
+        if !self.p_latency.is_null() {
+            // SAFETY: a connected control port is valid host storage during run().
+            unsafe { *self.p_latency = self.lim.look as f32 };
+        }
+        if n == 0 || self.p_in.is_null() || self.p_out.is_null() {
+            return;
+        }
+        // Control ports move rarely; convert only on change.
+        if !self.p_ceiling.is_null() {
+            // SAFETY: a connected control port is valid host storage during run().
+            let db = unsafe { *self.p_ceiling };
+            if db.is_finite() && db != self.last_ceiling {
+                self.lim
+                    .set_ceiling_db(db.clamp(CEILING_DB.0, CEILING_DB.1));
+                self.last_ceiling = db;
+            }
+        }
+        if !self.p_release.is_null() {
+            // SAFETY: as above.
+            let rel = unsafe { *self.p_release };
+            if rel.is_finite() && rel != self.last_release {
+                self.lim
+                    .set_release_s(rel.clamp(RELEASE_S.0, RELEASE_S.1), self.sr);
+                self.last_release = rel;
+            }
+        }
+        let mut poisoned = false;
+        for i in 0..n {
+            // LADSPA permits the same buffer for input and output: read each input
+            // sample before writing its output, through raw pointers only.
+            // SAFETY: both audio ports hold at least `n` samples.
+            let x = unsafe { self.p_in.add(i).read() };
+            let mut y = 0.0;
+            if !poisoned {
+                y = self.lim.process_sample(x);
+                poisoned = !y.is_finite();
+                if poisoned {
+                    self.lim.reset();
+                }
+            }
+            if poisoned {
+                let ceiling = self.lim.ceiling;
+                y = plugin_guard::input_sample(x).clamp(-ceiling, ceiling);
+            }
+            // SAFETY: as above.
+            unsafe { self.p_out.add(i).write(y) };
+        }
+    }
+}
+
+/// The instance behind a handle from `instantiate`.
+///
+/// # Safety
+/// `h` is null or a live handle from `instantiate`; LADSPA serializes the calls on
+/// one instance.
+unsafe fn instance<'a>(h: Handle) -> Option<&'a mut Guarded<Instance>> {
+    // SAFETY: the caller's contract.
+    unsafe { plugin_guard::instance(h) }
+}
+
 extern "C" fn instantiate(_d: *const Descriptor, sr: c_ulong) -> Handle {
     // Reject nonsensical host formats before allocation or reciprocal arithmetic.
     if !(8_000..=384_000).contains(&sr) {
@@ -197,26 +267,27 @@ extern "C" fn instantiate(_d: *const Descriptor, sr: c_ulong) -> Handle {
     let sr = sr as f32;
     let ceiling = default_high(CEILING_DB);
     let release = default_high(RELEASE_S);
-    let inst = Box::new(Instance {
-        lim: Limiter::new(sr, ceiling, release),
-        sr,
-        p_in: ptr::null(),
-        p_out: ptr::null_mut(),
-        p_ceiling: ptr::null(),
-        p_release: ptr::null(),
-        p_latency: ptr::null_mut(),
-        last_ceiling: ceiling,
-        last_release: release,
-    });
-    Box::into_raw(inst).cast()
+    plugin_guard::instantiate(c"biglinux_lookahead_limiter_mono", || {
+        Some(Instance {
+            lim: Limiter::new(sr, ceiling, release),
+            sr,
+            p_in: ptr::null(),
+            p_out: ptr::null_mut(),
+            p_ceiling: ptr::null(),
+            p_release: ptr::null(),
+            p_latency: ptr::null_mut(),
+            last_ceiling: ceiling,
+            last_release: release,
+        })
+    })
 }
 
 unsafe extern "C" fn connect_port(h: Handle, port: c_ulong, data: *mut f32) {
-    if h.is_null() {
+    // SAFETY: the host passes a handle from instantiate(), valid until cleanup().
+    let Some(inst) = (unsafe { instance(h) }) else {
         return;
-    }
-    // SAFETY: `h` is the Instance leaked in instantiate(); valid for its lifetime.
-    let inst = unsafe { &mut *h.cast::<Instance>() };
+    };
+    let inst = inst.plugin();
     match port {
         IN => inst.p_in = data,
         OUT => inst.p_out = data,
@@ -228,63 +299,35 @@ unsafe extern "C" fn connect_port(h: Handle, port: c_ulong, data: *mut f32) {
 }
 
 unsafe extern "C" fn run(h: Handle, n: c_ulong) {
-    if h.is_null() {
-        return;
-    }
-    // SAFETY: `h` is a live Instance; the host connected every port to buffers
-    // at least `n` long before calling run().
-    let inst = unsafe { &mut *h.cast::<Instance>() };
-    if !inst.p_latency.is_null() {
-        // SAFETY: a connected control port is valid host storage during run().
-        unsafe { *inst.p_latency = inst.lim.look as f32 };
-    }
-    let n = n as usize;
-    if n == 0 || inst.p_in.is_null() || inst.p_out.is_null() {
-        return;
-    }
-    // Control ports move rarely; convert only on change.
-    if !inst.p_ceiling.is_null() {
-        // SAFETY: a connected control port is valid host storage during run().
-        let db = unsafe { *inst.p_ceiling };
-        if db.is_finite() && db != inst.last_ceiling {
-            inst.lim
-                .set_ceiling_db(db.clamp(CEILING_DB.0, CEILING_DB.1));
-            inst.last_ceiling = db;
-        }
-    }
-    if !inst.p_release.is_null() {
+    // SAFETY: the host passes a handle from instantiate() and connected every port
+    // to buffers at least `n` long before calling run().
+    if let Some(inst) = unsafe { instance(h) } {
+        let n = n as usize;
         // SAFETY: as above.
-        let rel = unsafe { *inst.p_release };
-        if rel.is_finite() && rel != inst.last_release {
-            inst.lim
-                .set_release_s(rel.clamp(RELEASE_S.0, RELEASE_S.1), inst.sr);
-            inst.last_release = rel;
-        }
-    }
-    for i in 0..n {
-        // LADSPA permits the same buffer for input and output: read each input
-        // sample before writing its output, through raw pointers only.
-        // SAFETY: both audio ports hold at least `n` samples.
-        let x = unsafe { inst.p_in.add(i).read() };
-        let y = inst.lim.process_sample(x);
-        // SAFETY: as above.
-        unsafe { inst.p_out.add(i).write(y) };
+        inst.run(
+            |i| unsafe { i.run(n) },
+            |i| {
+                // SAFETY: as above.
+                unsafe { plugin_guard::pass_through(i.p_in, i.p_out, n) };
+                // SAFETY: a connected control port is one float.
+                if let Some(latency) = unsafe { i.p_latency.as_mut() } {
+                    *latency = 0.0;
+                }
+            },
+        );
     }
 }
 
 unsafe extern "C" fn activate(h: Handle) {
-    if h.is_null() {
-        return;
-    }
     // SAFETY: live handle from instantiate; LADSPA serializes lifecycle calls.
-    unsafe { (*h.cast::<Instance>()).lim.reset() };
+    if let Some(inst) = unsafe { instance(h) } {
+        inst.activate(|i| i.lim.reset());
+    }
 }
 
 unsafe extern "C" fn cleanup(h: Handle) {
-    if !h.is_null() {
-        // SAFETY: `h` is the Box leaked in instantiate(); reclaimed exactly once.
-        unsafe { drop(Box::from_raw(h.cast::<Instance>())) };
-    }
+    // SAFETY: the host passes a handle from instantiate() and never uses it again.
+    unsafe { plugin_guard::cleanup::<Instance>(h) };
 }
 
 static PORT_DESCRIPTORS: [i32; PORT_COUNT] = [
@@ -362,8 +405,47 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 }
 
 #[cfg(test)]
+#[path = "../../testdata/plugin_faults.rs"]
+mod plugin_faults;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_faults::Plugin;
+
+    fn plugin() -> Plugin {
+        Plugin {
+            descriptor: (&raw const DESCRIPTOR).cast(),
+            instantiate: None,
+            controls: &[],
+            env: &[],
+            recovery_blocks: 1,
+        }
+    }
+
+    #[test]
+    fn panic_in_run_passes_input_through() {
+        plugin_faults::panic_passes_input_through(
+            &plugin(),
+            concat!(module_path!(), "::panic_in_run_passes_input_through"),
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite() {
+        plugin_faults::hostile_input_stays_finite(
+            &plugin(),
+            concat!(module_path!(), "::hostile_input_stays_finite"),
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers() {
+        plugin_faults::poisoned_state_recovers(
+            &plugin(),
+            concat!(module_path!(), "::poisoned_state_recovers"),
+        );
+    }
 
     #[test]
     fn latency_port_matches_impulse_delay() {
