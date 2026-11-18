@@ -16,6 +16,9 @@
 //! Every entry point keeps `plugin-guard`'s contract: a panic in `init` fails
 //! it, and a panic in `run` fails the instance into passing the microphone
 //! through uncancelled until `clear`, with a fault file for BigSound.
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state
+//! where the engine runs and checks the fault contract through the SPA interface.
 
 #![allow(non_camel_case_types)]
 
