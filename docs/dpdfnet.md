@@ -121,8 +121,8 @@ signal, 100 dB full enhancement; changes are smoothed over up to five hops and
 every frame is still inferred. The first control after `activate` applies at
 once, since the ports may be connected after `activate`. NaN/Inf and subnormal
 input is replaced by zero, and samples beyond ±8 are clamped. A hop whose
-result is not finite, from a poisoned state, restarts the model and passes that
-hop's input through. A panic never unwinds into the host (`plugin-guard`): the
+result, or the state it carries to the next hop, is not finite restarts the
+model and passes that hop's input through. A panic never unwinds into the host (`plugin-guard`): the
 instance passes its input through unprocessed until `cleanup`, sets the
 `Processing fault` port to 1 and `latency` to 0, and keeps a fault file for
 BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`. The C API still answers a panic
