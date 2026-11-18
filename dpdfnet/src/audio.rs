@@ -235,14 +235,14 @@ impl AudioProcessor {
             *y = self.sample(x);
         }
     }
-    /// Enhances the hop in `pending_in` into `pending_out`. A hop whose result is not
-    /// finite, from a poisoned state, restarts the model and passes the hop dry.
+    /// Enhances the hop in `pending_in` into `pending_out`. A hop whose result or
+    /// carried state is not finite restarts the model and passes the hop dry.
     fn process_hop(&mut self) {
         #[cfg(test)]
-        crate::plugin_faults::hit(&mut self.analysis.history);
+        crate::plugin_faults::hit(&mut self.synthesis.ola);
         if self.fault {
             self.pending_out.fill(0.0);
-        } else if !self.enhance_hop() {
+        } else if !self.enhance_hop() || !self.model.state_is_finite() {
             self.restart_model();
             self.pending_out.copy_from_slice(&self.pending_in);
         }
@@ -273,5 +273,25 @@ mod tests {
         p.reset();
         p.set_attenuation_db(48.0);
         assert_eq!(p.dry_mix.to_bits(), ops::atten_lim_from_db(48.0).to_bits());
+    }
+
+    // A NaN in the front's running mean leaves the output finite, since the int16
+    // activations read it as zero, but would degrade every later hop.
+    #[test]
+    fn poisoned_model_state_restarts() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");
+        let mut p = AudioProcessor::new(Bundle::open(dir).unwrap()).unwrap();
+        let x: Vec<f32> = (0..4 * HOP)
+            .map(|i| 0.1 * (i as f32 * 0.05).sin())
+            .collect();
+        let mut y = vec![0.0; x.len()];
+        p.process(&x[..2 * HOP], &mut y[..2 * HOP]);
+        p.model.recurrent_state().fill(f32::NAN);
+        p.process(&x[2 * HOP..], &mut y[2 * HOP..]);
+        assert!(
+            p.model.state_is_finite(),
+            "the model kept its poisoned state"
+        );
+        assert!(y.iter().all(|v| v.is_finite()));
     }
 }

@@ -436,6 +436,24 @@ impl Model {
             .run(self.enc_gru.output(), front.df0.output());
         self.output.run(&front.scaled, mask, coefs, dry_mix)
     }
+    /// Whether the state carried from hop to hop is finite: the front's running
+    /// means and every recurrent layer's state. A NaN there could hide behind the
+    /// int16 activations, which turn it into zero, and degrade every later hop.
+    pub(crate) fn state_is_finite(&self) -> bool {
+        let front = &self.front;
+        front.mu.iter().chain(&front.s).all(|v| v.is_finite())
+            && self.erb_dual.is_finite()
+            && self.df_dual.is_finite()
+            && self.enc_gru.is_finite()
+            && self.mask_high.erb_gru.is_finite()
+            && self.df_decoder.df_gru.is_finite()
+    }
+    /// The front's running spectrum mean: recurrent state for the fault tests to
+    /// poison.
+    #[cfg(test)]
+    pub(crate) fn recurrent_state(&mut self) -> &mut [f32] {
+        &mut self.front.mu
+    }
     pub fn reset(&mut self) {
         self.front.reset();
         self.erb_dual.reset();
