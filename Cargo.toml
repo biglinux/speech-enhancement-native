@@ -34,9 +34,8 @@ codegen-units = 1
 # Unwinding slows the GTCRN-AEC streaming path by 37% (docs/performance.md).
 panic = "abort"
 
-# DPDFNet catches initialization panics at the C ABI and reports a failed
-# instantiate instead of taking the host down, which needs unwinding.
-# Build it with `--profile release-unwind -p dpdfnet-native`.
+# The LADSPA plugins catch panics at the C ABI (plugin-guard), which needs
+# unwinding; plugin-guard refuses to build without it.
 [profile.release-unwind]
 inherits = "release"
 panic = "unwind"

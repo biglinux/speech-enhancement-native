@@ -22,6 +22,11 @@
 //! # Input
 //! [`input_sample`] is all a model sees of a host sample.
 
+#[cfg(panic = "abort")]
+compile_error!(
+    "plugin-guard cannot catch a panic with panic = \"abort\": build the plugins with --profile release-unwind"
+);
+
 use std::ffi::{CStr, c_void};
 use std::fs::{self, DirBuilder};
 use std::io::Write;

@@ -44,8 +44,9 @@ taskset -c 4 perf stat -e task-clock,cycles:u,instructions:u -- <command>
   accumulate exactly in `i32` and have no such restriction.
 - **`panic = "abort"`** for the release profile. With unwinding the GTCRN-AEC
   streaming path is 37% slower on the i3 (RTF 0.166 against 0.121; DeepFilterNet3
-  and DPDFNet do not change). DPDFNet is built with `--profile release-unwind`
-  because it catches initialization panics at the C ABI.
+  and DPDFNet do not change). The LADSPA plugins and the tools built on them use
+  `--profile release-unwind`, because they catch panics at the C ABI
+  (`plugin-guard` refuses `panic = "abort"`); only the AEC uses `--release`.
 - `cargo test` always builds with unwinding. Do not benchmark binaries that were
   left in `target/` by a test run.
 
