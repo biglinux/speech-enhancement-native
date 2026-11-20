@@ -477,8 +477,8 @@ mod tests {
         // A host that applies the hints and one that leaves the controls
         // unconnected must run the same settings.
         let h = instantiate(&DESCRIPTOR, 48_000);
-        // SAFETY: `h` is the Instance instantiate() just leaked.
-        let inst = unsafe { &*h.cast::<Instance>() };
+        // SAFETY: `h` is the live handle instantiate() just returned.
+        let inst = unsafe { instance(h) }.unwrap().plugin();
         for (port, value) in [(CEILING, inst.last_ceiling), (RELEASE, inst.last_release)] {
             let hint = &PORT_HINTS[port as usize];
             // LADSPA_HINT_DEFAULT_MASK.
