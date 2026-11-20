@@ -48,7 +48,8 @@ def main(src, dst):
                 f"{name}: expected float32 {shape}, found {tensor.dtype} {tensor.shape}"
             )
         out += tensor.astype("<f4").tobytes()
-    open(dst, "wb").write(out)
+    with open(dst, "wb") as blob:
+        blob.write(out)
     print(f"{dst}: {len(out)} bytes, {len(out) // 4} weights")
 
 
