@@ -6,7 +6,8 @@
 //! `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
 //! [`Separator`] runs the network a few frames at a time and [`isolate`] a whole
 //! call. The cdylib is also the LADSPA plugin, which streams 48 kHz audio
-//! through it.
+//! through it; `voice_source` is where its instances get their voice and keep
+//! one they learn.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 
@@ -19,6 +20,7 @@ mod math;
 mod separator;
 mod stream;
 mod tensors;
+mod voice_source;
 
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::io::Read;
