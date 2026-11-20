@@ -71,8 +71,7 @@ mod tests {
     // counters go, and everything else is copied.
     #[test]
     fn stores_the_engines_rows() {
-        let dir = std::env::temp_dir().join(format!("voxlock-bundle-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::private_dir("bundle");
         let w = [0.5f32, -1.0, 0.25, 2.0, 0.0, -0.75];
         let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let mut data = f32s(&w);

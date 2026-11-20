@@ -1,6 +1,9 @@
 //! LADSPA 1.1 plugins: 48 kHz mono in, the enrolled speaker out. The ABI uses int
-//! for bitfields and unsigned long for indices. No initialization, locks, files,
-//! logging, worker waits or allocations in run().
+//! for bitfields and unsigned long for indices. run() allocates nothing, takes no
+//! lock, touches no file and prints nothing. It does wait for the separator's
+//! worker thread, which shares each batch of frames with it: spinning for 50 µs,
+//! then asleep a millisecond at most at a time, until the worker has finished the
+//! tasks it took (`separator.rs`).
 //!
 //! The model is `VOXLOCK_NATIVE_MODEL`, else `/usr/share/voxlock-native/model.safetensors`.
 //! The voice is `VOXLOCK_NATIVE_VOICE`, else `$XDG_DATA_HOME/voxlock-native/voice.f32`:
@@ -14,12 +17,16 @@
 //! coming from the denoiser's delay and its own. `voxlock_native_media` learns the
 //! voice from the audio, keeps it for the process and touches no voice file.
 use crate::stream::{DELAY, Separate, Stream};
-use crate::{HOP, MAX_FRAMES, Model, SAMPLE_RATE, VOICE_LEN, Voice};
+use crate::voice_source::{
+    COLLECTING, DONE, ENROLL_LEN, Enrollment, FULL, Keep, LEARNED, VoiceSource, voice_source,
+};
+use crate::{HOP, MAX_FRAMES, Model, Voice};
 use ops::resample::{Down3, LPF_DELAY, Up3};
 use plugin_guard::{Guarded, input_sample, no_unwind};
 use silero_vad::{CHUNK, Detector, Hysteresis, VoiceGate};
-use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
-use std::path::{Path, PathBuf};
+use std::ffi::{CStr, OsStr, OsString, c_char, c_int, c_ulong, c_void};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -46,16 +53,17 @@ const SLICE: usize = 3 * MAX_FRAMES * HOP;
 /// The cross-fade between the separated output and the passed-through input
 /// (8 ms).
 const FADE: f32 = 384.0;
-/// Speech the automatic enrollment collects; `Model::enroll` keeps its loudest 3 s.
-const ENROLL_LEN: usize = 2 * VOICE_LEN;
 /// A hop of this mean square or more (-60 dBFS) is audible after a denoiser: a
 /// voice it leaves, a distant one included; what it leaves of noise is quieter.
 const LOUD: f32 = 1e-6;
 /// The probability a chunk needs to join the enrollment: Silero's usual
 /// threshold, stricter than the gate's, so the voice sample holds clear speech.
 const SPEECH: f32 = 0.5;
-/// A voice file holds at most this many samples.
-const VOICE_LIMIT: usize = 30 * SAMPLE_RATE;
+/// The longest `Raw lead` the port takes: a second.
+const MAX_LEAD: usize = 48000;
+// The gate still remembers its decision for the output a whole slice, the
+// latency and that lead behind the `Raw` it has heard.
+const _: () = assert!(MAX_LEAD + LATENCY + SLICE <= VoiceGate::REMEMBERED);
 
 #[repr(C)]
 struct Hint {
@@ -160,7 +168,7 @@ static HINTS: [Hint; PORT_COUNT] = [
     Hint {
         descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_INTEGER | HINT_DEFAULT_MINIMUM,
         lower: 0.0,
-        upper: 48000.0,
+        upper: MAX_LEAD as f32,
     },
     // Off. Above 0, with `Raw` connected, it attenuates the output by that many dB
     // while the detector hears no speech in `Raw`, and the separator rests;
@@ -252,76 +260,6 @@ mod plugin_faults;
 // Weak cache: share a live model, release it when the last instance is destroyed.
 // Only instantiate and cleanup take this mutex.
 static CACHE: Mutex<Option<(PathBuf, Weak<Model>)>> = Mutex::new(None);
-
-const COLLECTING: u8 = 0;
-const FULL: u8 = 1;
-const DONE: u8 = 2;
-
-/// The voice, and the speech the automatic enrollment hands to its worker.
-///
-/// `state` says who owns `speech`: run() fills it while `COLLECTING` and stores
-/// `FULL` with Release; the worker reads it after an Acquire load of `FULL` and
-/// gives it back by storing `COLLECTING`, or sets `voice` and stores `DONE`.
-struct Enrollment {
-    voice: OnceLock<Voice>,
-    state: AtomicU8,
-    stop: AtomicBool,
-    speech: Box<[AtomicU32]>,
-    /// Where the worker keeps the voice it enrolled.
-    keep: Keep,
-}
-
-impl Enrollment {
-    fn worker(&self, model: &Model) {
-        loop {
-            while self.state.load(Ordering::Acquire) != FULL {
-                if self.stop.load(Ordering::Acquire) {
-                    return;
-                }
-                std::thread::park();
-            }
-            let speech: Vec<f32> = self
-                .speech
-                .iter()
-                .map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
-                .collect();
-            let sample = crate::loud_sample(&speech, 30);
-            match no_unwind(Err(String::new()), || model.enroll(sample)) {
-                Ok(voice) => {
-                    let _ = self.voice.set(voice);
-                    self.state.store(DONE, Ordering::Release);
-                    match &self.keep {
-                        Keep::Nowhere => {}
-                        // A failed save only leaves the next stream to enroll again.
-                        Keep::File(path) => {
-                            let _ = save_voice(path, sample);
-                        }
-                        Keep::Process => {
-                            *LEARNED.lock().unwrap_or_else(PoisonError::into_inner) =
-                                Some(sample.to_vec());
-                        }
-                    }
-                    return;
-                }
-                // Hear more speech and try again.
-                Err(_) => self.state.store(COLLECTING, Ordering::Release),
-            }
-        }
-    }
-}
-
-/// Where a voice the plugin enrolls from what it hears is kept.
-enum Keep {
-    Nowhere,
-    /// Saved to this file, for the next stream.
-    File(PathBuf),
-    /// In [`LEARNED`], for the next instance in this process.
-    Process,
-}
-
-/// The voice sample `voxlock_native_media` last learned in this process: an
-/// instance the host makes again, as mpv does on each seek, starts with it.
-static LEARNED: Mutex<Option<Vec<f32>>> = Mutex::new(None);
 
 /// Silero VAD over the 16 kHz input, in chunks: it opens the speech gate and
 /// feeds the automatic enrollment.
@@ -562,7 +500,8 @@ impl Instance {
         if self.first_run && n > 0 {
             self.raw_gated = !raw.is_null() && depth > 0.0;
             self.lead = control(self.ports[LEAD_PORT])
-                .map_or(0.0, |v| v.clamp(0.0, 48000.0).round()) as usize;
+                .map_or(0.0, |v| v.clamp(0.0, MAX_LEAD as f32).round())
+                as usize;
             let firered = control(self.ports[DETECTOR_PORT]).is_some_and(|v| v >= 0.5);
             self.voice_gate.use_firered(firered);
             self.first_run = false;
@@ -612,7 +551,14 @@ impl Instance {
         };
         let x = read(input);
         if self.raw_gated {
-            self.voice_gate.feed(&read(raw)[..n]);
+            // A host may disconnect `Raw` after the run that chose the gate: the
+            // gate then hears silence, which keeps its timeline beside the output's.
+            let heard = if raw.is_null() {
+                [0.0; SLICE]
+            } else {
+                read(raw)
+            };
+            self.voice_gate.feed(&heard[..n]);
         }
         self.down.process(&x[..n], &mut self.low);
         let m = self.low.len();
@@ -691,99 +637,40 @@ impl Drop for Instance {
     }
 }
 
-fn model_path() -> PathBuf {
-    std::env::var_os("VOXLOCK_NATIVE_MODEL").map_or_else(
+/// The model file, given the value of `VOXLOCK_NATIVE_MODEL`.
+fn model_path(model: Option<OsString>) -> PathBuf {
+    model.map_or_else(
         || "/usr/share/voxlock-native/model.safetensors".into(),
-        Into::into,
+        PathBuf::from,
     )
 }
 
-/// `VOXLOCK_NATIVE_THREADS`, 1 to 32 threads as for whole recordings: for a
-/// converter, never live audio. Unset, the live two.
-fn threads() -> Result<Option<usize>, ()> {
-    std::env::var_os("VOXLOCK_NATIVE_THREADS").map_or(Ok(None), |v| {
-        v.to_str()
-            .and_then(|v| v.parse().ok())
-            .filter(|n| (1..=32).contains(n))
-            .map(Some)
-            .ok_or(())
-    })
-}
-
-/// Where the voice comes from.
-enum VoiceSource {
-    /// A file's sample.
-    File(Vec<f32>),
-    /// The first speech heard, kept as said.
-    Heard(Keep),
-}
-
-fn voice_source() -> Result<VoiceSource, String> {
-    if let Some(path) = std::env::var_os("VOXLOCK_NATIVE_VOICE") {
-        return read_voice(Path::new(&path)).map(VoiceSource::File);
-    }
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")));
-    let Some(data) = data else {
-        return Ok(VoiceSource::Heard(Keep::Nowhere));
+/// The value of `VOXLOCK_NATIVE_THREADS`, 1 to 32 threads as for whole
+/// recordings: for a converter, never live audio. Unset, the live two.
+fn threads(value: Option<&OsStr>) -> Result<Option<usize>, String> {
+    let Some(value) = value else {
+        return Ok(None);
     };
-    let path = data.join("voxlock-native/voice.f32");
-    match std::fs::metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(VoiceSource::Heard(Keep::File(path)))
+    value
+        .to_str()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=32).contains(n))
+        .map(Some)
+        .ok_or_else(|| format!("VOXLOCK_NATIVE_THREADS must be 1 to 32, not {value:?}"))
+}
+
+impl Instance {
+    /// The instance a host asks for at `rate`, `media` for `voxlock_native_media`,
+    /// with the settings `env` reads from the environment, or why there is none.
+    fn open(
+        media: bool,
+        rate: c_ulong,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, String> {
+        if rate != 48000 {
+            return Err(format!("the plugin runs at 48000 Hz, not {rate}"));
         }
-        _ => read_voice(&path).map(VoiceSource::File),
-    }
-}
-
-/// Replaces `path` with `sample`, readable by its owner only: a recording of a
-/// voice.
-fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    static SAVES: AtomicU32 = AtomicU32::new(0);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let n = SAVES.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_added_extension(format!("{}-{n}.tmp", std::process::id()));
-    let bytes: Vec<u8> = sample.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(&bytes))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (samples, rest) = bytes.as_chunks::<4>();
-    if !rest.is_empty() || samples.len() > VOICE_LIMIT {
-        return Err(format!(
-            "{}: not whole f32 samples, or longer than 30 s",
-            path.display()
-        ));
-    }
-    Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
-}
-
-unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut c_void {
-    if rate != 48000 {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the host passes one of this library's static descriptors, whose
-    // label is a static C string.
-    let label = unsafe { desc.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
-    plugin_guard::instantiate(label, || {
-        let path = model_path();
+        let path = model_path(env("VOXLOCK_NATIVE_MODEL"));
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         let cached = cache
             .as_ref()
@@ -792,29 +679,54 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         let model = match cached {
             Some(m) => m,
             None => {
-                let m = Arc::new(Model::load(&path).ok()?);
+                let m = Arc::new(Model::load(&path)?);
                 *cache = Some((path, Arc::downgrade(&m)));
                 m
             }
         };
         drop(cache);
-        let threads = threads().ok()?;
-        let source = if std::ptr::eq(desc, &MEDIA_DESC) {
+        let threads = threads(env("VOXLOCK_NATIVE_THREADS").as_deref())?;
+        let source = if media {
             let learned = LEARNED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            Ok(learned.map_or(VoiceSource::Heard(Keep::Process), VoiceSource::File))
+            learned.map_or(VoiceSource::Heard(Keep::Process), VoiceSource::File)
         } else {
-            voice_source()
+            voice_source(
+                env("VOXLOCK_NATIVE_VOICE"),
+                env("XDG_DATA_HOME"),
+                env("HOME"),
+            )?
         };
-        match source.ok()? {
+        Ok(match source {
             VoiceSource::File(sample) => {
-                let voice = model.enroll(&sample).ok()?;
-                Some(Instance::new(model, Some(voice), Keep::Nowhere, threads))
+                let voice = model.enroll(&sample)?;
+                Self::new(model, Some(voice), Keep::Nowhere, threads)
             }
-            VoiceSource::Heard(keep) => Some(Instance::new(model, None, keep, threads)),
-        }
+            VoiceSource::Heard(keep) => Self::new(model, None, keep, threads),
+        })
+    }
+}
+
+unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut c_void {
+    // SAFETY: the host passes one of this library's static descriptors, whose
+    // label is a static C string.
+    let label = unsafe { desc.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
+    plugin_guard::instantiate(label, || {
+        let media = std::ptr::eq(desc, &MEDIA_DESC);
+        let refused = match Instance::open(media, rate, |key| std::env::var_os(key)) {
+            Ok(instance) => return Some(instance),
+            Err(reason) => reason,
+        };
+        // The reason quotes paths and tensor names from outside, whose control
+        // characters must neither reach a terminal nor start a line of their own.
+        let line: String = refused
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        let _ = writeln!(std::io::stderr(), "{}: {line}", label.to_string_lossy());
+        None
     })
 }
 
@@ -896,7 +808,10 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 mod tests {
     use super::plugin_faults::{self, Plugin};
     use super::*;
-    use crate::tests::{synthetic_model, synthetic_speech};
+    use crate::VOICE_LEN;
+    use crate::tests::{private_dir, skipped, synthetic_model, synthetic_speech};
+    use crate::voice_source::{read_voice, save_voice};
+    use std::path::Path;
 
     const LATENCY_PORT: usize = 2;
     const FAULT_PORT: usize = 3;
@@ -952,6 +867,13 @@ mod tests {
         Instance::new(model, Some(voice), Keep::Nowhere, None)
     }
 
+    /// An instance without a voice that never enrolls one: the input passes through.
+    fn passing() -> Instance {
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
+        instance.enrollment.state.store(DONE, Ordering::Release);
+        instance
+    }
+
     /// VoxLock with the test model and a voice, which the plugin's `instantiate`
     /// would read from files.
     fn plugin() -> Plugin {
@@ -968,6 +890,9 @@ mod tests {
 
     #[test]
     fn panic_in_run_passes_input_through() {
+        if skipped() {
+            return;
+        }
         plugin_faults::panic_passes_input_through(
             &plugin(),
             concat!(module_path!(), "::panic_in_run_passes_input_through"),
@@ -976,6 +901,9 @@ mod tests {
 
     #[test]
     fn hostile_input_stays_finite() {
+        if skipped() {
+            return;
+        }
         plugin_faults::hostile_input_stays_finite(
             &plugin(),
             concat!(module_path!(), "::hostile_input_stays_finite"),
@@ -984,6 +912,9 @@ mod tests {
 
     #[test]
     fn poisoned_state_recovers() {
+        if skipped() {
+            return;
+        }
         plugin_faults::poisoned_state_recovers(
             &plugin(),
             concat!(module_path!(), "::poisoned_state_recovers"),
@@ -992,27 +923,17 @@ mod tests {
 
     /// The test speech, 48 kHz, repeated `times`.
     fn speech(times: usize) -> Vec<f32> {
-        let pcm = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../testdata/continuous-speech.pcm"
-        ));
-        let one: Vec<f32> = pcm
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
-            .collect();
-        one.repeat(times)
+        crate::tests::recorded_speech().repeat(times)
     }
 
     // Without a voice the output is the full-band input, `LATENCY` samples late.
     #[test]
     fn passthrough_reports_its_latency() {
-        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
-        // Never enrolls.
-        instance.enrollment.state.store(DONE, Ordering::Release);
+        if skipped() {
+            return;
+        }
         let x = tones(24000);
-        let (y, ports) = run_plugin(instance, &x, 480);
+        let (y, ports) = run_plugin(passing(), &x, 480);
         assert_eq!(ports, [LATENCY as f32, 0.0, 0.0]);
         assert_eq!(&y[LATENCY..], &x[..x.len() - LATENCY]);
     }
@@ -1021,6 +942,9 @@ mod tests {
     // the cross-fade joins aligned signals: its best match, and a close one.
     #[test]
     fn round_trip_has_the_same_latency() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let x = tones(24000);
         let (mut down, mut up, mut stream) =
@@ -1044,6 +968,9 @@ mod tests {
 
     #[test]
     fn output_ignores_block_size() {
+        if skipped() {
+            return;
+        }
         let x = speech(1);
         let (want, ports) = run_plugin(with_voice(), &x, 480);
         assert_eq!(ports, [LATENCY as f32, 0.0, 1.0]);
@@ -1080,6 +1007,9 @@ mod tests {
     // voice it enrolled all stay off the heap.
     #[test]
     fn run_never_allocates() {
+        if skipped() {
+            return;
+        }
         for instance in [
             with_voice(),
             Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
@@ -1112,8 +1042,11 @@ mod tests {
     // and saves the 3 s it enrolled, readable by its owner only.
     #[test]
     fn enrolls_from_speech_and_saves_it() {
+        if skipped() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("voxlock-enroll-{}", std::process::id()));
+        let dir = private_dir("enroll");
         let path = dir.join("voxlock-native/voice.f32");
         let instance = Instance::new(
             Arc::new(synthetic_model()),
@@ -1121,6 +1054,7 @@ mod tests {
             Keep::File(path.clone()),
             None,
         );
+        let enrollment = Arc::clone(&instance.enrollment);
         let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut isolating = -1.0f32;
         let mut buf = speech(4);
@@ -1134,14 +1068,12 @@ mod tests {
             run(h, 480);
             assert_eq!(isolating, 0.0);
             run(h, buf.len() as c_ulong);
-            for _ in 0..600 {
-                if path.exists() {
-                    break;
-                }
+            while enrollment.voice.get().is_none() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             run(h, 480);
             assert_eq!(isolating, 1.0);
+            // Joins the worker, which saves the voice once it has set it.
             cleanup(h);
         }
         let saved = read_voice(&path).unwrap();
@@ -1150,10 +1082,124 @@ mod tests {
         assert_eq!((saved.len(), mode & 0o777), (VOICE_LEN, 0o600));
     }
 
+    // A host that gets no instance finds the reason on stderr, once and on one
+    // line, whatever the model's path holds. The child is this test, alone, with
+    // the environment a host would have.
+    #[test]
+    fn instantiate_reports_refusal_once() {
+        const CHILD: &str = "VOXLOCK_TEST_REFUSAL";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: a static descriptor, as a host passes it.
+            assert!(unsafe { instantiate(&DESC, 48000) }.is_null());
+            return;
+        }
+        let test = concat!(module_path!(), "::instantiate_reports_refusal_once");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.split_once("::").unwrap().1, "--exact"])
+            .env(CHILD, "1")
+            .env(
+                "VOXLOCK_NATIVE_MODEL",
+                "/nonexistent/vox\u{1b}[2Jlock\nvoxlock_native: forged",
+            )
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("voxlock_native"))
+            .collect();
+        let [line] = lines[..] else {
+            panic!("{stderr:?}");
+        };
+        assert!(line.starts_with("voxlock_native: "), "{line:?}");
+        assert!(line.contains("/nonexistent/vox") && !line.contains('\u{1b}'));
+    }
+
+    // Each refusal names the setting or the file at fault. The cache holds the
+    // model, as it does for a second instance, so its file is never read.
+    #[test]
+    fn refusals_name_their_cause() {
+        if skipped() {
+            return;
+        }
+        let model = Arc::new(synthetic_model());
+        *CACHE.lock().unwrap() = Some(("/voxlock-test/model".into(), Arc::downgrade(&model)));
+        let dir = private_dir("refusals");
+        let [speech, silent, missing] =
+            ["speech.f32", "silent.f32", "missing.f32"].map(|f| dir.join(f));
+        save_voice(&speech, &synthetic_speech(VOICE_LEN)).unwrap();
+        save_voice(&silent, &[0.0; VOICE_LEN]).unwrap();
+        let open = |rate, settings: &[(&str, &OsStr)]| {
+            let env = |key: &str| {
+                let cached = ("VOXLOCK_NATIVE_MODEL", OsStr::new("/voxlock-test/model"));
+                let mut all = settings.iter().chain([&cached]);
+                all.find(|(k, _)| *k == key).map(|(_, v)| v.into())
+            };
+            Instance::open(false, rate, env).map(drop)
+        };
+        assert_eq!(
+            open(48000, &[("VOXLOCK_NATIVE_VOICE", speech.as_os_str())]),
+            Ok(())
+        );
+        for (rate, settings, fact) in [
+            (44100, vec![], "44100"),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_MODEL", OsStr::new("/voxlock-test/none"))],
+                "/voxlock-test/none",
+            ),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_THREADS", OsStr::new("0"))],
+                "VOXLOCK_NATIVE_THREADS",
+            ),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_VOICE", missing.as_os_str())],
+                "missing.f32",
+            ),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_VOICE", silent.as_os_str())],
+                "silent",
+            ),
+        ] {
+            let reason = open(rate, &settings).unwrap_err();
+            assert!(reason.contains(fact), "{reason}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn threads_take_1_to_32() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(threads(None), Ok(None));
+        for (value, count) in [("1", 1), ("8", 8), ("32", 32)] {
+            assert_eq!(threads(Some(OsStr::new(value))), Ok(Some(count)));
+        }
+        for value in [&b""[..], b"0", b"33", b"-1", b"two", b" 2", b"2\xff"] {
+            let value = OsStr::from_bytes(value);
+            assert!(threads(Some(value)).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn model_is_packaged_unless_set() {
+        use std::os::unix::ffi::OsStrExt;
+        let packaged = Path::new("/usr/share/voxlock-native/model.safetensors");
+        assert_eq!(model_path(None), packaged);
+        let named = OsStr::from_bytes(b"/models/vox\xfflock");
+        assert_eq!(model_path(Some(named.into())), Path::new(named));
+    }
+
     // The media plugin keeps the voice it learned for the next instance in the
     // process, which the host makes on a seek.
     #[test]
     fn learned_voice_outlives_its_instance() {
+        if skipped() {
+            return;
+        }
         let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Process, None);
         let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut buf = speech(4);
@@ -1178,6 +1224,9 @@ mod tests {
     // speech; off, it runs throughout.
     #[test]
     fn gate_rests_without_speech() {
+        if skipped() {
+            return;
+        }
         let mut input = speech(1);
         let talk = input.len();
         input.resize(talk + 3 * 48000, 0.0);
@@ -1248,33 +1297,79 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
     }
 
-    // Fed the microphone on `Raw`, ahead of a denoiser that delays it by `lead`,
-    // the plugin gates its output as the denoiser's voice gate would: the pauses
-    // fall by the depth, and the speech stays from its first word on.
+    // `Raw` unplugged mid-stream is heard as silence: the gate, open on the speech
+    // before, closes on it.
     #[test]
-    fn raw_gate_keeps_only_speech() {
-        let lead = 1919;
-        let talk = speech(1);
+    fn unplugged_raw_reads_as_silence() {
+        if skipped() {
+            return;
+        }
+        let dry = speech(2);
+        let half = dry.len() / 2;
+        let (mut buf, mut raw) = (dry.clone(), dry.clone());
+        let (mut depth, mut fault) = (40.0f32, -1.0f32);
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(passing()));
+        // SAFETY: `h` is live until cleanup below, and every connected buffer
+        // outlives the runs.
+        unsafe {
+            connect(h, DEPTH_PORT as c_ulong, &raw mut depth);
+            connect(h, FAULT_PORT as c_ulong, &raw mut fault);
+            connect(h, 0, buf.as_mut_ptr());
+            connect(h, 1, buf.as_mut_ptr());
+            connect(h, RAW_PORT as c_ulong, raw.as_mut_ptr());
+            activate(h);
+            run(h, half as c_ulong);
+            connect(h, 0, buf[half..].as_mut_ptr());
+            connect(h, 1, buf[half..].as_mut_ptr());
+            connect(h, RAW_PORT as c_ulong, std::ptr::null_mut());
+            run(h, (dry.len() - half) as c_ulong);
+            cleanup(h);
+        }
+        assert_eq!(fault, 0.0);
+        assert!(buf.iter().all(|v| v.is_finite()));
+        // Output `t` is the input of `LATENCY` samples before, times the gate's gain.
+        let kept = |r: std::ops::Range<usize>| {
+            rms(&buf[r.clone()]) / rms(&dry[r.start - LATENCY..r.end - LATENCY])
+        };
+        assert!(kept(half - 48_000..half) > 0.9, "open while `Raw` speaks");
+        assert!(
+            kept(dry.len() - 48_000..dry.len()) < 0.05,
+            "closed once it is unplugged"
+        );
+    }
+
+    /// A microphone on `Raw`, faint noise with `talk` from its sample 96000 and
+    /// `tail` samples after it, and on `Input` what a denoiser gives `lead` samples
+    /// later: the plugin's output with the voice gate at 40 dB, and without it.
+    fn gated_and_plain(talk: &[f32], tail: usize, lead: usize, block: usize) -> [Vec<f32>; 2] {
         let mut state: u32 = 7;
-        let mut raw: Vec<f32> = (0..48_000 * 3 + talk.len())
+        let mut raw: Vec<f32> = (0..96_000 + talk.len() + tail)
             .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 ((f64::from(state >> 8) / 16_777_216.0 - 0.5) as f32) * 0.02
             })
             .collect();
-        for (r, s) in raw[96_000..].iter_mut().zip(&talk) {
+        for (r, s) in raw[96_000..].iter_mut().zip(talk) {
             *r += s;
         }
         let mut main = vec![0.0; lead];
         main.extend_from_slice(&raw[..raw.len() - lead]);
-        let passing = || {
-            let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
-            instance.enrollment.state.store(DONE, Ordering::Release);
-            instance
-        };
         let controls = [(LEAD_PORT, lead as f32), (DEPTH_PORT, 40.0)];
-        let on = run_with_raw(passing(), &main, &raw, &controls, 480);
-        let off = run_with_raw(passing(), &main, &raw, &[(LEAD_PORT, lead as f32)], 480);
+        [&controls[..], &controls[..1]]
+            .map(|controls| run_with_raw(passing(), &main, &raw, controls, block))
+    }
+
+    // Fed the microphone on `Raw`, ahead of a denoiser that delays it by `lead`,
+    // the plugin gates its output as the denoiser's voice gate would: the pauses
+    // fall by the depth, and the speech stays from its first word on.
+    #[test]
+    fn raw_gate_keeps_only_speech() {
+        if skipped() {
+            return;
+        }
+        let lead = 1919;
+        let talk = speech(1);
+        let [on, off] = gated_and_plain(&talk, 48_000, lead, 480);
         // Raw sample `t` comes out at `t + lead + LATENCY`.
         let at = |t: usize| t + lead + LATENCY;
         let pause = at(24_000)..at(96_000 - 4_800);
@@ -1285,5 +1380,25 @@ mod tests {
             let ratio = rms(&on[words.clone()]) / rms(&off[words]);
             assert!(ratio > kept, "{len} samples from the onset keep {ratio}");
         }
+    }
+
+    // At the largest lead each output still gets the decision made for its own
+    // `Raw` sample. The newest decision, which a forgetful gate answers with,
+    // differs twice: `Raw` already speaks during the end of the output's pause,
+    // and has fallen silent during the output's last words.
+    #[test]
+    fn largest_lead_reads_its_decisions() {
+        if skipped() {
+            return;
+        }
+        let talk = speech(1);
+        let [on, off] = gated_and_plain(&talk, MAX_LEAD + LATENCY + SLICE, MAX_LEAD, SLICE);
+        let at = |t: usize| t + MAX_LEAD + LATENCY;
+        let kept = |r: std::ops::Range<usize>| rms(&on[r.clone()]) / rms(&off[r]);
+        let pause = kept(at(48_000)..at(96_000 - 4_800));
+        assert!(pause <= 0.05, "the pause keeps {pause}");
+        let end = 96_000 + talk.len();
+        let words = kept(at(end - 24_000)..at(end - 2_000));
+        assert!(words > 0.9, "the last words keep {words}");
     }
 }

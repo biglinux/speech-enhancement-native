@@ -239,12 +239,15 @@ fn add(ola: &mut [f32], frame: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{synthetic_model, synthetic_speech};
+    use crate::tests::{skipped, synthetic_model, synthetic_speech};
 
     // Any block partition gives the samples `isolate`'s arithmetic gives for the
     // input behind a window of silence, `DELAY` samples late.
     #[test]
     fn matches_whole_signal_overlap_add() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let x = synthetic_speech(16000 + 77);
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
@@ -285,6 +288,9 @@ mod tests {
     // separator started three frames before it; the hops before pass through.
     #[test]
     fn resumes_three_frames_back() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let x = synthetic_speech(12000);
@@ -327,6 +333,9 @@ mod tests {
     // the frame's output does, and still while the output reaches it.
     #[test]
     fn separates_loud_input_unprompted() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let (onset, end) = (30 * HOP + 17, 30 * HOP + 17 + 6000);
@@ -356,6 +365,9 @@ mod tests {
     // and the three frames before the hop warm the overlap-add up.
     #[test]
     fn keeps_its_state_across_a_rest() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let x = synthetic_speech(16_000);
@@ -395,6 +407,9 @@ mod tests {
 
     #[test]
     fn passes_input_through_without_voice() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let x = synthetic_speech(3000);
         let mut stream = Stream::new(&model);

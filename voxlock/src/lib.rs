@@ -4,9 +4,11 @@
 //! [`Model::load`] reads the release checkpoint (`model.safetensors` of
 //! `arbazsiddiqui/voxlock`) and quantizes its separator to W8A16 (see
 //! `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
-//! [`Separator`] runs the network a few frames at a time and [`isolate`] a whole
+//! [`Separator`] runs the network a few frames at a time, on a worker thread too
+//! that `placement` keeps off the caller's core, and [`isolate`] a whole
 //! call. The cdylib is also the LADSPA plugin, which streams 48 kHz audio
-//! through it.
+//! through it; `voice_source` is where its instances get their voice and keep
+//! one they learn.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 
@@ -16,11 +18,14 @@ mod enroll;
 mod ladspa;
 mod linear;
 mod math;
+mod placement;
 mod separator;
 mod stream;
 mod tensors;
+mod voice_source;
 
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -75,14 +80,13 @@ impl Model {
     }
 
     fn read(path: &Path, head: bool) -> Result<Self, String> {
-        #[cfg(target_arch = "x86_64")]
-        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
-            return Err("VoxLock needs a CPU with AVX2 and FMA".into());
-        }
         Self::from_tensors(&tensors::Tensors::read(path)?, head)
     }
 
+    /// Where every `Model` is built, so that one existing proves the CPU runs the
+    /// separator's kernels.
     fn from_tensors(t: &tensors::Tensors, head: bool) -> Result<Self, String> {
+        cpu_support()?;
         let mut planner = RealFftPlanner::new();
         Ok(Self {
             sep: separator::Weights::load(t)?,
@@ -125,6 +129,15 @@ impl Model {
     }
 }
 
+/// The separator is compiled for AVX2 and FMA and has no other path.
+fn cpu_support() -> Result<(), String> {
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        Ok(())
+    } else {
+        Err("VoxLock needs a CPU with AVX2 and FMA".into())
+    }
+}
+
 /// The loudest 3 s of `audio` in its first `within` seconds, in 10 ms steps:
 /// the voice sample VoxLock is benchmarked with (`within` = 15).
 pub fn loud_sample(audio: &[f32], within: usize) -> &[f32] {
@@ -147,6 +160,37 @@ pub fn loud_sample(audio: &[f32], within: usize) -> &[f32] {
         }
     }
     &seg[best.1 * step..best.1 * step + VOICE_LEN]
+}
+
+/// All of `reader`, or `None` once it gives more than `limit` bytes: it is read
+/// one byte past the limit and no further.
+pub(crate) fn read_within(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// 16 kHz audio from `reader`, raw f32 little-endian samples up to its end, of
+/// which it reads no more than `limit` samples and a byte.
+///
+/// # Errors
+/// A failed read; more than `limit` samples; an end inside a sample. Each has a
+/// message of its own.
+pub fn read_f32le(reader: impl Read, limit: usize) -> Result<Vec<f32>, String> {
+    let read = read_within(reader, (limit as u64).saturating_mul(4)).map_err(|e| e.to_string())?;
+    let Some(bytes) = read else {
+        return Err(format!(
+            "longer than {} s ({limit} samples)",
+            limit as f64 / SAMPLE_RATE as f64
+        ));
+    };
+    let (samples, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err("not whole f32 samples".into());
+    }
+    Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
 /// `x` with [`PAD`] samples reflected at both ends; needs more than `PAD` samples.
@@ -225,6 +269,33 @@ mod tests {
         Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
     }
 
+    /// As [`synthetic_model`], with the embedding head.
+    pub fn synthetic_embedder() -> Model {
+        Model::from_tensors(&tensors::Tensors::synthetic(), true).unwrap()
+    }
+
+    /// Whether the calling test must return at once, this CPU being unable to run
+    /// the engine: it says so on stderr, past the harness's capture.
+    pub fn skipped() -> bool {
+        use std::io::Write;
+        let Err(why) = cpu_support() else {
+            return false;
+        };
+        let test = std::thread::current();
+        let name = test.name().unwrap_or("a test");
+        let _ = writeln!(std::io::stderr(), "skipped {name}: {why}");
+        true
+    }
+
+    /// A new directory for test `name`'s files, private and created here, so
+    /// nothing else can have planted it.
+    pub fn private_dir(name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("voxlock-{name}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
     /// A voiced tone with a slow envelope over a little noise.
     pub fn synthetic_speech(len: usize) -> Vec<f32> {
         let mut seed = 0x1234_5679_u32;
@@ -238,5 +309,150 @@ mod tests {
                     + 0.01 * ((seed >> 8) as f32 / 16_777_216.0 - 0.5)
             })
             .collect()
+    }
+
+    /// The test recording: 3 s of someone talking without a pause, at 48 kHz.
+    pub fn recorded_speech() -> Vec<f32> {
+        let pcm = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/continuous-speech.pcm"
+        ));
+        let samples = pcm.as_chunks::<2>().0.iter();
+        samples
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect()
+    }
+
+    // `isolate` gives the inverse of the centred STFT: each frame of the call
+    // behind its reflected edges, overlap-added and divided by the windows' sum,
+    // whatever the batches and the threads the frames ran in.
+    #[test]
+    fn isolate_overlap_adds_every_frame() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
+        for len in [PAD + 1, 5000] {
+            let audio = synthetic_speech(len);
+            let mut padded: Vec<f32> = (1..=PAD).rev().map(|i| audio[i]).collect();
+            padded.extend_from_slice(&audio);
+            padded.extend((len - 1 - PAD..len - 1).rev().map(|i| audio[i]));
+            let mut sep = Separator::new(&model);
+            let (mut sum, mut env) = (vec![0.0f32; padded.len()], vec![0.0f32; padded.len()]);
+            let mut frame = vec![0.0; N_FFT];
+            for at in (0..=padded.len() - N_FFT).step_by(HOP) {
+                sep.frames(&model, &voice, &padded[at..at + N_FFT], &mut frame);
+                for n in 0..N_FFT {
+                    sum[at + n] += frame[n];
+                    env[at + n] += model.hann[n] * model.hann[n];
+                }
+            }
+            let want: Vec<f32> = (PAD..PAD + len).map(|i| sum[i] / env[i] * GAIN).collect();
+            for threads in [1, 3] {
+                let got = isolate(&model, &voice, &audio, threads).unwrap();
+                assert_eq!(got, want, "{len} samples on {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn isolate_refuses_unusable_calls() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
+        let mut call = synthetic_speech(1000);
+        assert!(isolate(&model, &voice, &call[..PAD], 1).is_err());
+        for hole in [f32::NAN, f32::NEG_INFINITY] {
+            call[500] = hole;
+            assert!(isolate(&model, &voice, &call, 1).is_err(), "{hole}");
+        }
+    }
+
+    // An embedding has unit length, down to the two frames a deviation needs, and
+    // ignores the level: the filterbank removes each band's mean over the audio.
+    #[test]
+    fn embedding_is_unit_at_any_level() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let speech = synthetic_speech(SAMPLE_RATE);
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let whole = model.embed(&speech).unwrap();
+        let shortest = model.embed(&speech[..MIN_EMBED]).unwrap();
+        for e in [&whole, &shortest] {
+            assert!((dot(e, e) - 1.0).abs() < 1e-5, "{}", dot(e, e));
+        }
+        let quiet: Vec<f32> = speech.iter().map(|v| v * 0.25).collect();
+        let same = dot(&whole, &model.embed(&quiet).unwrap());
+        assert!(same > 0.999, "{same}");
+    }
+
+    #[test]
+    fn embed_refuses_what_it_cannot_embed() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let mut speech = synthetic_speech(SAMPLE_RATE);
+        assert!(synthetic_model().embed(&speech).is_err(), "no head");
+        assert!(model.embed(&speech[..MIN_EMBED - 1]).is_err(), "too short");
+        speech[100] = f32::NAN;
+        assert!(model.embed(&speech).is_err(), "NaN");
+    }
+
+    // A model is built exactly where the CPU can run it, whichever CPU this is.
+    #[test]
+    fn model_needs_its_cpu() {
+        let built = Model::from_tensors(&tensors::Tensors::synthetic(), false);
+        assert_eq!(built.is_ok(), cpu_support().is_ok());
+    }
+
+    #[test]
+    fn enroll_refuses_unusable_samples() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let speech = synthetic_speech(VOICE_LEN);
+        assert!(model.enroll(&speech).is_ok());
+        let holding = |v: f32| {
+            let mut sample = speech.clone();
+            sample[1000] = v;
+            sample
+        };
+        for (what, sample) in [
+            ("too short", speech[..VOICE_LEN - 1].to_vec()),
+            ("silent", vec![0.0; VOICE_LEN]),
+            ("NaN", holding(f32::NAN)),
+            ("infinite", holding(f32::INFINITY)),
+        ] {
+            assert!(model.enroll(&sample).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn bounded_read_stops_past_limit() {
+        let mut source: &[u8] = &[7; 100];
+        assert_eq!(read_within(&mut source, 10).unwrap(), None);
+        assert_eq!(source.len(), 89);
+        assert_eq!(read_within(&[7u8; 10][..], 10).unwrap(), Some(vec![7; 10]));
+    }
+
+    #[test]
+    fn f32le_refusals_name_their_cause() {
+        let bytes: Vec<u8> = [1.5f32, -2.0, 0.25]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(read_f32le(&bytes[..], 3).unwrap(), [1.5, -2.0, 0.25]);
+        assert_eq!(read_f32le(&bytes[..0], 3).unwrap(), [0.0f32; 0]);
+        let long = read_f32le(&bytes[..], 2).unwrap_err();
+        let cut = read_f32le(&bytes[..7], 3).unwrap_err();
+        assert!(long.contains("longer") && !long.contains("whole"), "{long}");
+        assert!(cut.contains("whole") && !cut.contains("longer"), "{cut}");
     }
 }
