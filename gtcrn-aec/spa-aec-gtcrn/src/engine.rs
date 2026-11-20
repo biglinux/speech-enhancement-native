@@ -309,16 +309,8 @@ impl Engine {
 }
 
 #[cfg(test)]
-pub(crate) const TEST_MODEL: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../model/localvqe-pi-aec-v1-49k-f32.gguf"
-);
-
-#[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
-    let path = std::env::var("AEC_GTCRN_GGUF").unwrap_or_else(|_| TEST_MODEL.into());
-    let model = Model::load(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    Engine::new(model).unwrap()
+    Engine::new(crate::test_model::model()).unwrap()
 }
 
 #[cfg(test)]

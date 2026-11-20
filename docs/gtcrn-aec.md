@@ -160,7 +160,9 @@ evaluation run.
   `localvqe --stream` within 7e-5, and the `realfft` STFT was 131 dB SNR from
   the matrix path.
 
-Tests load the model from `gtcrn-aec/model/`; `AEC_GTCRN_GGUF` overrides it.
+Every test of `gtcrn-aec` and `spa-aec-gtcrn` that needs the model takes it
+from `gtcrn-aec/gtcrn-aec/src/test_model.rs`: the file in `gtcrn-aec/model/`,
+or the one `AEC_GTCRN_GGUF` names.
 `src/gtcrn_aec_schema.txt`, the tensor list `Model::load` checks, is generated
 from the model: `schema_lists_the_shipped_model` fails and prints the new text
 when it is out of date. Offline run:

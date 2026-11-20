@@ -417,11 +417,7 @@ mod workspace_tests {
     }
     #[test]
     fn erb_merge_passes_low_bins() {
-        let m = crate::Model::load(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../model/localvqe-pi-aec-v1-49k-f32.gguf"
-        ))
-        .unwrap();
+        let m = crate::test_model::model();
         let arena = Workspace::default();
         let mut frame = GTensor::new(&arena, 1, 1, crate::erb::FULL);
         for (i, v) in frame.d.iter_mut().enumerate() {

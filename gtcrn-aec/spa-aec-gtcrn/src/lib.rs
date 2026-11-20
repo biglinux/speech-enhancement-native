@@ -21,6 +21,8 @@
 //! where the engine runs and checks the fault contract through the SPA interface.
 //! `heap_calls` (tests only, from `testdata/`) is the counting allocator behind
 //! the checks that `Engine::run` never touches the heap.
+//! `test_model` (tests only, from `gtcrn-aec`) loads the model every test runs
+//! on.
 
 #![allow(non_camel_case_types)]
 
@@ -33,9 +35,9 @@ use plugin_guard::{Guarded, input_sample, no_unwind};
 
 mod engine;
 
-use engine::{Engine, MAX_CHUNK};
 #[cfg(test)]
-use engine::{TEST_MODEL, test_engine};
+use engine::test_engine;
+use engine::{Engine, MAX_CHUNK};
 
 // SPA ABI, mirroring spa/support/plugin.h and spa/interfaces/audio/aec.h.
 
@@ -632,7 +634,7 @@ mod fault_tests {
             let size = unsafe { factory.get_size.unwrap()(factory, ptr::null()) };
             let mut memory = vec![0u128; size.div_ceil(16)];
             let handle = memory.as_mut_ptr().cast::<spa_handle>();
-            let model = std::ffi::CString::new(TEST_MODEL).unwrap();
+            let model = std::ffi::CString::new(test_model::model_path()).unwrap();
             let items = [spa_dict_item {
                 key: c"gtcrn.model".as_ptr(),
                 value: model.as_ptr(),
@@ -782,7 +784,7 @@ mod abi_contract_tests {
 
     #[test]
     fn init2_makes_default_stereo_mono() {
-        let model = std::ffi::CString::new(TEST_MODEL).unwrap();
+        let model = std::ffi::CString::new(test_model::model_path()).unwrap();
         let items = [spa_dict_item {
             key: c"gtcrn.model".as_ptr(),
             value: model.as_ptr(),
@@ -925,7 +927,7 @@ mod abi_contract_tests {
     /// Run the signals through the C ABI in host blocks of `block` samples,
     /// writing the output over the microphone buffer when `in_place`.
     fn run_through_abi(mic: &[f32], far: &[f32], block: usize, in_place: bool) -> Vec<f32> {
-        let model = std::ffi::CString::new(TEST_MODEL).unwrap();
+        let model = std::ffi::CString::new(test_model::model_path()).unwrap();
         let items = [spa_dict_item {
             key: c"gtcrn.model".as_ptr(),
             value: model.as_ptr(),
@@ -1005,7 +1007,7 @@ mod abi_contract_tests {
     fn init_reports_unusable_model_reason() {
         assert_eq!(init_with_model("/nonexistent/model.gguf"), -2); // ENOENT
         assert_eq!(init_with_model(env!("CARGO_MANIFEST_PATH")), -EINVAL);
-        assert_eq!(init_with_model(TEST_MODEL), 0);
+        assert_eq!(init_with_model(&test_model::model_path()), 0);
     }
 
     #[test]
@@ -1023,6 +1025,10 @@ mod abi_contract_tests {
 #[cfg(test)]
 #[path = "../../../testdata/heap_calls.rs"]
 mod heap_calls;
+
+#[cfg(test)]
+#[path = "../../gtcrn-aec/src/test_model.rs"]
+mod test_model;
 
 // The engine runs on PipeWire's data thread: after warm-up, and on the first
 // callback from a thread other than the one that built it, it must not touch
