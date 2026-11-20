@@ -444,7 +444,7 @@ mod tests {
     }
 
     // The oracle is the LocalVQE `gtcrn.cpp` reference run on the same GGUF by
-    // eval/dump_gtcrn.cpp: AEC_GTCRN_FIXTURES holds its input spectra
+    // gtcrn-aec/eval/dump_gtcrn.cpp: AEC_GTCRN_FIXTURES holds its input spectra
     // (in_spec_e.npy, in_spec_y.npy) and the stage dumps it wrote for them.
     #[test]
     #[ignore = "needs AEC_GTCRN_FIXTURES, a reference dump from eval/dump_gtcrn.cpp"]

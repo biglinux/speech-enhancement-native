@@ -150,10 +150,10 @@ needs its own evaluation run.
 
 ## Verification
 
-- Network stages against a dump of the reference run on the same GGUF
-  (`eval/dump_gtcrn.cpp`): every stage within 1e-4 absolute
-  (`core_stages_match_reference_dump`, ignored unless `AEC_GTCRN_FIXTURES`
-  points at the dump).
+- Network stages against the LocalVQE reference run on the same GGUF: every
+  stage within 1e-4 absolute (`core_stages_match_reference_dump`). The test is
+  marked `#[ignore]` and its fixtures are not in the repository, so the
+  ordinary test run does not cover this; see Reference dump below.
 - Streaming network against the batch one: within 1e-5 of the output peak,
   measured 8e-7 (`streaming_core_matches_batch`).
 - Measured during the port and not covered by a test: the offline path matched
@@ -175,3 +175,27 @@ cargo run --release -p gtcrn-aec --example aec_run -- \
 
 Inputs are raw 16 kHz mono f32; `AEC_STREAM=1` selects the streaming path the
 plugin uses.
+
+### Reference dump
+
+`core_stages_match_reference_dump` needs both the `--ignored` flag and a
+fixture directory:
+
+```sh
+AEC_GTCRN_FIXTURES=<dir> cargo test -p gtcrn-aec \
+    core_stages_match_reference_dump -- --ignored
+```
+
+`<dir>` holds `.npy` files of little-endian f32 in C order:
+
+- `in_spec_e.npy` and `in_spec_y.npy`, the two input spectra, shape
+  `(1, 257, T, 2)`. Nothing in this repository writes them.
+- One `<stage>.npy` per network stage, which
+  `gtcrn-aec/eval/dump_gtcrn.cpp` computes from those inputs with the
+  reference network: `dump <gguf> <dir> <dir>`. It includes LocalVQE's
+  `gtcrn.h` and `common.h` and builds only against the LocalVQE sources, which
+  are not in this repository; the build line was not recorded.
+
+The comparison therefore cannot be repeated from this repository alone: it
+takes a LocalVQE checkout to build the dump tool, and input spectra of the
+shape above.
