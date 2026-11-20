@@ -612,7 +612,14 @@ impl Instance {
         };
         let x = read(input);
         if self.raw_gated {
-            self.voice_gate.feed(&read(raw)[..n]);
+            // A host may disconnect `Raw` after the run that chose the gate: the
+            // gate then hears silence, which keeps its timeline beside the output's.
+            let heard = if raw.is_null() {
+                [0.0; SLICE]
+            } else {
+                read(raw)
+            };
+            self.voice_gate.feed(&heard[..n]);
         }
         self.down.process(&x[..n], &mut self.low);
         let m = self.low.len();
@@ -952,6 +959,13 @@ mod tests {
         Instance::new(model, Some(voice), Keep::Nowhere, None)
     }
 
+    /// An instance without a voice that never enrolls one: the input passes through.
+    fn passing() -> Instance {
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
+        instance.enrollment.state.store(DONE, Ordering::Release);
+        instance
+    }
+
     /// VoxLock with the test model and a voice, which the plugin's `instantiate`
     /// would read from files.
     fn plugin() -> Plugin {
@@ -1008,11 +1022,8 @@ mod tests {
     // Without a voice the output is the full-band input, `LATENCY` samples late.
     #[test]
     fn passthrough_reports_its_latency() {
-        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
-        // Never enrolls.
-        instance.enrollment.state.store(DONE, Ordering::Release);
         let x = tones(24000);
-        let (y, ports) = run_plugin(instance, &x, 480);
+        let (y, ports) = run_plugin(passing(), &x, 480);
         assert_eq!(ports, [LATENCY as f32, 0.0, 0.0]);
         assert_eq!(&y[LATENCY..], &x[..x.len() - LATENCY]);
     }
@@ -1248,6 +1259,44 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
     }
 
+    // `Raw` unplugged mid-stream is heard as silence: the gate, open on the speech
+    // before, closes on it.
+    #[test]
+    fn unplugged_raw_reads_as_silence() {
+        let dry = speech(2);
+        let half = dry.len() / 2;
+        let (mut buf, mut raw) = (dry.clone(), dry.clone());
+        let (mut depth, mut fault) = (40.0f32, -1.0f32);
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(passing()));
+        // SAFETY: `h` is live until cleanup below, and every connected buffer
+        // outlives the runs.
+        unsafe {
+            connect(h, DEPTH_PORT as c_ulong, &raw mut depth);
+            connect(h, FAULT_PORT as c_ulong, &raw mut fault);
+            connect(h, 0, buf.as_mut_ptr());
+            connect(h, 1, buf.as_mut_ptr());
+            connect(h, RAW_PORT as c_ulong, raw.as_mut_ptr());
+            activate(h);
+            run(h, half as c_ulong);
+            connect(h, 0, buf[half..].as_mut_ptr());
+            connect(h, 1, buf[half..].as_mut_ptr());
+            connect(h, RAW_PORT as c_ulong, std::ptr::null_mut());
+            run(h, (dry.len() - half) as c_ulong);
+            cleanup(h);
+        }
+        assert_eq!(fault, 0.0);
+        assert!(buf.iter().all(|v| v.is_finite()));
+        // Output `t` is the input of `LATENCY` samples before, times the gate's gain.
+        let kept = |r: std::ops::Range<usize>| {
+            rms(&buf[r.clone()]) / rms(&dry[r.start - LATENCY..r.end - LATENCY])
+        };
+        assert!(kept(half - 48_000..half) > 0.9, "open while `Raw` speaks");
+        assert!(
+            kept(dry.len() - 48_000..dry.len()) < 0.05,
+            "closed once it is unplugged"
+        );
+    }
+
     // Fed the microphone on `Raw`, ahead of a denoiser that delays it by `lead`,
     // the plugin gates its output as the denoiser's voice gate would: the pauses
     // fall by the depth, and the speech stays from its first word on.
@@ -1267,11 +1316,6 @@ mod tests {
         }
         let mut main = vec![0.0; lead];
         main.extend_from_slice(&raw[..raw.len() - lead]);
-        let passing = || {
-            let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
-            instance.enrollment.state.store(DONE, Ordering::Release);
-            instance
-        };
         let controls = [(LEAD_PORT, lead as f32), (DEPTH_PORT, 40.0)];
         let on = run_with_raw(passing(), &main, &raw, &controls, 480);
         let off = run_with_raw(passing(), &main, &raw, &[(LEAD_PORT, lead as f32)], 480);
