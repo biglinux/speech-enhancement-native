@@ -48,6 +48,33 @@ fn allowed_cpus() -> Vec<usize> {
     }
 }
 
+/// The calling thread kept on one CPU until this is dropped, which gives it back
+/// the CPUs it had, so that threads it spawns later do not inherit the pin.
+pub struct Pinned(Option<libc::cpu_set_t>);
+
+impl Pinned {
+    /// On failure the thread stays where it was.
+    pub fn new(cpu: usize) -> Self {
+        // SAFETY: as in `allowed_cpus`; the kernel writes at most the size passed.
+        let mut old: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `old` is a valid, writable `cpu_set_t` of the size passed.
+        let ok = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut old) == 0
+        };
+        pin(cpu);
+        Self(ok.then_some(old))
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if let Some(old) = &self.0 {
+            // SAFETY: `old` is the valid set read in `new`, for the same thread.
+            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), old) };
+        }
+    }
+}
+
 /// Keeps the calling thread on one CPU; on failure it stays where it was.
 pub fn pin(cpu: usize) {
     // SAFETY: as in `allowed_cpus`; `cpu` came from the allowed set.

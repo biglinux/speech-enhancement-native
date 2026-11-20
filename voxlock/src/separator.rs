@@ -494,7 +494,7 @@ pub struct Separator {
     prioritized: bool,
     /// Live audio's one worker follows the caller; pinned workers stay put.
     placement: Option<Placement>,
-    /// The CPU the caller takes at its first call, beside the pinned workers.
+    /// The CPU the caller takes during each call, beside the pinned workers.
     caller_cpu: Option<usize>,
 }
 
@@ -508,9 +508,9 @@ impl Separator {
     }
 
     /// For whole recordings: `threads` threads pinned one per physical core,
-    /// fastest first, the thread that calls [`Self::frames`] on the first, and
-    /// batches of three frames per thread, so that each thread's products keep
-    /// the rows per weight load of two threads at [`MAX_FRAMES`].
+    /// fastest first, the thread that calls [`Self::frames`] on the first during
+    /// each call, and batches of three frames per thread, so that each thread's
+    /// products keep the rows per weight load of two threads at [`MAX_FRAMES`].
     pub fn with_threads(model: &Model, threads: usize) -> Self {
         let threads = threads.max(1);
         let cpus = ops::cpus::by_speed().0;
@@ -587,9 +587,9 @@ impl Separator {
                 && out.len() == k * N_FFT
                 && wav.len() == (k - 1) * HOP + N_FFT
         );
-        if let Some(cpu) = self.caller_cpu.take() {
-            ops::cpus::pin(cpu);
-        }
+        // Kept beside its pinned workers for the call only, so that a separator
+        // made later on this thread does not spawn its workers onto this CPU.
+        let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
         if !self.prioritized {
             for w in &self.workers {
                 share_priority(&w.thread);
@@ -1315,6 +1315,28 @@ mod tests {
                 assert_eq!(a, b, "{k} frames at {at}");
             }
         }
+    }
+
+    // A whole-recording separator pins its caller during a call only, so a
+    // separator made after it on the same thread still spreads its workers.
+    #[test]
+    fn caller_keeps_its_cpus() {
+        let cpus = || {
+            // SAFETY: zero is an empty set, and the kernel fills at most its size.
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `set` is a valid, writable `cpu_set_t` of the size passed.
+            unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+            // SAFETY: `set` is a valid `cpu_set_t`.
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&c| unsafe { libc::CPU_ISSET(c, &set) })
+                .collect::<Vec<_>>()
+        };
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let wav = synthetic_speech(N_FFT);
+        let before = cpus();
+        Separator::with_threads(&model, 4).frames(&model, &voice, &wav, &mut vec![0.0; N_FFT]);
+        assert_eq!(cpus(), before);
     }
 
     // No sum is split between threads, so neither the thread count nor the

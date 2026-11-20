@@ -11,6 +11,7 @@ members = [
     "gtcrn-aec/spa-aec-gtcrn",
     "silero-vad",
     "firered-vad",
+    "pyannote-segmentation",
     "voxlock",
 ]
 exclude = ["deepfilternet3/dfn3-ladspa/fuzz"]
