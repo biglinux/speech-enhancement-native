@@ -29,7 +29,10 @@ def main(src, dst):
     package = torch.load(f"{src}/model.pth.tar", map_location="cpu", weights_only=True)
     args, state = package["args"], package["model_state_dict"]
     shape = (args.idim, args.R, args.M, args.H, args.P, args.N1, args.S1)
-    if shape != (FEATURES, BLOCKS, 1, HIDDEN, PROJECTION, ORDER, 1) or args.N2 not in (0, ORDER):
+    if shape != (FEATURES, BLOCKS, 1, HIDDEN, PROJECTION, ORDER, 1) or args.N2 not in (
+        0,
+        ORDER,
+    ):
         sys.exit(f"unsupported FireRedVAD configuration: {vars(args)}")
     if args.N2 and args.S2 != 1:
         sys.exit(f"unsupported lookahead stride {args.S2}")
@@ -53,7 +56,9 @@ def main(src, dst):
 
     def fsmn(name):
         for side in ("lookback", "lookahead")[: 2 if args.N2 else 1]:
-            tensors.append(take(f"{name}.{side}_filter.weight", (PROJECTION, 1, ORDER))[:, 0, :].T)
+            tensors.append(
+                take(f"{name}.{side}_filter.weight", (PROJECTION, 1, ORDER))[:, 0, :].T
+            )
 
     linear("dfsmn.fc1.0", FEATURES, HIDDEN)
     linear("dfsmn.fc2.0", HIDDEN, PROJECTION)
@@ -66,7 +71,8 @@ def main(src, dst):
     linear("out", HIDDEN, args.odim)
 
     out = b"".join(np.ascontiguousarray(t, dtype="<f4").tobytes() for t in tensors)
-    open(dst, "wb").write(out)
+    with open(dst, "wb") as blob:
+        blob.write(out)
     print(f"{dst}: {len(out)} bytes, {args.odim} outputs, lookahead {args.N2}")
 
 

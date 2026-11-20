@@ -18,6 +18,12 @@
 #include <spa/support/plugin.h>
 #include <spa/interfaces/audio/aec.h>
 
+/* spa-aec-gtcrn/src/lib.rs holds these two values as its own constants. */
+_Static_assert(SPA_AUDIO_FORMAT_F32P == 0x206,
+    "SPA_AUDIO_FORMAT_F32P differs from spa-aec-gtcrn/src/lib.rs");
+_Static_assert(SPA_AUDIO_CHANNEL_MONO == 2,
+    "SPA_AUDIO_CHANNEL_MONO differs from spa-aec-gtcrn/src/lib.rs");
+
 /* Unlike assert(), this evaluates calls even in a -DNDEBUG release build. */
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \

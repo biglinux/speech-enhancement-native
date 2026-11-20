@@ -71,9 +71,13 @@ project is not affiliated with or endorsed by the upstream authors.
    Checkpoint model.safetensors from https://huggingface.co/arbazsiddiqui/voxlock,
    revision 2413b292bc2c337bfc19a9802aaf3e011e68e9c4, sha256
    c90815e7cdd1a859029d2a7e8e9b30616b23d3abb183cbd38e4f79daab98ac42.
-   Not bundled: the voxlock crate reads the checkpoint at run time and quantizes
-   the separator's linear layers and the speaker embedding head's matrices to
-   int8 with per-row scales; the rest of the speaker encoder stays in f32.
+   Not in the repository: the package build downloads the checkpoint, and
+   voxlock-native installs the file voxlock-bundle writes from it,
+   /usr/share/voxlock-native/model.safetensors.
+   Changes: the matrices of the separator and of the speaker embedding head
+   stored as int8 rows with per-row f32 scales, the batch-norm step counters
+   dropped, every other tensor unchanged (voxlock/src/bundle.rs). The engine
+   also reads the checkpoint itself and quantizes it the same way as it loads.
    Architecture: BSRNN target-speaker extraction from WeSep and the ECAPA-TDNN
    speaker encoder from WeSpeaker (both Apache-2.0).
 

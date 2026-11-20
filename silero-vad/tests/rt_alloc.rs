@@ -19,7 +19,10 @@ fn gate_never_allocates() {
         .flat_map(|b| [(b, false), (b, true)])
     {
         let mut gate = VoiceGate::new(0.0, 4096);
-        let input = tone(CHUNK_48K * 12);
+        // Long enough silence in the middle for the gate to restart its detector.
+        let mut input = tone(CHUNK_48K * 12);
+        input.extend(std::iter::repeat_n(0.0, CHUNK_48K * 36));
+        input.extend(tone(CHUNK_48K * 4));
         let mut t = 0i64;
         // From construction on, as the plugins drive it: detector, depth and
         // sensitivity chosen on the audio thread, the level following its control.
