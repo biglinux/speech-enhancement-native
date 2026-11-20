@@ -13,7 +13,6 @@ use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, 
 use plugin_guard::no_unwind;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -619,36 +618,69 @@ impl Separator {
             groups: self.workers.len() + 1,
             frame_groups: (self.workers.len() + 1).div_ceil(2).min(k),
         };
-        let shared = std::ptr::from_ref(&job).cast_mut().cast::<Job<'static>>();
         let placed = match (&mut self.placement, self.workers.first()) {
             (Some(p), Some(w)) => p.place(&w.thread),
             _ => true,
         };
         let workers = if placed { &self.workers[..] } else { &[] };
+        let scratch = &mut self.scratch;
+        let mut handoff = Handoff::new(&job, workers);
+        // SAFETY: a `Model` exists, and `Model::from_tensors`, which builds every
+        // one, refuses CPUs without AVX2 and FMA.
+        unsafe { work(scratch, &job) };
+        handoff.finished = true;
+        drop(handoff);
+        assert!(
+            !job.failed.load(Ordering::Acquire),
+            "the separator thread failed"
+        );
+    }
+}
+
+/// The workers' hold on a job, from handing it to them until the last one that
+/// took it has let go. Dropped by a panic in the caller's share too, which then
+/// goes on unwinding: the job, on the caller's stack, must outlive that hold.
+struct Handoff<'a> {
+    job: &'a Job<'a>,
+    /// The job as the mailboxes hold it.
+    shared: *mut Job<'static>,
+    workers: &'a [Worker],
+    /// Whether the caller's share returned; if not, the job has failed.
+    finished: bool,
+}
+
+impl<'a> Handoff<'a> {
+    fn new(job: &'a Job<'a>, workers: &'a [Worker]) -> Self {
+        let shared = std::ptr::from_ref(job).cast_mut().cast::<Job<'static>>();
         for w in workers {
             w.mailbox.job.store(shared, Ordering::Release);
             w.thread.thread().unpark();
         }
-        let scratch = &mut self.scratch;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the panic waits for the workers to let go of the job, then resumes"
-        )]
-        // SAFETY: a `Model` exists, and `Model::from_tensors`, which builds every
-        // one, refuses CPUs without AVX2 and FMA.
-        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, &job) }));
-        if ran.is_err() {
-            job.failed.store(true, Ordering::Release);
+        Self {
+            job,
+            shared,
+            workers,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            // A worker would wait forever for the task the caller left undone.
+            self.job.failed.store(true, Ordering::Release);
         }
         // A worker that has not taken the job never will; one that has drops its
-        // reference before it counts itself done, and `job` must outlive that.
-        let taken = workers
+        // reference before it counts itself done.
+        let taken = self
+            .workers
             .iter()
             .filter(|w| {
                 w.mailbox
                     .job
                     .compare_exchange(
-                        shared,
+                        self.shared,
                         std::ptr::null_mut(),
                         Ordering::AcqRel,
                         Ordering::Acquire,
@@ -659,20 +691,13 @@ impl Separator {
         // A worker counts itself done right after its last task, unless it was
         // preempted in between; then sleeping lets it run on this CPU.
         let start = Instant::now();
-        while job.done.load(Ordering::Acquire) < taken {
+        while self.job.done.load(Ordering::Acquire) < taken {
             if start.elapsed() < SPIN {
                 std::hint::spin_loop();
             } else {
                 std::thread::sleep(Duration::from_micros(100));
             }
         }
-        if let Err(e) = ran {
-            std::panic::resume_unwind(e);
-        }
-        assert!(
-            !job.failed.load(Ordering::Acquire),
-            "the separator thread failed"
-        );
     }
 }
 
@@ -1319,6 +1344,38 @@ mod tests {
                 assert_eq!(a, b, "{k} frames at {at}");
             }
         }
+    }
+
+    // A panic in a call, on either thread, panics the call and leaves no thread
+    // waiting on it: the separator then gives a fresh one's bits. The voice's
+    // upper bands have no keys, so the task that attends to them panics while the
+    // other thread, done with the lower bands, waits for it.
+    #[test]
+    fn panic_releases_both_threads() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let mut keyless = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        keyless.k.truncate(keyless.k.len() / 2);
+        let wav = synthetic_speech((MAX_FRAMES - 1) * HOP + N_FFT);
+        let mut want = vec![0.0; MAX_FRAMES * N_FFT];
+        Separator::new(&model).frames(&model, &voice, &wav, &mut want);
+        let mut sep = Separator::new(&model);
+        let mut out = vec![0.0; MAX_FRAMES * N_FFT];
+        // Often enough for each thread to take the panicking task.
+        for call in 0..16 {
+            let panicked = std::thread::scope(|s| {
+                s.spawn(|| sep.frames(&model, &keyless, &wav, &mut out))
+                    .join()
+                    .is_err()
+            });
+            assert!(panicked, "call {call}");
+        }
+        sep.reset();
+        sep.frames(&model, &voice, &wav, &mut out);
+        assert_eq!(out, want);
     }
 
     // A whole-recording separator pins its caller during a call only, so a
