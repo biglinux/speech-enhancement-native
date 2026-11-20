@@ -78,10 +78,10 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
 - Bands: up to 8 kHz the signal is resampled to 16 kHz and goes through the
   network in 256-sample hops, buffered through FIFOs. Above 8 kHz, which the
   network never sees, a linear partitioned frequency-domain adaptive filter
-  (`gtcrn-aec/src/hbaec.rs`) cancels echo from the loopback reference, and the
-  result is added back. Its overlap-save constraint visits one of the 64
-  partitions per block, which keeps the adapting filter at about 2% of an
-  i5-13400 core.
+  (`gtcrn-aec/gtcrn-aec/src/hbaec.rs`) cancels echo from the loopback
+  reference, and the result is added back. Its overlap-save constraint visits
+  one of the 64 partitions per block, which keeps the adapting filter at about
+  2% of an i5-13400 core.
 - High-band duck: each hop's output-to-input amplitude ratio of the low band
   drives the high band's gain, fully off at 0.15 or below and fully on at 0.45
   or above, smoothed over about 10 ms. Strong suppression means far-end echo
@@ -112,8 +112,9 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
 
 `Engine::run`, `Streamer::process_hop` and the DAF allocate nothing after
 warm-up, also on the first call from a thread other than the one that built
-them, as on the PipeWire data thread (`gtcrn-aec/tests/rt_alloc.rs` and the
-`rt_alloc_tests` in `spa-aec-gtcrn`).
+them, as on the PipeWire data thread
+(`gtcrn-aec/gtcrn-aec/tests/rt_alloc.rs` and the `rt_alloc_tests` in
+`spa-aec-gtcrn`).
 
 ## Latency
 
@@ -143,9 +144,9 @@ in rounding (SIMD width, FMA, batching) produces a different sample stream. The
 LocalVQE C++ reference has the same clamp. Both branches scored the same on the
 evaluation set (within 0.1 dB) when this was measured, so the DAF is gated by
 echo reduction (`run_aec_stream_cancels_echo` asserts more than 25 dB; it
-measures 28.3 dB, a broken filter stays under 10) and by `eval/`, not by sample
-equality. Making the clamp exact would change the algorithm and needs its own
-evaluation run.
+measures 28.3 dB, a broken filter stays under 10) and by `gtcrn-aec/eval/`,
+not by sample equality. Making the clamp exact would change the algorithm and
+needs its own evaluation run.
 
 ## Verification
 
@@ -163,9 +164,9 @@ evaluation run.
 Every test of `gtcrn-aec` and `spa-aec-gtcrn` that needs the model takes it
 from `gtcrn-aec/gtcrn-aec/src/test_model.rs`: the file in `gtcrn-aec/model/`,
 or the one `AEC_GTCRN_GGUF` names.
-`src/gtcrn_aec_schema.txt`, the tensor list `Model::load` checks, is generated
-from the model: `schema_lists_the_shipped_model` fails and prints the new text
-when it is out of date. Offline run:
+`gtcrn-aec/gtcrn-aec/src/gtcrn_aec_schema.txt`, the tensor list `Model::load`
+checks, is generated from the model: `schema_lists_the_shipped_model` fails and
+prints the new text when it is out of date. Offline run:
 
 ```sh
 cargo run --release -p gtcrn-aec --example aec_run -- \
