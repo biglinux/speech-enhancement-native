@@ -417,6 +417,24 @@ pub fn log10_slice(out: &mut [f32]) {
 mod tests {
     use super::*;
 
+    /// Values in `[-1, 1)` with up to 24 significant bits: their products round, so
+    /// a fused multiply-add or another summation order changes a sum's bits.
+    pub(crate) struct Lcg(pub(crate) u64);
+
+    impl Lcg {
+        pub(crate) fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        }
+
+        pub(crate) fn vec(&mut self, n: usize) -> Vec<f32> {
+            (0..n).map(|_| self.next()).collect()
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn denormal_guard_restores_fp_environment() {
