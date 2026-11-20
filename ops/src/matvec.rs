@@ -61,7 +61,12 @@ fn matmul_on(
     if rows == 0 {
         return;
     }
-    assert!(y.len() >= rows * n && x.len() >= (rows - 1) * xs + m && a.len() >= m * n);
+    const OVERFLOW: &str = "matmul_t dimensions overflow";
+    let y_len = rows.checked_mul(n).expect(OVERFLOW);
+    let last_row = (rows - 1).checked_mul(xs).expect(OVERFLOW);
+    let x_len = last_row.checked_add(m).expect(OVERFLOW);
+    let a_len = m.checked_mul(n).expect(OVERFLOW);
+    assert!(y.len() >= y_len && x.len() >= x_len && a.len() >= a_len);
     #[cfg(target_arch = "x86_64")]
     if tier == 3 {
         // SAFETY: tier 3 means AVX2+FMA; the assert above gives the lengths.
@@ -363,6 +368,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // One case per product and sum of the length check.
+    #[test]
+    fn matmul_refuses_wrapping_dimensions() {
+        let half = usize::MAX / 2 + 1;
+        for (xs, rows, m, n) in [
+            (0, 2, 1, half),
+            (half, 3, 1, 1),
+            (usize::MAX, 2, 2, 1),
+            (0, 1, 2, half),
+        ] {
+            let call = move || matmul_t(&mut [0.0; 4], &[0.0; 4], &[0.0; 4], xs, rows, m, n);
+            let panic = std::thread::spawn(call).join().unwrap_err();
+            let message = panic.downcast_ref::<String>().map(String::as_str);
+            assert_eq!(
+                message.or_else(|| panic.downcast_ref::<&str>().copied()),
+                Some("matmul_t dimensions overflow"),
+                "stride {xs}, {rows}x{m}x{n}"
+            );
         }
     }
 
