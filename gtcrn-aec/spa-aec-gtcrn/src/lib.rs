@@ -924,9 +924,8 @@ mod abi_contract_tests {
         (mic, far)
     }
 
-    /// Run the signals through the C ABI in host blocks of `block` samples,
-    /// writing the output over the microphone buffer when `in_place`.
-    fn run_through_abi(mic: &[f32], far: &[f32], block: usize, in_place: bool) -> Vec<f32> {
+    /// Runs `host` on a handle whose `init` loaded the test model, then clears it.
+    fn with_engine<R>(host: impl FnOnce(*mut c_void) -> R) -> R {
         let model = std::ffi::CString::new(test_model::model_path()).unwrap();
         let items = [spa_dict_item {
             key: c"gtcrn.model".as_ptr(),
@@ -944,18 +943,29 @@ mod abi_contract_tests {
             channels: 1,
             position: [0; 64],
         };
-        let mut rec = mic.to_vec();
-        let mut out = vec![0.0; mic.len()];
         let mut handle = std::mem::MaybeUninit::<Handle>::uninit();
-        // SAFETY: `handle` has room for a Handle, the buffers outlive the calls,
-        // and the handle is cleared once.
+        let h = handle.as_mut_ptr();
+        // SAFETY: `handle` has room for a Handle; the dict and the stream
+        // outlive the calls.
         unsafe {
-            let h = handle.as_mut_ptr();
             assert_eq!(
                 f_init(ptr::null(), h.cast(), ptr::null(), ptr::null(), 0),
                 0
             );
             assert_eq!(m_init(h.cast(), &dict, &stream), 0);
+        }
+        let result = host(h.cast());
+        // SAFETY: the handle is initialized and cleared once, here.
+        unsafe { h_clear(h.cast()) };
+        result
+    }
+
+    /// Run the signals through the C ABI in host blocks of `block` samples,
+    /// writing the output over the microphone buffer when `in_place`.
+    fn run_through_abi(mic: &[f32], far: &[f32], block: usize, in_place: bool) -> Vec<f32> {
+        let mut rec = mic.to_vec();
+        let mut out = vec![0.0; mic.len()];
+        with_engine(|object| {
             let mut offset = 0;
             while offset < mic.len() {
                 let n = block.min(mic.len() - offset);
@@ -966,15 +976,42 @@ mod abi_contract_tests {
                 } else {
                     out[offset..].as_mut_ptr()
                 }];
-                assert_eq!(
-                    m_run(h.cast(), r.as_ptr(), p.as_ptr(), o.as_mut_ptr(), n as u32),
-                    0
-                );
+                // SAFETY: the three spans hold `n` samples, and the output is
+                // the microphone span itself or a separate buffer.
+                let result =
+                    unsafe { m_run(object, r.as_ptr(), p.as_ptr(), o.as_mut_ptr(), n as u32) };
+                assert_eq!(result, 0);
                 offset += n;
             }
-            h_clear(h.cast());
-        }
+        });
         if in_place { rec } else { out }
+    }
+
+    #[test]
+    fn run_refuses_partial_overlap() {
+        const N: usize = 32;
+        let mut samples = [0.0f32; 2 * N];
+        let separate = [0.0f32; N];
+        let base = samples.as_mut_ptr();
+        let shifted = base.wrapping_add(1);
+        with_engine(|object| {
+            let run = |mic: *const f32, far: *const f32, output: *mut f32| {
+                let (rec, play, mut out) = ([mic], [far], [output]);
+                // SAFETY: every span holds `N` samples inside its array.
+                unsafe {
+                    m_run(
+                        object,
+                        rec.as_ptr(),
+                        play.as_ptr(),
+                        out.as_mut_ptr(),
+                        N as u32,
+                    )
+                }
+            };
+            assert_eq!(run(base, separate.as_ptr(), base), 0, "exact in place");
+            assert_eq!(run(base, separate.as_ptr(), shifted), -EINVAL, "microphone");
+            assert_eq!(run(separate.as_ptr(), base, shifted), -EINVAL, "far end");
+        });
     }
 
     #[test]
