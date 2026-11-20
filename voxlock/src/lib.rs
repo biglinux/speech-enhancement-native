@@ -11,6 +11,7 @@
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 
 mod bundle;
+pub mod diarize;
 mod enroll;
 mod ladspa;
 mod linear;
@@ -24,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use bundle::write_bundle;
-pub use enroll::Voice;
+pub use enroll::{EMBEDDING, MIN_EMBED, Voice};
 pub use separator::{MAX_FRAMES, Separator};
 
 pub const SAMPLE_RATE: usize = 16000;
@@ -62,19 +63,30 @@ pub struct Model {
 }
 
 impl Model {
+    /// The separator and the voice enrollment.
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::read(path, false)
+    }
+
+    /// As [`Model::load`], with the speaker embedding head for [`Model::embed`]:
+    /// 15 MB more, which the separator does not use.
+    pub fn load_with_embeddings(path: &Path) -> Result<Self, String> {
+        Self::read(path, true)
+    }
+
+    fn read(path: &Path, head: bool) -> Result<Self, String> {
         #[cfg(target_arch = "x86_64")]
         if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
             return Err("VoxLock needs a CPU with AVX2 and FMA".into());
         }
-        Self::from_tensors(&tensors::Tensors::read(path)?)
+        Self::from_tensors(&tensors::Tensors::read(path)?, head)
     }
 
-    fn from_tensors(t: &tensors::Tensors) -> Result<Self, String> {
+    fn from_tensors(t: &tensors::Tensors, head: bool) -> Result<Self, String> {
         let mut planner = RealFftPlanner::new();
         Ok(Self {
             sep: separator::Weights::load(t)?,
-            enroll: enroll::Weights::load(t)?,
+            enroll: enroll::Weights::load(t, head)?,
             fft: Fft {
                 forward: planner.plan_fft_forward(N_FFT),
                 inverse: planner.plan_fft_inverse(N_FFT),
@@ -103,6 +115,13 @@ impl Model {
             &loud_sample(sample, 30)[..VOICE_LEN]
         };
         Voice::enroll(&self.enroll, &self.fft, &self.hann, sample)
+    }
+
+    /// The speaker embedding of `audio`, 16 kHz mono of at least [`MIN_EMBED`]
+    /// samples, unit length: two voices' cosine similarity is the dot product.
+    /// Needs a model from [`Model::load_with_embeddings`].
+    pub fn embed(&self, audio: &[f32]) -> Result<[f32; EMBEDDING], String> {
+        enroll::embed(&self.enroll, &self.fft, audio)
     }
 }
 
@@ -203,7 +222,7 @@ mod tests {
 
     /// A model of deterministic weights the shape of the release checkpoint's.
     pub fn synthetic_model() -> Model {
-        Model::from_tensors(&tensors::Tensors::synthetic()).unwrap()
+        Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
     }
 
     /// A voiced tone with a slow envelope over a little noise.

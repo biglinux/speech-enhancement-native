@@ -202,6 +202,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyannote-segmentation"
+version = "0.1.0"
+dependencies = [
+ "ops",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -353,6 +360,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ops",
+ "pyannote-segmentation",
  "realfft",
  "serde_json",
  "silero-vad",

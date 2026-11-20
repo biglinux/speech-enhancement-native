@@ -1,7 +1,7 @@
 //! The engine's model file: the release checkpoint less what the engine does not
-//! read, the speaker encoder's embedding head, with every matrix of the separator
-//! stored as the int8 rows the engine quantizes it to. The engine loads either
-//! file to the same bits.
+//! read, with every matrix of the separator and of the speaker encoder's
+//! embedding head stored as the int8 rows the engine quantizes it to. The engine
+//! loads either file to the same bits.
 
 use crate::tensors::Tensors;
 use std::path::Path;
@@ -24,7 +24,10 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
         if unread(name) {
             continue;
         }
-        if name.starts_with("sep_model.") && dtype == "F32" && shape.len() >= 2 {
+        if (name.starts_with("sep_model.") || HEAD.contains(&name))
+            && dtype == "F32"
+            && shape.len() >= 2
+        {
             let m = t.int8(name, shape)?;
             let q: Vec<u8> = m.q.iter().map(|&v| v as u8).collect();
             let scale: Vec<u8> = m.scale.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -46,13 +49,17 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", out.display()))
 }
 
-/// Tensors no loader reads: batch-norm step counters and the speaker encoder
-/// after its fourth layer, whose output the engine takes.
+/// The embedding head's matrices, read as int8 rows.
+const HEAD: [&str; 4] = [
+    "spk_ft.context.encoder.spk_model.conv.weight",
+    "spk_ft.context.encoder.spk_model.pool.linear1.weight",
+    "spk_ft.context.encoder.spk_model.pool.linear2.weight",
+    "spk_ft.context.encoder.spk_model.linear.weight",
+];
+
+/// Tensors no loader reads: batch-norm step counters.
 fn unread(name: &str) -> bool {
     name.ends_with("num_batches_tracked")
-        || name
-            .strip_prefix("spk_ft.context.encoder.spk_model.")
-            .is_some_and(|rest| !rest.starts_with("layer"))
 }
 
 #[cfg(test)]
@@ -60,8 +67,8 @@ mod tests {
     use super::*;
     use crate::linear::Int8;
 
-    // Separator matrices become int8 rows with the engine's bits, the encoder's
-    // head goes, and everything else is copied.
+    // Separator and head matrices become int8 rows with the engine's bits, step
+    // counters go, and everything else is copied.
     #[test]
     fn stores_the_engines_rows() {
         let dir = std::env::temp_dir().join(format!("voxlock-bundle-{}", std::process::id()));
@@ -71,9 +78,11 @@ mod tests {
         let mut data = f32s(&w);
         data.extend(f32s(&[1.0, 2.0]));
         data.extend(f32s(&[3.0]));
+        data.extend(f32s(&[4.0, -8.0]));
         let header = r#"{"sep_model.a.weight":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},
-            "spk_ft.context.encoder.spk_model.pool.w":{"dtype":"F32","shape":[2],"data_offsets":[24,32]},
-            "spk_ft.b":{"dtype":"F32","shape":[1],"data_offsets":[32,36]}}"#;
+            "spk_ft.context.encoder.spk_model.bn.num_batches_tracked":{"dtype":"F32","shape":[2],"data_offsets":[24,32]},
+            "spk_ft.b":{"dtype":"F32","shape":[1],"data_offsets":[32,36]},
+            "spk_ft.context.encoder.spk_model.linear.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[36,44]}}"#;
         let mut file = (header.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(header.as_bytes());
         file.extend_from_slice(&data);
@@ -91,7 +100,9 @@ mod tests {
             [
                 "sep_model.a.weight.q",
                 "sep_model.a.weight.scale",
-                "spk_ft.b"
+                "spk_ft.b",
+                "spk_ft.context.encoder.spk_model.linear.weight.q",
+                "spk_ft.context.encoder.spk_model.linear.weight.scale",
             ]
         );
         let (got, want) = (

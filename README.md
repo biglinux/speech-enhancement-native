@@ -5,7 +5,7 @@ LADSPA and PipeWire plugins for BigLinux.
 
 The models come from their authors: DeepFilterNet3 (Schröter et al.), DPDFNet
 (Ceva), GTCRN-AEC (LocalVQE), Silero VAD (Silero Team), FireRedVAD
-(FireRedTeam) and VoxLock (Arbaz Siddiqui). This repository reimplements their inference path without ONNX Runtime, OpenVINO or PyTorch.
+(FireRedTeam), VoxLock (Arbaz Siddiqui) and pyannote's segmentation (CNRS). This repository reimplements their inference path without ONNX Runtime, OpenVINO or PyTorch.
 Recurrent weights are int8 with int16 activations (W8A16), and the kernels are
 chosen at runtime for the CPU: scalar, SSE4.1, AVX or AVX2+FMA. The int8 matrix
 products accumulate exactly in integers, so their result does not depend on the

@@ -102,6 +102,12 @@ y[i]    = (Σj q[i,j] · xq[j] - zero · Σj q[i,j]) · w scale[i] · x scale
 - int8 activations on the time LSTM inputs: −7 dB on the worst recording.
 - f32 weights for one group of layers: at most +1.5 dB mean, and no group fixes
   the worst recordings.
+- Vulkan compute: a call is about 240 dependent recurrent steps, and a step of
+  the LSTMs' size took 36 to 115 µs on a Radeon Vega 8 and a GTX 1660 Ti, so 6
+  frames a call run slower than on the CPU. Batching 128 frames, which only a
+  whole recording allows, would bring a 132 s call to about 20 s on the Vega and
+  6 s on the GTX against 17 s on 8 threads of the 5700U. For `voxlock-diarize`
+  only the speaker embeddings suit a GPU, under a third of its time.
 
 ## Engine
 
@@ -120,12 +126,12 @@ ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
     voxlock-isolate --model model.safetensors | ffmpeg -f f32le -ar 16000 -i - out.flac
 ```
 
-`voxlock-bundle CHECKPOINT OUT` writes the engine's own model file, 38 MB
-against the checkpoint's 109 MB (33 MB with xz): the separator's matrices as
-the int8 rows the engine quantizes them to, the rest in f32 as the engine reads
-it, and none of the speaker encoder's embedding head, which the engine does not
-use. Either file loads to the same output, bit for bit, with int16 and with
-uint8 band activations.
+`voxlock-bundle CHECKPOINT OUT` writes the engine's own model file, 42 MB
+against the checkpoint's 109 MB (36 MB with xz): the matrices of the separator
+and of the speaker encoder's embedding head as the int8 rows the engine
+quantizes them to, the rest in f32 as the engine reads it. Either file loads to
+the same output and the same embeddings, bit for bit, with int16 and with uint8
+band activations.
 
 The frames of one call share each weight load: every layer except the time
 LSTM's recurrence takes all bands of all frames as one batch
@@ -374,6 +380,75 @@ woke. In the stretches of 10 Krisp recordings where only another person speaks,
 DPDFNet then VoxLock leaves -80.7 dB of them on average with the gate, and -79.8
 without; the worst recording, whose distant voice stays below the level and
 Silero's threshold, leaves -71.6 dB against -87.2.
+
+## Speakers of a recording
+
+The speaker encoder is WeSpeaker's VoxCeleb ECAPA-TDNN, kept frozen while
+VoxLock trained, and the checkpoint holds its embedding head, which the
+separator does not use. `Model::embed` runs it, on a model from
+`Model::load_with_embeddings`, which adds the 15 MB the plugin and
+`voxlock-isolate` leave out: the three blocks' outputs joined
+and mixed, attentive statistics pooling with the global context, batch norm and
+the projection to 192, unit length. Against WeSpeaker's PyTorch model on 40
+segments of a meeting, 0.5 to 10 s long, the cosine is 1.000000 with f32 head
+weights and 0.9995 at least with the int8 rows both model files use, where two
+different segments score 0.36 at the median. One core of the i5 takes about 23
+ms per second of audio, two thirds of it in `ops::matmul_t`.
+
+VoxLock alone does not split a meeting where everyone talks at the same level.
+On AMI meeting ES2004a (17.5 min, two women and two men, 130 s of overlap), each
+speaker's track from the headsets' mix passes the other speaker of the same
+gender at 0 to -3 dB: the network isolates whoever is loudest and nearest, the
+caller of its training, and confuses voices of one gender. The same happens with
+the original package's f32 ONNX model, to the decimal.
+
+`voxlock-diarize` tells who speaks when among speakers whose voice samples it is
+given, and writes a track per speaker:
+
+```sh
+ffmpeg -i meeting.m4a -ar 16000 -ac 1 -f f32le - |
+    voxlock-diarize --model model.safetensors --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
+```
+
+It runs [pyannote's segmentation](pyannote-segmentation.md) over 10 s windows
+every 2.5 s, which tells how many speak in each 17 ms and when they overlap, and
+embeds each window's speakers' lone speech. The embeddings are clustered
+(centroid linkage, cosine 0.6); each known voice claims the cluster of 10 or more
+most like it, and every other such cluster stands for someone not enrolled. A
+window's speaker takes the known voice nearest its embedding, or no name when an
+unclaimed cluster is nearer, and each frame takes the mean speaker count of the
+windows covering it, as pyannote does. A track is the recording itself where
+its speaker talks alone, VoxLock's extraction, with 1 s of lead-in, where they
+talk over someone, and silence elsewhere; `turns.tsv` lists each turn. On two
+AMI test meetings, with 4 s of each speaker as their sample, on 8 threads of the
+5700U:
+
+| Meeting | Speakers | Missed | False alarm | Confusion | Diarization error | Time |
+|---|---|---|---|---|---|---|
+| ES2004a, Silero VAD and embeddings | 2 women, 2 men | 24.7% | 9.0% | 9.4% | 43.1% | |
+| ES2004a, `voxlock-diarize` | 2 women, 2 men | 14.6% | 3.9% | 3.9% | 22.4% | 71–75 s for 17.5 min |
+| IS1009a, `voxlock-diarize` | 4 women | 8.9% | 6.3% | 6.7% | 22.0% | 60 s for 14 min |
+
+On ES2004a the tracks keep their speaker at -0.1 to -0.7 dB and the others at
+-12.7 to -41.9 dB; 35% of the overlap is found as such, and 76% of what is
+marked as overlap is. On IS1009a the speaker who talks least, 72 s, leaks into
+two tracks at -3.6 and -5.6 dB and loses 3.9 dB of her own; the others stay at
+-9.8 to -67.3 dB. `voxlock-isolate` takes 139 s for one speaker of ES2004a.
+
+With only two of the four enrolled, the time each track wrongly holds while only
+the others talk stays at 5 to 27 s on ES2004a and 6 to 44 s on IS1009a, and on
+ES2004a the others stay at -11.0 to -36.2 dB in the two tracks. Naming each
+window by its nearest known voice alone gave FEE016's 159 windows to FEE013,
+whose voice is the nearest to hers (cosine 0.66 against 0.76 for FEE013's own),
+and her speech passed in that track at 0.0 dB.
+
+Live, only VoxLock fits. The segmentation needs 10 s windows and a
+bidirectional LSTM, and an embedding needs about 1.5 s of speech: over 1.5 s
+windows of VoxLock's output, a threshold on the similarity to the enrolled voice
+that keeps 62% of the wearer's windows still keeps 16% of the others'. VoxLock
+keeps the voice of whoever is nearest the microphone; with each AMI wearer's
+own headset as the input, it lowers the others from -2.9, -10.0, -11.1 and -20.2
+dB under the wearer to -4.0, -13.7, -14.9 and -42.3 dB.
 
 ## Tools
 
