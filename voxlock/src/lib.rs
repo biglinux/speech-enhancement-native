@@ -225,6 +225,15 @@ mod tests {
         Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
     }
 
+    /// A new directory for test `name`'s files, private and created here, so
+    /// nothing else can have planted it.
+    pub fn private_dir(name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("voxlock-{name}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
     /// A voiced tone with a slow envelope over a little noise.
     pub fn synthetic_speech(len: usize) -> Vec<f32> {
         let mut seed = 0x1234_5679_u32;

@@ -903,7 +903,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 mod tests {
     use super::plugin_faults::{self, Plugin};
     use super::*;
-    use crate::tests::{synthetic_model, synthetic_speech};
+    use crate::tests::{private_dir, synthetic_model, synthetic_speech};
 
     const LATENCY_PORT: usize = 2;
     const FAULT_PORT: usize = 3;
@@ -1124,7 +1124,7 @@ mod tests {
     #[test]
     fn enrolls_from_speech_and_saves_it() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("voxlock-enroll-{}", std::process::id()));
+        let dir = private_dir("enroll");
         let path = dir.join("voxlock-native/voice.f32");
         let instance = Instance::new(
             Arc::new(synthetic_model()),
