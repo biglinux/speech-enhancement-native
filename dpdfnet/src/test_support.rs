@@ -1,7 +1,6 @@
 //! Synthetic fixtures for kernel tests, not trained models.
-use crate::weights::Bundle;
+use crate::weights::{Bundle, sha256_hex};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub(crate) struct Writer {
@@ -81,7 +80,7 @@ impl Writer {
     }
     pub(crate) fn finish(self) -> Arc<Bundle> {
         let m = json!({"schema":2,"architecture":"dpdfnet-48hr-v1",
-            "weight_bytes":self.bytes.len(), "weights_sha256":format!("{:x}",Sha256::digest(&self.bytes))});
+            "weight_bytes":self.bytes.len(), "weights_sha256":sha256_hex(&self.bytes)});
         Bundle::from_bytes(&serde_json::to_vec(&m).unwrap(), &self.bytes).unwrap()
     }
 }
