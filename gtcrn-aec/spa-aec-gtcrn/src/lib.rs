@@ -202,6 +202,7 @@ const FACTORY_NAME: &[u8] = b"audio.aec\0";
 // these strings through the installed C headers.
 const AEC_BLOCK: &[u8] = b"768/48000\0";
 const AEC_NAME: &[u8] = b"gtcrn\0";
+// Both from spa/param/audio/raw.h; spa-aec-abi-check.c asserts them against it.
 const SPA_AUDIO_FORMAT_F32P: u32 = 0x206;
 const SPA_AUDIO_CHANNEL_MONO: u32 = 2;
 const DEFAULT_MODEL: &str = "/usr/share/gtcrn-aec-native/localvqe-pi-aec-v1-49k-f32.gguf";
