@@ -18,7 +18,8 @@ use crate::{HOP, MAX_FRAMES, Model, SAMPLE_RATE, VOICE_LEN, Voice};
 use ops::resample::{Down3, LPF_DELAY, Up3};
 use plugin_guard::{Guarded, input_sample, no_unwind};
 use silero_vad::{CHUNK, Detector, Hysteresis, VoiceGate};
-use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, OsStr, OsString, c_char, c_int, c_ulong, c_void};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -704,23 +705,26 @@ impl Drop for Instance {
     }
 }
 
-fn model_path() -> PathBuf {
-    std::env::var_os("VOXLOCK_NATIVE_MODEL").map_or_else(
+/// The model file, given the value of `VOXLOCK_NATIVE_MODEL`.
+fn model_path(model: Option<OsString>) -> PathBuf {
+    model.map_or_else(
         || "/usr/share/voxlock-native/model.safetensors".into(),
-        Into::into,
+        PathBuf::from,
     )
 }
 
-/// `VOXLOCK_NATIVE_THREADS`, 1 to 32 threads as for whole recordings: for a
-/// converter, never live audio. Unset, the live two.
-fn threads() -> Result<Option<usize>, ()> {
-    std::env::var_os("VOXLOCK_NATIVE_THREADS").map_or(Ok(None), |v| {
-        v.to_str()
-            .and_then(|v| v.parse().ok())
-            .filter(|n| (1..=32).contains(n))
-            .map(Some)
-            .ok_or(())
-    })
+/// The value of `VOXLOCK_NATIVE_THREADS`, 1 to 32 threads as for whole
+/// recordings: for a converter, never live audio. Unset, the live two.
+fn threads(value: Option<&OsStr>) -> Result<Option<usize>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=32).contains(n))
+        .map(Some)
+        .ok_or_else(|| format!("VOXLOCK_NATIVE_THREADS must be 1 to 32, not {value:?}"))
 }
 
 /// Where the voice comes from.
@@ -731,18 +735,24 @@ enum VoiceSource {
     Heard(Keep),
 }
 
-fn voice_source() -> Result<VoiceSource, String> {
-    if let Some(path) = std::env::var_os("VOXLOCK_NATIVE_VOICE") {
+/// The voice, given the values of `VOXLOCK_NATIVE_VOICE`, `XDG_DATA_HOME` and
+/// `HOME`.
+fn voice_source(
+    voice: Option<OsString>,
+    data_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<VoiceSource, String> {
+    if let Some(path) = voice {
         return read_voice(Path::new(&path)).map(VoiceSource::File);
     }
-    let data = std::env::var_os("XDG_DATA_HOME")
+    let data_home = data_home
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")));
-    let Some(data) = data else {
+        .or_else(|| home.map(|h| Path::new(&h).join(".local/share")));
+    let Some(data_home) = data_home else {
         return Ok(VoiceSource::Heard(Keep::Nowhere));
     };
-    let path = data.join("voxlock-native/voice.f32");
+    let path = data_home.join("voxlock-native/voice.f32");
     match std::fs::metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(VoiceSource::Heard(Keep::File(path)))
@@ -754,7 +764,6 @@ fn voice_source() -> Result<VoiceSource, String> {
 /// Replaces `path` with `sample`, readable by its owner only: a recording of a
 /// voice.
 fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
-    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     static SAVES: AtomicU32 = AtomicU32::new(0);
     if let Some(dir) = path.parent() {
@@ -783,15 +792,18 @@ fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut c_void {
-    if rate != 48000 {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the host passes one of this library's static descriptors, whose
-    // label is a static C string.
-    let label = unsafe { desc.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
-    plugin_guard::instantiate(label, || {
-        let path = model_path();
+impl Instance {
+    /// The instance a host asks for at `rate`, `media` for `voxlock_native_media`,
+    /// with the settings `env` reads from the environment, or why there is none.
+    fn open(
+        media: bool,
+        rate: c_ulong,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, String> {
+        if rate != 48000 {
+            return Err(format!("the plugin runs at 48000 Hz, not {rate}"));
+        }
+        let path = model_path(env("VOXLOCK_NATIVE_MODEL"));
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         let cached = cache
             .as_ref()
@@ -800,29 +812,54 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         let model = match cached {
             Some(m) => m,
             None => {
-                let m = Arc::new(Model::load(&path).ok()?);
+                let m = Arc::new(Model::load(&path)?);
                 *cache = Some((path, Arc::downgrade(&m)));
                 m
             }
         };
         drop(cache);
-        let threads = threads().ok()?;
-        let source = if std::ptr::eq(desc, &MEDIA_DESC) {
+        let threads = threads(env("VOXLOCK_NATIVE_THREADS").as_deref())?;
+        let source = if media {
             let learned = LEARNED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            Ok(learned.map_or(VoiceSource::Heard(Keep::Process), VoiceSource::File))
+            learned.map_or(VoiceSource::Heard(Keep::Process), VoiceSource::File)
         } else {
-            voice_source()
+            voice_source(
+                env("VOXLOCK_NATIVE_VOICE"),
+                env("XDG_DATA_HOME"),
+                env("HOME"),
+            )?
         };
-        match source.ok()? {
+        Ok(match source {
             VoiceSource::File(sample) => {
-                let voice = model.enroll(&sample).ok()?;
-                Some(Instance::new(model, Some(voice), Keep::Nowhere, threads))
+                let voice = model.enroll(&sample)?;
+                Self::new(model, Some(voice), Keep::Nowhere, threads)
             }
-            VoiceSource::Heard(keep) => Some(Instance::new(model, None, keep, threads)),
-        }
+            VoiceSource::Heard(keep) => Self::new(model, None, keep, threads),
+        })
+    }
+}
+
+unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut c_void {
+    // SAFETY: the host passes one of this library's static descriptors, whose
+    // label is a static C string.
+    let label = unsafe { desc.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
+    plugin_guard::instantiate(label, || {
+        let media = std::ptr::eq(desc, &MEDIA_DESC);
+        let refused = match Instance::open(media, rate, |key| std::env::var_os(key)) {
+            Ok(instance) => return Some(instance),
+            Err(reason) => reason,
+        };
+        // The reason quotes paths and tensor names from outside, whose control
+        // characters must neither reach a terminal nor start a line of their own.
+        let line: String = refused
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        let _ = writeln!(std::io::stderr(), "{}: {line}", label.to_string_lossy());
+        None
     })
 }
 
@@ -1185,11 +1222,99 @@ mod tests {
         assert_eq!((saved.len(), mode & 0o777), (VOICE_LEN, 0o600));
     }
 
+    // A host that gets no instance finds the reason on stderr, once and on one
+    // line, whatever the model's path holds. The child is this test, alone, with
+    // the environment a host would have.
+    #[test]
+    fn instantiate_reports_refusal_once() {
+        const CHILD: &str = "VOXLOCK_TEST_REFUSAL";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: a static descriptor, as a host passes it.
+            assert!(unsafe { instantiate(&DESC, 48000) }.is_null());
+            return;
+        }
+        let test = concat!(module_path!(), "::instantiate_reports_refusal_once");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.split_once("::").unwrap().1, "--exact"])
+            .env(CHILD, "1")
+            .env(
+                "VOXLOCK_NATIVE_MODEL",
+                "/nonexistent/vox\u{1b}[2Jlock\nvoxlock_native: forged",
+            )
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("voxlock_native"))
+            .collect();
+        let [line] = lines[..] else {
+            panic!("{stderr:?}");
+        };
+        assert!(line.starts_with("voxlock_native: "), "{line:?}");
+        assert!(line.contains("/nonexistent/vox") && !line.contains('\u{1b}'));
+    }
+
+    // Each refusal names the setting or the file at fault. The cache holds the
+    // model, as it does for a second instance, so its file is never read.
+    #[test]
+    fn refusals_name_their_cause() {
+        if skipped() {
+            return;
+        }
+        let model = Arc::new(synthetic_model());
+        *CACHE.lock().unwrap() = Some(("/voxlock-test/model".into(), Arc::downgrade(&model)));
+        let dir = private_dir("refusals");
+        let [speech, silent, missing] =
+            ["speech.f32", "silent.f32", "missing.f32"].map(|f| dir.join(f));
+        save_voice(&speech, &synthetic_speech(VOICE_LEN)).unwrap();
+        save_voice(&silent, &[0.0; VOICE_LEN]).unwrap();
+        let open = |rate, settings: &[(&str, &OsStr)]| {
+            let env = |key: &str| {
+                let cached = ("VOXLOCK_NATIVE_MODEL", OsStr::new("/voxlock-test/model"));
+                let mut all = settings.iter().chain([&cached]);
+                all.find(|(k, _)| *k == key).map(|(_, v)| v.into())
+            };
+            Instance::open(false, rate, env).map(drop)
+        };
+        assert_eq!(
+            open(48000, &[("VOXLOCK_NATIVE_VOICE", speech.as_os_str())]),
+            Ok(())
+        );
+        for (rate, settings, fact) in [
+            (44100, vec![], "44100"),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_MODEL", OsStr::new("/voxlock-test/none"))],
+                "/voxlock-test/none",
+            ),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_THREADS", OsStr::new("0"))],
+                "VOXLOCK_NATIVE_THREADS",
+            ),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_VOICE", missing.as_os_str())],
+                "missing.f32",
+            ),
+            (
+                48000,
+                vec![("VOXLOCK_NATIVE_VOICE", silent.as_os_str())],
+                "silent",
+            ),
+        ] {
+            let reason = open(rate, &settings).unwrap_err();
+            assert!(reason.contains(fact), "{reason}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // A voice file is read no further than its limit: whoever writes an endless
     // one into a FIFO is cut off there, and the file refused.
     #[test]
     fn voice_read_stops_at_limit() {
-        use std::io::Write;
         let dir = private_dir("voice-limit");
         let fifo = dir.join("voice.f32");
         let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
