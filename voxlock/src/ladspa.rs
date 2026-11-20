@@ -771,15 +771,10 @@ fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
 }
 
 fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (samples, rest) = bytes.as_chunks::<4>();
-    if !rest.is_empty() || samples.len() > VOICE_LIMIT {
-        return Err(format!(
-            "{}: not whole f32 samples, or longer than 30 s",
-            path.display()
-        ));
-    }
-    Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| crate::read_f32le(file, VOICE_LIMIT))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut c_void {
@@ -1159,6 +1154,36 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((saved.len(), mode & 0o777), (VOICE_LEN, 0o600));
+    }
+
+    // A voice file is read no further than its limit: whoever writes an endless
+    // one into a FIFO is cut off there, and the file refused.
+    #[test]
+    fn voice_read_stops_at_limit() {
+        use std::io::Write;
+        let dir = private_dir("voice-limit");
+        let fifo = dir.join("voice.f32");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let limit = 4 * VOICE_LIMIT;
+        let writer = std::thread::spawn({
+            let fifo = fifo.clone();
+            move || {
+                let mut file = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+                let chunk = [0u8; 1 << 16];
+                let chunks = (0..4 * limit / chunk.len())
+                    .take_while(|_| file.write_all(&chunk).is_ok())
+                    .count();
+                chunks * chunk.len()
+            }
+        });
+        let refused = read_voice(&fifo);
+        let written = writer.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.is_err());
+        // Past the limit the writer only filled the pipe, 64 KiB unless raised.
+        assert!(written <= limit + (1 << 20), "{written} bytes written");
     }
 
     // The media plugin keeps the voice it learned for the next instance in the

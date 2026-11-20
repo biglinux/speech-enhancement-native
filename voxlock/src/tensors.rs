@@ -26,17 +26,12 @@ pub struct Tensors {
 
 impl Tensors {
     pub fn read(path: &Path) -> Result<Self, String> {
-        let len = std::fs::metadata(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .len();
-        if len > FILE_LIMIT {
-            return Err(format!(
-                "{}: {len} bytes is too large for a VoxLock model",
-                path.display()
-            ));
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))
+        let failed = |e: String| format!("{}: {e}", path.display());
+        let bytes = std::fs::File::open(path)
+            .and_then(|file| crate::read_within(file, FILE_LIMIT))
+            .map_err(|e| failed(e.to_string()))?
+            .ok_or_else(|| failed(format!("more than {FILE_LIMIT} bytes, not a VoxLock model")))?;
+        Self::parse(bytes).map_err(failed)
     }
 
     fn parse(mut bytes: Vec<u8>) -> Result<Self, String> {

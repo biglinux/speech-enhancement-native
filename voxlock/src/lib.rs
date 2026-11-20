@@ -21,6 +21,7 @@ mod stream;
 mod tensors;
 
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -149,6 +150,37 @@ pub fn loud_sample(audio: &[f32], within: usize) -> &[f32] {
     &seg[best.1 * step..best.1 * step + VOICE_LEN]
 }
 
+/// All of `reader`, or `None` once it gives more than `limit` bytes: it is read
+/// one byte past the limit and no further.
+pub(crate) fn read_within(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// 16 kHz audio from `reader`, raw f32 little-endian samples up to its end, of
+/// which it reads no more than `limit` samples and a byte.
+///
+/// # Errors
+/// A failed read; more than `limit` samples; an end inside a sample. Each has a
+/// message of its own.
+pub fn read_f32le(reader: impl Read, limit: usize) -> Result<Vec<f32>, String> {
+    let read = read_within(reader, (limit as u64).saturating_mul(4)).map_err(|e| e.to_string())?;
+    let Some(bytes) = read else {
+        return Err(format!(
+            "longer than {} s ({limit} samples)",
+            limit as f64 / SAMPLE_RATE as f64
+        ));
+    };
+    let (samples, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err("not whole f32 samples".into());
+    }
+    Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
 /// `x` with [`PAD`] samples reflected at both ends; needs more than `PAD` samples.
 fn reflect_pad(x: &[f32]) -> Vec<f32> {
     let n = x.len();
@@ -223,6 +255,28 @@ mod tests {
     /// A model of deterministic weights the shape of the release checkpoint's.
     pub fn synthetic_model() -> Model {
         Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
+    }
+
+    #[test]
+    fn bounded_read_stops_past_limit() {
+        let mut source: &[u8] = &[7; 100];
+        assert_eq!(read_within(&mut source, 10).unwrap(), None);
+        assert_eq!(source.len(), 89);
+        assert_eq!(read_within(&[7u8; 10][..], 10).unwrap(), Some(vec![7; 10]));
+    }
+
+    #[test]
+    fn f32le_refusals_name_their_cause() {
+        let bytes: Vec<u8> = [1.5f32, -2.0, 0.25]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(read_f32le(&bytes[..], 3).unwrap(), [1.5, -2.0, 0.25]);
+        assert_eq!(read_f32le(&bytes[..0], 3).unwrap(), [0.0f32; 0]);
+        let long = read_f32le(&bytes[..], 2).unwrap_err();
+        let cut = read_f32le(&bytes[..7], 3).unwrap_err();
+        assert!(long.contains("longer") && !long.contains("whole"), "{long}");
+        assert!(cut.contains("whole") && !cut.contains("longer"), "{cut}");
     }
 
     /// A new directory for test `name`'s files, private and created here, so
