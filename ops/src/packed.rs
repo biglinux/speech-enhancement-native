@@ -2,7 +2,8 @@
 //! `[rows/8, cols/2, lane, pair member]` (see `pack_format::pack_matrix`). AVX2
 //! keeps 64 output accumulators per tile, SSE 32. The integer sums are exact, so
 //! every tier gives the scalar product's bits.
-use crate::simd_tier;
+#[cfg(target_arch = "x86_64")]
+use crate::simd_levels;
 
 /// `y[r] = (Σj w[r,j] · q[j]) · s[r] · sx` over a pair-packed `rows × cols`
 /// matrix: `rows` a multiple of 8, `cols` even and at most 1024.
@@ -20,21 +21,19 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
             .fold(0u64, |a, &x| a.saturating_add(i64::from(x).unsigned_abs()))
             <= i32::MAX as u64 / 128
     {
-        if !cfg!(feature = "force-sse41")
-            && !cfg!(feature = "force-avx1")
-            && std::is_x86_feature_detected!("avx2")
-        {
-            // SAFETY: AVX2 was just detected; the asserts above give the shapes.
+        let levels = simd_levels();
+        if levels.avx2 {
+            // SAFETY: `simd_levels` found AVX2; the asserts above give the shapes.
             unsafe { avx2_one(y, w, s, q, sx, rows, cols) };
             return;
         }
-        if std::is_x86_feature_detected!("sse4.1") {
-            if simd_tier() >= 2 {
-                // SAFETY: SSE4.1 was just detected and tier 2 means AVX; the asserts
-                // above give the shapes.
+        if levels.sse41 {
+            if levels.avx {
+                // SAFETY: `simd_levels` found SSE4.1 and AVX; the asserts above give the
+                // shapes.
                 unsafe { vex_one(y, w, s, q, sx, rows, cols) };
             } else {
-                // SAFETY: SSE4.1 was just detected; the asserts above give the shapes.
+                // SAFETY: `simd_levels` found SSE4.1; the asserts above give the shapes.
                 unsafe { sse_one(y, w, s, q, sx, rows, cols) };
             }
             return;
@@ -43,10 +42,11 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
     scalar(y, w, s, q, sx, rows, cols);
 }
 
-/// [`matvec`] over `sx.len()` vectors: vector `n` is `q[n·qs..][..cols]` and
-/// its `rows` outputs go to `y[n·ys..]`, scaled by `sx[n]`. Each vector gives
-/// [`matvec`]'s bits. The AVX2 and AVX-VNNI tiles share each weight load among
-/// 4 or 6 vectors and each activation load among 16 rows.
+/// `y[n·ys + r] = (Σj w[r,j] · q[n·qs + j]) · s[r] · sx[n]` for each of the
+/// `sx.len()` vectors, over a pair-packed `rows × cols` matrix: `rows` a multiple
+/// of 8, `cols` even and at most 1024. Every tier gives the scalar product's bits.
+/// The AVX2 and AVX-VNNI tiles share each weight load among 4 or 6 vectors and
+/// each activation load among 16 rows.
 pub fn matmul(
     y: &mut [f32],
     ys: usize,
@@ -68,9 +68,7 @@ pub fn matmul(
     }
     assert!(y.len() >= (n - 1) * ys + rows && q.len() >= (n - 1) * qs + cols);
     #[cfg(target_arch = "x86_64")]
-    if !cfg!(feature = "force-sse41")
-        && !cfg!(feature = "force-avx1")
-        && std::is_x86_feature_detected!("avx2")
+    if simd_levels().avx2
         && (cols <= 511
             || (0..n).all(|v| {
                 q[v * qs..v * qs + cols]
@@ -79,12 +77,12 @@ pub fn matmul(
                     <= i32::MAX as u64 / 128
             }))
     {
-        if std::is_x86_feature_detected!("avxvnni") {
-            // SAFETY: AVX2 and AVX-VNNI were just detected; the asserts above give
-            // the shapes.
+        if simd_levels().avx_vnni {
+            // SAFETY: `simd_levels` found AVX2 and AVX-VNNI; the asserts above give the
+            // shapes.
             unsafe { vnni_many(y, ys, w, s, q, qs, sx, rows, cols) };
         } else {
-            // SAFETY: AVX2 was just detected; the asserts above give the shapes.
+            // SAFETY: `simd_levels` found AVX2; the asserts above give the shapes.
             unsafe { avx2_many(y, ys, w, s, q, qs, sx, rows, cols) };
         }
         return;
@@ -761,6 +759,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Extreme weights against extreme activations sum to 2^32 over 1024 columns,
+    // which wraps an i32 accumulator to 0; the batch's other vector stays in range.
+    #[test]
+    fn sum_past_i32_stays_exact() {
+        let (rows, cols) = (16, 1024);
+        let w = vec![i8::MIN; rows * cols];
+        let s: Vec<f32> = (0..rows).map(|i| 0.001 * (i % 9 + 1) as f32).collect();
+        let mut q = vec![1i16; 2 * cols];
+        q[cols..].fill(i16::MIN);
+        let sx = [0.004, 0.005];
+        let want: Vec<u32> = [-131_072.0f32, 4_294_967_296.0]
+            .iter()
+            .zip(sx)
+            .flat_map(|(&sum, sx)| s.iter().map(move |&s| ((sum * s) * sx).to_bits()))
+            .collect();
+        let bits = |y: &[f32]| y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let mut y = vec![0.0; 2 * rows];
+        matmul(&mut y, rows, &w, &s, &q, cols, &sx, rows, cols);
+        assert_eq!(bits(&y), want, "batch");
+        matvec(&mut y, &w, &s, &q[cols..], sx[1], rows, cols);
+        assert_eq!(bits(&y[..rows]), want[rows..], "one vector");
     }
 
     // The dispatch only runs the host's tier, so call every kernel the host supports.

@@ -477,8 +477,8 @@ mod tests {
         // A host that applies the hints and one that leaves the controls
         // unconnected must run the same settings.
         let h = instantiate(&DESCRIPTOR, 48_000);
-        // SAFETY: `h` is the Instance instantiate() just leaked.
-        let inst = unsafe { &*h.cast::<Instance>() };
+        // SAFETY: `h` is the live handle instantiate() just returned.
+        let inst = unsafe { instance(h) }.unwrap().plugin();
         for (port, value) in [(CEILING, inst.last_ceiling), (RELEASE, inst.last_release)] {
             let hint = &PORT_HINTS[port as usize];
             // LADSPA_HINT_DEFAULT_MASK.
@@ -487,6 +487,50 @@ mod tests {
         }
         // SAFETY: `h` came from instantiate() and is reclaimed once.
         unsafe { cleanup(h) };
+    }
+
+    /// Two 20 ms blocks through the C ABI, the controls at -12 dB and 50 ms for
+    /// the first and at `second` for the second.
+    fn two_blocks(second: [f32; 2]) -> Vec<f32> {
+        const BLOCK: usize = 960;
+        // Bursts over the ceiling with quiet stretches between them, so the ceiling
+        // and the release both shape the output.
+        let mut input: Vec<f32> = (0..2 * BLOCK)
+            .map(|i| (i as f32 * 0.3).sin() * if i % 480 < 48 { 2.0 } else { 0.1 })
+            .collect();
+        let mut output = vec![0.0f32; input.len()];
+        let mut settings = [-12.0f32, 0.05];
+        // The host's pointers, taken once: a new borrow of a buffer would
+        // invalidate the one the instance holds.
+        let (audio_in, audio_out) = (input.as_mut_ptr(), output.as_mut_ptr());
+        let controls = settings.as_mut_ptr();
+        let h = instantiate(&DESCRIPTOR, 48_000);
+        // SAFETY: `h` lives until cleanup(); each audio port holds a block and each
+        // control port one value for every run.
+        unsafe {
+            connect_port(h, CEILING, controls);
+            connect_port(h, RELEASE, controls.add(1));
+            connect_port(h, IN, audio_in);
+            connect_port(h, OUT, audio_out);
+            run(h, BLOCK as c_ulong);
+            controls.cast::<[f32; 2]>().write(second);
+            connect_port(h, IN, audio_in.add(BLOCK));
+            connect_port(h, OUT, audio_out.add(BLOCK));
+            run(h, BLOCK as c_ulong);
+            cleanup(h);
+        }
+        output
+    }
+
+    #[test]
+    fn non_finite_controls_keep_last_setting() {
+        let unchanged = two_blocks([-12.0, 0.05]);
+        assert_ne!(unchanged, two_blocks([-6.0, 0.05]), "ceiling has no effect");
+        assert_ne!(unchanged, two_blocks([-12.0, 0.5]), "release has no effect");
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(two_blocks([value, 0.05]), unchanged, "ceiling {value}");
+            assert_eq!(two_blocks([-12.0, value]), unchanged, "release {value}");
+        }
     }
 
     #[test]
