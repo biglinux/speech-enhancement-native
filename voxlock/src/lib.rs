@@ -265,6 +265,11 @@ mod tests {
         Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
     }
 
+    /// As [`synthetic_model`], with the embedding head.
+    pub fn synthetic_embedder() -> Model {
+        Model::from_tensors(&tensors::Tensors::synthetic(), true).unwrap()
+    }
+
     /// Whether the calling test must return at once, this CPU being unable to run
     /// the engine: it says so on stderr, past the harness's capture.
     pub fn skipped() -> bool {
@@ -276,6 +281,123 @@ mod tests {
         let name = test.name().unwrap_or("a test");
         let _ = writeln!(std::io::stderr(), "skipped {name}: {why}");
         true
+    }
+
+    /// A new directory for test `name`'s files, private and created here, so
+    /// nothing else can have planted it.
+    pub fn private_dir(name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("voxlock-{name}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    /// A voiced tone with a slow envelope over a little noise.
+    pub fn synthetic_speech(len: usize) -> Vec<f32> {
+        let mut seed = 0x1234_5679_u32;
+        (0..len)
+            .map(|n| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = n as f32 / SAMPLE_RATE as f32;
+                let tau = std::f32::consts::TAU;
+                let voiced = (tau * 150.0 * t).sin() + 0.5 * (tau * 450.0 * t).sin();
+                0.2 * voiced * (0.6 + 0.4 * (tau * 3.0 * t).sin())
+                    + 0.01 * ((seed >> 8) as f32 / 16_777_216.0 - 0.5)
+            })
+            .collect()
+    }
+
+    /// The test recording: 3 s of someone talking without a pause, at 48 kHz.
+    pub fn recorded_speech() -> Vec<f32> {
+        let pcm = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/continuous-speech.pcm"
+        ));
+        let samples = pcm.as_chunks::<2>().0.iter();
+        samples
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect()
+    }
+
+    // `isolate` gives the inverse of the centred STFT: each frame of the call
+    // behind its reflected edges, overlap-added and divided by the windows' sum,
+    // whatever the batches and the threads the frames ran in.
+    #[test]
+    fn isolate_overlap_adds_every_frame() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
+        for len in [PAD + 1, 5000] {
+            let audio = synthetic_speech(len);
+            let mut padded: Vec<f32> = (1..=PAD).rev().map(|i| audio[i]).collect();
+            padded.extend_from_slice(&audio);
+            padded.extend((len - 1 - PAD..len - 1).rev().map(|i| audio[i]));
+            let mut sep = Separator::new(&model);
+            let (mut sum, mut env) = (vec![0.0f32; padded.len()], vec![0.0f32; padded.len()]);
+            let mut frame = vec![0.0; N_FFT];
+            for at in (0..=padded.len() - N_FFT).step_by(HOP) {
+                sep.frames(&model, &voice, &padded[at..at + N_FFT], &mut frame);
+                for n in 0..N_FFT {
+                    sum[at + n] += frame[n];
+                    env[at + n] += model.hann[n] * model.hann[n];
+                }
+            }
+            let want: Vec<f32> = (PAD..PAD + len).map(|i| sum[i] / env[i] * GAIN).collect();
+            for threads in [1, 3] {
+                let got = isolate(&model, &voice, &audio, threads).unwrap();
+                assert_eq!(got, want, "{len} samples on {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn isolate_refuses_unusable_calls() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
+        let mut call = synthetic_speech(1000);
+        assert!(isolate(&model, &voice, &call[..PAD], 1).is_err());
+        for hole in [f32::NAN, f32::NEG_INFINITY] {
+            call[500] = hole;
+            assert!(isolate(&model, &voice, &call, 1).is_err(), "{hole}");
+        }
+    }
+
+    // An embedding has unit length, down to the two frames a deviation needs, and
+    // ignores the level: the filterbank removes each band's mean over the audio.
+    #[test]
+    fn embedding_is_unit_at_any_level() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let speech = synthetic_speech(SAMPLE_RATE);
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let whole = model.embed(&speech).unwrap();
+        let shortest = model.embed(&speech[..MIN_EMBED]).unwrap();
+        for e in [&whole, &shortest] {
+            assert!((dot(e, e) - 1.0).abs() < 1e-5, "{}", dot(e, e));
+        }
+        let quiet: Vec<f32> = speech.iter().map(|v| v * 0.25).collect();
+        let same = dot(&whole, &model.embed(&quiet).unwrap());
+        assert!(same > 0.999, "{same}");
+    }
+
+    #[test]
+    fn embed_refuses_what_it_cannot_embed() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let mut speech = synthetic_speech(SAMPLE_RATE);
+        assert!(synthetic_model().embed(&speech).is_err(), "no head");
+        assert!(model.embed(&speech[..MIN_EMBED - 1]).is_err(), "too short");
+        speech[100] = f32::NAN;
+        assert!(model.embed(&speech).is_err(), "NaN");
     }
 
     // A model is built exactly where the CPU can run it, whichever CPU this is.
@@ -328,29 +450,5 @@ mod tests {
         let cut = read_f32le(&bytes[..7], 3).unwrap_err();
         assert!(long.contains("longer") && !long.contains("whole"), "{long}");
         assert!(cut.contains("whole") && !cut.contains("longer"), "{cut}");
-    }
-
-    /// A new directory for test `name`'s files, private and created here, so
-    /// nothing else can have planted it.
-    pub fn private_dir(name: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::DirBuilderExt;
-        let dir = std::env::temp_dir().join(format!("voxlock-{name}-{}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        dir
-    }
-
-    /// A voiced tone with a slow envelope over a little noise.
-    pub fn synthetic_speech(len: usize) -> Vec<f32> {
-        let mut seed = 0x1234_5679_u32;
-        (0..len)
-            .map(|n| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let t = n as f32 / SAMPLE_RATE as f32;
-                let tau = std::f32::consts::TAU;
-                let voiced = (tau * 150.0 * t).sin() + 0.5 * (tau * 450.0 * t).sin();
-                0.2 * voiced * (0.6 + 0.4 * (tau * 3.0 * t).sin())
-                    + 0.01 * ((seed >> 8) as f32 / 16_777_216.0 - 0.5)
-            })
-            .collect()
     }
 }

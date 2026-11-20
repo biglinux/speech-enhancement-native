@@ -1053,17 +1053,7 @@ mod tests {
 
     /// The test speech, 48 kHz, repeated `times`.
     fn speech(times: usize) -> Vec<f32> {
-        let pcm = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../testdata/continuous-speech.pcm"
-        ));
-        let one: Vec<f32> = pcm
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
-            .collect();
-        one.repeat(times)
+        crate::tests::recorded_speech().repeat(times)
     }
 
     // Without a voice the output is the full-band input, `LATENCY` samples late.
@@ -1308,6 +1298,66 @@ mod tests {
             let reason = open(rate, &settings).unwrap_err();
             assert!(reason.contains(fact), "{reason}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn threads_take_1_to_32() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(threads(None), Ok(None));
+        for (value, count) in [("1", 1), ("8", 8), ("32", 32)] {
+            assert_eq!(threads(Some(OsStr::new(value))), Ok(Some(count)));
+        }
+        for value in [&b""[..], b"0", b"33", b"-1", b"two", b" 2", b"2\xff"] {
+            let value = OsStr::from_bytes(value);
+            assert!(threads(Some(value)).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn model_is_packaged_unless_set() {
+        use std::os::unix::ffi::OsStrExt;
+        let packaged = Path::new("/usr/share/voxlock-native/model.safetensors");
+        assert_eq!(model_path(None), packaged);
+        let named = OsStr::from_bytes(b"/models/vox\xfflock");
+        assert_eq!(model_path(Some(named.into())), Path::new(named));
+    }
+
+    // The voice is the file `VOXLOCK_NATIVE_VOICE` names; else the one under the
+    // data home; else the first speech heard, saved there. A file that is there
+    // and cannot be read is an error, never a reason to enroll over it.
+    #[test]
+    fn voice_source_follows_its_settings() {
+        let dir = private_dir("voice-source");
+        let set = |path: &Path| Some(path.as_os_str().to_owned());
+        let (named, home) = (dir.join("named.f32"), dir.join("home"));
+        let saved = dir.join("voxlock-native/voice.f32");
+        save_voice(&named, &[0.5; 4]).unwrap();
+        assert!(matches!(
+            voice_source(set(&named), set(&dir), set(&home)),
+            Ok(VoiceSource::File(sample)) if sample == [0.5; 4]
+        ));
+        assert!(voice_source(set(&dir.join("none.f32")), set(&dir), None).is_err());
+        assert!(matches!(
+            voice_source(None, set(&dir), set(&home)),
+            Ok(VoiceSource::Heard(Keep::File(path))) if path == saved
+        ));
+        assert!(matches!(
+            voice_source(None, Some("relative".into()), set(&home)),
+            Ok(VoiceSource::Heard(Keep::File(path)))
+                if path == home.join(".local/share/voxlock-native/voice.f32")
+        ));
+        assert!(matches!(
+            voice_source(None, None, None),
+            Ok(VoiceSource::Heard(Keep::Nowhere))
+        ));
+        save_voice(&saved, &[0.25; 8]).unwrap();
+        assert!(matches!(
+            voice_source(None, set(&dir), None),
+            Ok(VoiceSource::File(sample)) if sample == [0.25; 8]
+        ));
+        std::fs::write(&saved, [0; 7]).unwrap();
+        assert!(voice_source(None, set(&dir), None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

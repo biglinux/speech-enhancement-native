@@ -344,6 +344,7 @@ fn smooth(g: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{skipped, synthetic_embedder, synthetic_speech};
 
     /// `n` unit vectors scattered around axis `axis`, deterministically.
     fn around(axis: usize, n: usize, seed: u32) -> Vec<Embedding> {
@@ -360,6 +361,81 @@ mod tests {
                 v.map(|x| x / norm)
             })
             .collect()
+    }
+
+    /// `seconds` of silence, the test speech at 16 kHz, and that silence again.
+    fn speech_between_silences(seconds: usize) -> Vec<f32> {
+        let high = crate::tests::recorded_speech();
+        let mut audio = vec![0.0; seconds * crate::SAMPLE_RATE];
+        let mut speech = Vec::new();
+        ops::resample::Down3::new(high.len()).process(&high, &mut speech);
+        audio.extend_from_slice(&speech);
+        audio.resize(audio.len() + seconds * crate::SAMPLE_RATE, 0.0);
+        audio
+    }
+
+    // A recording shorter than a window, with one enrolled speaker who talks
+    // between silences: the track is the recording where they talk and silence
+    // elsewhere, past the fade at each change.
+    #[test]
+    fn lone_speaker_keeps_the_recording() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let sample = synthetic_speech(crate::VOICE_LEN);
+        let voice = model.enroll(&sample).unwrap();
+        let audio = speech_between_silences(1);
+        let found = diarize(&model, &[voice], &[&sample], &audio, 2).unwrap();
+        let (talks, track) = (&found.talks[0], &found.tracks[0]);
+        assert_eq!(
+            (
+                found.talks.len(),
+                talks.len(),
+                found.tracks.len(),
+                track.len()
+            ),
+            (1, audio.len().div_ceil(FRAME), 1, audio.len())
+        );
+        let second = crate::SAMPLE_RATE / FRAME;
+        let spoken = talks[second..talks.len() - second].iter().filter(|&&t| t);
+        assert!(spoken.count() > 2 * second, "{talks:?}");
+        assert!(!talks[..second / 2].contains(&true), "{talks:?}");
+        for (i, (&kept, &heard)) in track.iter().zip(&audio).enumerate() {
+            let around = i.saturating_sub(FADE) / FRAME..=((i + FADE) / FRAME).min(talks.len() - 1);
+            if talks[around.clone()].iter().all(|&t| t) {
+                assert_eq!(kept, heard, "sample {i}, talking");
+            } else if !talks[around].contains(&true) {
+                assert_eq!(kept, 0.0, "sample {i}, silent");
+            }
+        }
+    }
+
+    // Nobody talks in silence: no frame is anyone's, and every track is silent.
+    #[test]
+    fn silence_has_no_speaker() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let sample = synthetic_speech(crate::VOICE_LEN);
+        let voices = [
+            model.enroll(&sample).unwrap(),
+            model.enroll(&sample).unwrap(),
+        ];
+        let audio = vec![0.0; 12 * crate::SAMPLE_RATE + 100];
+        let found = diarize(&model, &voices, &[&sample, &sample], &audio, 2).unwrap();
+        assert_eq!(
+            found.talks,
+            [
+                vec![false; audio.len().div_ceil(FRAME)],
+                vec![false; audio.len().div_ceil(FRAME)]
+            ]
+        );
+        assert_eq!(
+            found.tracks,
+            [vec![0.0; audio.len()], vec![0.0; audio.len()]]
+        );
     }
 
     // A speaker nobody enrolled keeps no name, even beside the enrolled ones.
