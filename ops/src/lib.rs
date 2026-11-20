@@ -3,9 +3,10 @@
 //! the frequency axis, activation quantization and the 48/16 kHz resamplers.
 //!
 //! [`simd_tier`] picks each kernel once per CPU: scalar, SSE4.1, AVX or AVX2+FMA;
-//! the batched integer products also take AVX-VNNI where it exists. The scalar
-//! fallbacks use exact libm math; the SIMD GRU gates and `log10` use range-reduced
-//! polynomials. Each kernel's docs say which tiers give the same bits.
+//! the integer products read [`simd_levels`], where AVX2 needs no FMA, and the
+//! batched ones also take AVX-VNNI where it exists. The scalar fallbacks use exact
+//! libm math; the SIMD GRU gates and `log10` use range-reduced polynomials. Each
+//! kernel's docs say which tiers give the same bits.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 #![allow(clippy::too_many_arguments)] // kernels take weights, bias and dimensions explicitly
@@ -176,14 +177,82 @@ pub fn vdot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// The CPU features the kernels may use. `avx` implies `sse41` and `avx2` implies
+/// `avx`; `fma` and `avx_vnni` each imply `avx2` and not each other, so the integer
+/// kernels take AVX2 and AVX-VNNI on a CPU without FMA.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SimdLevels {
+    pub sse41: bool,
+    pub avx: bool,
+    pub avx2: bool,
+    pub fma: bool,
+    pub avx_vnni: bool,
+}
+
+impl SimdLevels {
+    /// What a CPU with these features may use when capped at `tier` of
+    /// [`simd_tier`].
+    fn capped(self, tier: u8) -> Self {
+        let avx = self.avx && tier >= 2;
+        let avx2 = avx && self.avx2 && tier >= 3;
+        Self {
+            sse41: self.sse41,
+            avx,
+            avx2,
+            fma: avx2 && self.fma,
+            avx_vnni: avx2 && self.avx_vnni,
+        }
+    }
+
+    fn tier(self) -> u8 {
+        if self.avx2 && self.fma {
+            3
+        } else if self.avx {
+            2
+        } else if self.sse41 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+/// The [`SimdLevels`] of this CPU, resolved once. The `force-sse41` and
+/// `force-avx1` diagnostic features cap them at tier 1 and tier 2 of
+/// [`simd_tier`], to compare tiers on one machine: a dispatch that detects a CPU
+/// feature by itself escapes the caps.
+#[inline]
+#[must_use]
+pub fn simd_levels() -> SimdLevels {
+    static LEVELS: std::sync::OnceLock<SimdLevels> = std::sync::OnceLock::new();
+    *LEVELS.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        let cpu = SimdLevels {
+            sse41: is_x86_feature_detected!("sse4.1"),
+            avx: is_x86_feature_detected!("avx"),
+            avx2: is_x86_feature_detected!("avx2"),
+            fma: is_x86_feature_detected!("fma"),
+            avx_vnni: is_x86_feature_detected!("avxvnni"),
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let cpu = SimdLevels::default();
+        let cap = if cfg!(feature = "force-sse41") {
+            1
+        } else if cfg!(feature = "force-avx1") {
+            2
+        } else {
+            3
+        };
+        cpu.capped(cap)
+    })
+}
+
 /// SIMD tier, resolved once: 3 = AVX2+FMA (Haswell+), 2 = AVX (Sandy Bridge),
 /// 1 = SSE4.1 (pre-AVX Core 2, Atom-class Celeron/Pentium), 0 = scalar. The int8
 /// GEMV only needs SSE4.1, so tier 1 keeps cheap no-AVX CPUs off the scalar path.
 ///
-/// Tier 3 checks both AVX2 and FMA: they are independent features and its kernels
-/// need both. The `force-sse41` and `force-avx1` diagnostic features cap the tier
-/// to compare tiers on one machine.
-#[cfg(target_arch = "x86_64")]
+/// Tier 3 needs both AVX2 and FMA of [`simd_levels`]: they are independent
+/// features and its kernels need both.
 #[inline]
 pub fn simd_tier() -> u8 {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -192,25 +261,9 @@ pub fn simd_tier() -> u8 {
     if c != u8::MAX {
         return c;
     }
-    let t = if !cfg!(any(feature = "force-sse41", feature = "force-avx1"))
-        && is_x86_feature_detected!("avx2")
-        && is_x86_feature_detected!("fma")
-    {
-        3
-    } else if !cfg!(feature = "force-sse41") && is_x86_feature_detected!("avx") {
-        2
-    } else if is_x86_feature_detected!("sse4.1") {
-        1
-    } else {
-        0
-    };
+    let t = simd_levels().tier();
     CACHE.store(t, Ordering::Relaxed);
     t
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn simd_tier() -> u8 {
-    0
 }
 
 /// f32 dot product, 8-wide with 4 independent accumulators to hide the multiply
@@ -432,6 +485,36 @@ mod tests {
 
         pub(crate) fn vec(&mut self, n: usize) -> Vec<f32> {
             (0..n).map(|_| self.next()).collect()
+        }
+    }
+
+    #[test]
+    fn caps_and_fma_bound_levels() {
+        let none = SimdLevels::default();
+        let sse41 = SimdLevels {
+            sse41: true,
+            ..none
+        };
+        let avx = SimdLevels { avx: true, ..sse41 };
+        let avx2 = SimdLevels { avx2: true, ..avx };
+        let vnni = SimdLevels {
+            avx_vnni: true,
+            ..avx2
+        };
+        let all = SimdLevels { fma: true, ..vnni };
+        // An FMA3 CPU of the AVX generation: no kernel takes FMA without AVX2.
+        let fma_without_avx2 = SimdLevels { fma: true, ..avx };
+        for (cpu, cap, levels, tier) in [
+            (all, 3, all, 3),
+            (all, 2, avx, 2),
+            (all, 1, sse41, 1),
+            (vnni, 3, vnni, 2),
+            (fma_without_avx2, 3, avx, 2),
+            (sse41, 3, sse41, 1),
+            (none, 3, none, 0),
+        ] {
+            assert_eq!(cpu.capped(cap), levels, "{cpu:?} capped at {cap}");
+            assert_eq!(levels.tier(), tier, "{levels:?}");
         }
     }
 
