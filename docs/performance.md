@@ -9,7 +9,7 @@
 ## Current cost
 
 The cost table is in the [README](../README.md#cpu-cost). Its input is one minute
-of noisy speech at 48 kHz for the denoisers (`dfn3_cli`, `dfn3ll_cli`,
+of noisy speech at 48 kHz for the denoisers (`dfn3_cli`,
 `dpdfnet-enhance --threads 1`) and two minutes of 16 kHz microphone and loopback
 signals for the AEC (`aec_run` with `AEC_STREAM=1`).
 
@@ -42,10 +42,10 @@ taskset -c 4 perf stat -e task-clock,cycles:u,instructions:u -- <command>
 - **Bit identity across tiers:** exact kernels use separate multiply and add
   (no FMA) and the scalar loop's summation order. The int8 × int16 products
   accumulate exactly in `i32` and have no such restriction.
-- **`panic = "abort"`** for the release profile. With unwinding the GTCRN-AEC
-  streaming path is 37% slower on the i3 (RTF 0.166 against 0.121; DeepFilterNet3
-  and DPDFNet do not change). DPDFNet is built with `--profile release-unwind`
-  because it catches initialization panics at the C ABI.
+- **Unwinding** in the release profile: every plugin catches panics at its C
+  ABI (`plugin-guard` refuses `panic = "abort"`). A bounds check that can unwind
+  after a store keeps a loop scalar, which made the GTCRN-AEC DAF 18% slower in
+  instructions; its update loops cut their slices to length before the loop.
 - `cargo test` always builds with unwinding. Do not benchmark binaries that were
   left in `target/` by a test run.
 

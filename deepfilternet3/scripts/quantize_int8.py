@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Quantize a DeepFilterNet f32 weight blob to the int8-hybrid blob the engines embed.
 
-This is how the committed dfn3_weights.bin and dfn3ll_weights.bin were made. Its
+This is how the committed dfn3_weights.bin was made. Its
 input comes from an ONNX extraction step that is not in this repository:
 
   F32_BLOB   f32 little-endian tensors, back to back
@@ -18,7 +18,7 @@ quantized per output row, symmetric int8:
 Everything else stays f32.
 
 Usage: quantize_int8.py F32_BLOB F32_TABLE HID OUT_BLOB
-  HID is 256 for DeepFilterNet3 and 512 for DeepFilterNet3-LL.
+  HID is 256 for DeepFilterNet3.
 """
 
 import re

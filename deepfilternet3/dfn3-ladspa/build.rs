@@ -1,7 +1,6 @@
 //! Writes the weights `include_bytes!` embeds into `OUT_DIR`, in the pair-packed
 //! layout the engine reads; a row-major file is packed here.
 
-#[expect(dead_code, reason = "the build script only converts")]
 #[path = "../../ops/src/pack_format.rs"]
 mod pack_format;
 

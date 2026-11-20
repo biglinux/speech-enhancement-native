@@ -35,7 +35,7 @@ class Native:
         self.handle = self.lib.dpdfnet_native_create(str(bundle.resolve()).encode())
         if not self.handle:
             raise RuntimeError(
-                "Native load failed. Run `cargo run --profile release-unwind -p dpdfnet-native "
+                "Native load failed. Run `cargo run --release -p dpdfnet-native "
                 "--example inspect -- BUNDLE` for the load error."
             )
 

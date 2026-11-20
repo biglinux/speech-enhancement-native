@@ -1,9 +1,9 @@
 [workspace]
 members = [
     "ops",
+    "plugin-guard",
     "deepfilternet3/dfn3-plugin",
     "deepfilternet3/dfn3-ladspa",
-    "deepfilternet3/dfn3ll-ladspa",
     "deepfilternet3/dfn3-tools",
     "limiter-ladspa",
     "dpdfnet",
@@ -14,7 +14,7 @@ members = [
     "pyannote-segmentation",
     "voxlock",
 ]
-exclude = ["deepfilternet3/dfn3-ladspa/fuzz", "deepfilternet3/dfn3ll-ladspa/fuzz"]
+exclude = ["deepfilternet3/dfn3-ladspa/fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -31,12 +31,5 @@ undocumented_unsafe_blocks = "warn"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-# Unwinding slows the GTCRN-AEC streaming path by 37% (docs/performance.md).
-panic = "abort"
-
-# DPDFNet catches initialization panics at the C ABI and reports a failed
-# instantiate instead of taking the host down, which needs unwinding.
-# Build it with `--profile release-unwind -p dpdfnet-native`.
-[profile.release-unwind]
-inherits = "release"
-panic = "unwind"
+# Unwinding, the default: every plugin catches panics at its C ABI
+# (plugin-guard), which refuses to build with panic = "abort".

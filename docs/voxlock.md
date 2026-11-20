@@ -207,9 +207,11 @@ more.
 | `voxlock_native_raw` | `Input`, `Raw` | as `voxlock_native`, with the voice gate on `Raw` below |
 | `voxlock_native_media` | `Input` | the first speaker heard, kept in the process and never saved |
 
-Build it with `cargo build --profile release-unwind -p voxlock`: unwinding lets
-it catch a panic at the C ABI and report a failed `instantiate`, as DPDFNet
-does, and costs it nothing measurable. It resamples to 16 kHz, streams through
+Build it with `cargo build --release -p voxlock`: unwinding, the release
+default here, lets it catch a panic at the C ABI (`plugin-guard`), as every
+plugin here does, and costs it nothing measurable. A panic fails `instantiate`, or turns a running
+instance into a pass-through of its input until `cleanup`, with a fault file for
+BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`. It resamples to 16 kHz, streams through
 the separator one hop to `MAX_FRAMES` frames per call, as many as the host's
 block completes under one decision, and resamples back, so the
 separated output stops at 7.6 kHz. While it does not separate, it passes the 48
@@ -235,13 +237,12 @@ with the state it had before the pause: started from zero, it would take a
 while to hold the voice again and let other voices through meanwhile.
 
 A denoiser's voice gate quiets its pauses but adds its look-ahead: DeepFilterNet3
-delays 40 ms without its gate and 66 ms with it (DeepFilterNet3-LL 20 and 66,
-DPDFNet 60 and 66), and VoxLock adds 36. VoxLock can run that gate itself, on the
+delays 40 ms without its gate and 66 ms with it (DPDFNet 60 and 66), and VoxLock adds 36. VoxLock can run that gate itself, on the
 microphone, with the look-ahead the denoiser's delay and its own already give:
 turn the denoiser's gate off, use `voxlock_native_raw` with the microphone on
 `Raw` as well, set `Raw
 lead` to the denoiser's delay without its gate (DeepFilterNet3 1919 samples,
-DeepFilterNet3-LL 959, DPDFNet 2880) and `Voice gate depth` above 0. The gate is
+DPDFNet 2880) and `Voice gate depth` above 0. The gate is
 the denoiser's (`silero_vad::VoiceGate`), with the same detector and
 sensitivity. Its gain applies to the output, and a frame is separated while the
 gate is open anywhere over the microphone samples its window stands for, or
@@ -253,7 +254,7 @@ read at the first run.
 |---|---|---|
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `latency` | control out | 1725 samples (35.9 ms): 511 at 16 kHz for the overlap-add and the hop, and 96 for each resampler |
-| 3 `Processing fault` | control out | 1 after a panic or a non-finite output: silence until the next `activate` |
+| 3 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`. A non-finite separator output instead restarts the separator and fades to the input |
 | 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through |
 | 5 `Speech gate` | control in | 1 (default): the separator rests while no one speaks; 0: it also works on the pauses, where alone it lowers the noise |
 | 6 `Raw` | audio in | `voxlock_native_raw` only, as are the ports below: the microphone before the denoiser, for the voice gate; may stay unconnected |

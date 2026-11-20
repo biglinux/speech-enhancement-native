@@ -25,16 +25,15 @@ prepare() {
 
 build() {
     cd "${srcdir}/${pkgbase}" || return
-    cargo build --frozen --release --workspace --exclude dpdfnet-native
-    cargo build --frozen --profile release-unwind -p dpdfnet-native
+    cargo build --frozen --release \
+        -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock
     target/release/voxlock-bundle "${srcdir}/voxlock-checkpoint.safetensors" \
         "${srcdir}/voxlock-model.safetensors"
 }
 
 check() {
     cd "${srcdir}/${pkgbase}" || return
-    cargo test --frozen --release --workspace --exclude dpdfnet-native
-    cargo test --frozen --profile release-unwind -p dpdfnet-native
+    cargo test --frozen --release --workspace
     # The Rust SPA structs against the installed C headers.
     cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libspa-0.2) \
         gtcrn-aec/tools/spa-aec-abi-check.c -ldl -o "${srcdir}/spa-aec-abi-check"
@@ -46,7 +45,7 @@ _licenses() {
 }
 
 package_deepfilternet3-native() {
-    pkgdesc='DeepFilterNet3 and DeepFilterNet3-LL noise suppression with a Silero or FireRedVAD voice gate, native int8/SIMD Rust engine (LADSPA plugins)'
+    pkgdesc='DeepFilterNet3 noise suppression with a Silero or FireRedVAD voice gate, native int8/SIMD Rust engine (LADSPA plugins)'
     license=('MIT OR Apache-2.0')
     depends=('libgcc' 'glibc')
     # Transition from deepfilternet-quantized-ladspa, which also held the AEC:
@@ -59,7 +58,6 @@ package_deepfilternet3-native() {
     cd "${srcdir}/${pkgbase}" || return
     install -Dm755 -t "${pkgdir}/usr/lib/ladspa" \
         target/release/libdfn3_ladspa.so \
-        target/release/libdfn3ll_ladspa.so \
         target/release/liblimiter_ladspa.so
     _licenses
     install -Dm644 deepfilternet3/LICENSE-DeepFilterNet-MIT \
@@ -76,8 +74,8 @@ package_dpdfnet-native() {
     depends=('libgcc' 'glibc')
 
     cd "${srcdir}/${pkgbase}" || return
-    install -Dm755 target/release-unwind/libdpdfnet_native.so "${pkgdir}/usr/lib/ladspa/libdpdfnet_native.so"
-    install -Dm755 target/release-unwind/dpdfnet-enhance "${pkgdir}/usr/bin/dpdfnet-enhance"
+    install -Dm755 target/release/libdpdfnet_native.so "${pkgdir}/usr/lib/ladspa/libdpdfnet_native.so"
+    install -Dm755 target/release/dpdfnet-enhance "${pkgdir}/usr/bin/dpdfnet-enhance"
     install -Dm644 -t "${pkgdir}/usr/share/dpdfnet-native/dpdfnet2_48khz_hr-w8a16" \
         dpdfnet/model/dpdfnet2_48khz_hr-w8a16/{manifest.json,packing.json,weights.bin}
     _licenses

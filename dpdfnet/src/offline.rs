@@ -14,7 +14,7 @@
 //! gives), for finding pauses.
 use crate::{
     AudioProcessor, Bundle, HOP, Result,
-    audio::{Analysis, LATENCY, Synthesis, bounded_input},
+    audio::{Analysis, LATENCY, Synthesis},
     model::{Frame, Stage},
 };
 use firered_vad::SpeechOnly;
@@ -231,7 +231,7 @@ fn source(
     let mut head: Option<Vec<f32>> = Some(Vec::with_capacity(LEAD_IN));
     let mut length = 0;
     let mut push = |samples: &[f32], pending: &mut Vec<f32>| -> Result<bool> {
-        pending.extend(samples.iter().map(|&x| bounded_input(x)));
+        pending.extend(samples.iter().map(|&x| plugin_guard::input_sample(x)));
         let mut used = 0;
         while pending.len() - used >= HOP {
             let Some(mut frame) = spare.pop().or_else(|| free.recv().ok()) else {

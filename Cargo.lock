@@ -56,6 +56,7 @@ name = "dfn3-plugin"
 version = "0.1.0"
 dependencies = [
  "ops",
+ "plugin-guard",
  "realfft",
  "silero-vad",
 ]
@@ -66,16 +67,6 @@ version = "0.1.0"
 dependencies = [
  "dfn3-ladspa",
  "dfn3-plugin",
- "dfn3ll-ladspa",
-]
-
-[[package]]
-name = "dfn3ll-ladspa"
-version = "0.1.0"
-dependencies = [
- "dfn3-plugin",
- "ops",
- "silero-vad",
 ]
 
 [[package]]
@@ -95,6 +86,7 @@ dependencies = [
  "firered-vad",
  "libc",
  "ops",
+ "plugin-guard",
  "realfft",
  "serde_json",
  "sha2",
@@ -142,6 +134,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 [[package]]
 name = "limiter-ladspa"
 version = "0.1.0"
+dependencies = [
+ "plugin-guard",
+]
 
 [[package]]
 name = "memchr"
@@ -182,6 +177,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "plugin-guard"
+version = "0.1.0"
 
 [[package]]
 name = "primal-check"
@@ -307,6 +306,7 @@ version = "0.1.0"
 dependencies = [
  "gtcrn-aec",
  "ops",
+ "plugin-guard",
 ]
 
 [[package]]
@@ -360,6 +360,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ops",
+ "plugin-guard",
  "pyannote-segmentation",
  "realfft",
  "serde_json",

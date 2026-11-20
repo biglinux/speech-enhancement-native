@@ -9,7 +9,16 @@
 //! ducked while the neural band is strongly suppressed.
 //!
 //! Only what `module-echo-cancel` calls is implemented: the factory, the
-//! handle's `get_interface`, and `init`/`init2`/`run`/`activate`/`deactivate`.
+//! handle's `get_interface` and `clear`, and
+//! `init`/`init2`/`run`/`activate`/`deactivate`; the methods left null answer
+//! `-ENOTSUP` through `spa_api_method_r`.
+//!
+//! Every entry point keeps `plugin-guard`'s contract: a panic in `init` fails
+//! it, and a panic in `run` fails the instance into passing the microphone
+//! through uncancelled until `clear`, with a fault file for BigSound.
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state
+//! where the engine runs and checks the fault contract through the SPA interface.
 
 #![allow(non_camel_case_types)]
 
@@ -18,6 +27,7 @@ use std::io::Write;
 use std::ptr;
 
 use gtcrn_aec::Model;
+use plugin_guard::{Guarded, input_sample, no_unwind};
 
 mod engine;
 
@@ -193,12 +203,16 @@ const SPA_AUDIO_CHANNEL_MONO: u32 = 2;
 const DEFAULT_MODEL: &str = "/usr/share/gtcrn-aec-native/localvqe-pi-aec-v1-49k-f32.gguf";
 const EINVAL: c_int = 22;
 const ENOTSUP: c_int = 95;
+/// Names this plugin in its fault file.
+const LABEL: &CStr = c"spa_aec_gtcrn";
 
 #[repr(C)]
 struct Handle {
     handle: spa_handle,
     aec: spa_audio_aec,
-    engine: *mut Engine, // null until init/init2
+    /// The guarded engine, a handle from `plugin_guard::instantiate`; null until
+    /// init/init2.
+    engine: *mut c_void,
 }
 
 /// The value of `key` in `args`.
@@ -227,14 +241,17 @@ unsafe fn dict_get(args: *const spa_dict, key: &str) -> Option<String> {
         })
 }
 
-/// The engine of the handle `object`, once `init` has built it.
+/// The guarded engine of the handle `object`, once `init` has built it.
 ///
 /// # Safety
-/// `object` is null or the `Handle` that `f_init` initialized.
-unsafe fn engine_from(object: *mut c_void) -> Option<*mut Engine> {
+/// `object` is null or the `Handle` that `f_init` initialized, and nothing else
+/// uses its engine during the borrow.
+unsafe fn engine_from<'a>(object: *mut c_void) -> Option<&'a mut Guarded<Engine>> {
     // SAFETY: the caller guarantees `object` is null or an initialized Handle.
     let h = unsafe { object.cast::<Handle>().as_ref() }?;
-    (!h.engine.is_null()).then_some(h.engine)
+    // SAFETY: `engine` is null or came from `plugin_guard::instantiate` over an
+    // `Engine`, and lives until `h_clear`.
+    unsafe { plugin_guard::instance(h.engine) }
 }
 
 /// # Safety
@@ -250,12 +267,18 @@ unsafe fn do_init(object: *mut c_void, args: *const spa_dict) -> c_int {
     }
     // SAFETY: forwarded from the caller.
     let path = unsafe { dict_get(args, "gtcrn.model") }.unwrap_or_else(|| DEFAULT_MODEL.into());
-    match Model::load(&path).and_then(Engine::new) {
-        Ok(engine) => {
-            h.engine = Box::into_raw(Box::new(engine));
-            0
-        }
-        Err(error) => {
+    let mut failure = None;
+    h.engine = plugin_guard::instantiate(LABEL, || {
+        Model::load(&path)
+            .and_then(Engine::new)
+            .map_err(|error| failure = Some(error))
+            .ok()
+    });
+    match failure {
+        // A panic leaves no error: the panic hook has reported it.
+        None if h.engine.is_null() => -EINVAL,
+        None => 0,
+        Some(error) => {
             // init runs on the main thread, so stderr (the PipeWire log) is
             // usable; a failed write must not abort the host.
             let _ = writeln!(
@@ -294,12 +317,12 @@ unsafe extern "C" fn m_init(
 ) -> c_int {
     // SAFETY: the host passes null or a valid info, the handle it got from
     // `get_interface` and a null or valid dict, on its main thread.
-    unsafe {
+    no_unwind(-EINVAL, || unsafe {
         if !valid_format(info.as_ref()) {
             return -EINVAL;
         }
         do_init(object, args)
-    }
+    })
 }
 unsafe extern "C" fn m_init2(
     object: *mut c_void,
@@ -311,13 +334,13 @@ unsafe extern "C" fn m_init2(
     // aec.h and module-echo-cancel name the three streams differently. All
     // three share one contract, so treat each alike without relying on order.
     // SAFETY: as in `m_init`; the infos are distinct writable structs.
-    unsafe {
+    no_unwind(-EINVAL, || unsafe {
         let negotiated = [first, second, third].map(|i| negotiate_mono(i.as_mut()));
         if negotiated.contains(&false) {
             return -EINVAL;
         }
         do_init(object, args)
-    }
+    })
 }
 // module-echo-cancel calls these from stream state changes on the main thread
 // while the data thread may be inside `run`, with no lock between them, so
@@ -337,7 +360,9 @@ unsafe extern "C" fn m_run(
     out: *mut *mut f32,
     n: u32,
 ) -> c_int {
-    // SAFETY: `object` is the handle the host got from `get_interface`.
+    // SAFETY: `object` is the handle the host got from `get_interface`, and the
+    // host serializes `run` and calls nothing else on the engine meanwhile
+    // (`activate`/`deactivate` leave it alone).
     let Some(engine) = (unsafe { engine_from(object) }) else {
         return -EINVAL;
     };
@@ -359,11 +384,22 @@ unsafe extern "C" fn m_run(
     {
         return -EINVAL;
     }
+    engine.run(
+        // SAFETY: the spans are checked above as far as a pointer can be.
+        |eng| unsafe { cancel(eng, rec0, play0, out0, n) },
+        // SAFETY: as above; an exact in-place output is allowed.
+        |_| unsafe { plugin_guard::pass_through(rec0, out0, n) },
+    );
+    0
+}
+
+/// Cancels the echo of `play0` in `rec0` into `out0`, `n` samples each.
+///
+/// # Safety
+/// The three spans hold `n` samples; `out0` is `rec0` or overlaps neither input.
+unsafe fn cancel(eng: &mut Engine, rec0: *const f32, play0: *const f32, out0: *mut f32, n: usize) {
     // Staging through local chunks allows exact in-place buffers; partial overlap
-    // is rejected above because a write could clobber input not yet read.
-    // SAFETY: the host serializes `run` and calls nothing else on the engine
-    // meanwhile (`activate`/`deactivate` leave it alone).
-    let eng = unsafe { &mut *engine };
+    // is rejected by the caller because a write could clobber input not yet read.
     let _denormals = ops::DenormalGuard::new();
     let mut mic = [0.0f32; MAX_CHUNK];
     let mut render = [0.0f32; MAX_CHUNK];
@@ -375,8 +411,8 @@ unsafe extern "C" fn m_run(
             // SAFETY: the spans hold `n` samples (checked above as far as a
             // pointer can be); reads finish before the writes below.
             let (m, r) = unsafe { (rec0.add(offset + i).read(), play0.add(offset + i).read()) };
-            mic[i] = if m.is_finite() { m } else { 0.0 };
-            render[i] = if r.is_finite() { r } else { 0.0 };
+            mic[i] = input_sample(m);
+            render[i] = input_sample(r);
         }
         eng.run(&mic[..count], &render[..count], &mut result[..count]);
         for (i, &sample) in result[..count].iter().enumerate() {
@@ -386,7 +422,6 @@ unsafe extern "C" fn m_run(
         }
         offset += count;
     }
-    0
 }
 
 fn valid_audio_span(p: *const f32, n: usize) -> bool {
@@ -427,30 +462,31 @@ unsafe extern "C" fn h_get_interface(
     type_: *const c_char,
     iface: *mut *mut c_void,
 ) -> c_int {
-    if handle.is_null() || type_.is_null() || iface.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: the loader passes the handle `f_init` initialized (a `Handle`,
-    // whose first field is the `spa_handle`), a NUL-terminated type and a
-    // writable result pointer.
-    unsafe {
-        *iface = ptr::null_mut();
-        if CStr::from_ptr(type_).to_bytes_with_nul() != AEC_TYPE {
-            return -ENOTSUP;
+    no_unwind(-EINVAL, || {
+        if handle.is_null() || type_.is_null() || iface.is_null() {
+            return -EINVAL;
         }
-        *iface = (&raw mut (*handle.cast::<Handle>()).aec).cast();
-    }
-    0
+        // SAFETY: the loader passes the handle `f_init` initialized (a `Handle`,
+        // whose first field is the `spa_handle`), a NUL-terminated type and a
+        // writable result pointer.
+        unsafe {
+            *iface = ptr::null_mut();
+            if CStr::from_ptr(type_).to_bytes_with_nul() != AEC_TYPE {
+                return -ENOTSUP;
+            }
+            *iface = (&raw mut (*handle.cast::<Handle>()).aec).cast();
+        }
+        0
+    })
 }
 
 unsafe extern "C" fn h_clear(handle: *mut spa_handle) -> c_int {
     // SAFETY: the loader passes null or the handle `f_init` initialized, once,
     // after the last call into it.
-    if let Some(h) = unsafe { handle.cast::<Handle>().as_mut() }
-        && !h.engine.is_null()
-    {
-        // SAFETY: `engine` came from `Box::into_raw` in `do_init`.
-        drop(unsafe { Box::from_raw(h.engine) });
+    if let Some(h) = unsafe { handle.cast::<Handle>().as_mut() } {
+        // SAFETY: `engine` is null or came from `plugin_guard::instantiate` over
+        // an `Engine`; the loader uses it no more. Removes a fault file.
+        unsafe { plugin_guard::cleanup::<Engine>(h.engine) };
         h.engine = ptr::null_mut();
     }
     0
@@ -467,36 +503,38 @@ unsafe extern "C" fn f_init(
     _support: *const c_void,
     _n: u32,
 ) -> c_int {
-    if handle.is_null() {
-        return -EINVAL;
-    }
-    let h = handle.cast::<Handle>();
-    // SAFETY: the loader allocates `f_get_size()` bytes, suitably aligned, for
-    // the handle.
-    unsafe {
-        h.write(Handle {
-            handle: spa_handle {
-                version: 0,
-                get_interface: Some(h_get_interface),
-                clear: Some(h_clear),
-            },
-            aec: spa_audio_aec {
-                iface: spa_interface {
-                    type_: AEC_TYPE.as_ptr().cast(),
-                    version: 1,
-                    cb: spa_callbacks {
-                        funcs: (&raw const METHODS).cast(),
-                        data: h.cast(), // methods receive this as `object`
-                    },
+    no_unwind(-EINVAL, || {
+        if handle.is_null() {
+            return -EINVAL;
+        }
+        let h = handle.cast::<Handle>();
+        // SAFETY: the loader allocates `f_get_size()` bytes, suitably aligned, for
+        // the handle.
+        unsafe {
+            h.write(Handle {
+                handle: spa_handle {
+                    version: 0,
+                    get_interface: Some(h_get_interface),
+                    clear: Some(h_clear),
                 },
-                name: AEC_NAME.as_ptr().cast(),
-                info: ptr::null(),
-                latency: AEC_BLOCK.as_ptr().cast(),
-            },
-            engine: ptr::null_mut(),
-        });
-    }
-    0
+                aec: spa_audio_aec {
+                    iface: spa_interface {
+                        type_: AEC_TYPE.as_ptr().cast(),
+                        version: 1,
+                        cb: spa_callbacks {
+                            funcs: (&raw const METHODS).cast(),
+                            data: h.cast(), // methods receive this as `object`
+                        },
+                    },
+                    name: AEC_NAME.as_ptr().cast(),
+                    info: ptr::null(),
+                    latency: AEC_BLOCK.as_ptr().cast(),
+                },
+                engine: ptr::null_mut(),
+            });
+        }
+        0
+    })
 }
 
 static AEC_IFACE_INFO: spa_interface_info = spa_interface_info {
@@ -508,19 +546,21 @@ unsafe extern "C" fn f_enum_interface_info(
     info: *mut *const spa_interface_info,
     index: *mut u32,
 ) -> c_int {
-    if info.is_null() || index.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: both are non-null pointers the loader owns for the call.
-    unsafe {
-        if *index == 0 {
-            *info = &AEC_IFACE_INFO;
-            *index += 1;
-            1
-        } else {
-            0
+    no_unwind(-EINVAL, || {
+        if info.is_null() || index.is_null() {
+            return -EINVAL;
         }
-    }
+        // SAFETY: both are non-null pointers the loader owns for the call.
+        unsafe {
+            if *index == 0 {
+                *info = &AEC_IFACE_INFO;
+                *index += 1;
+                1
+            } else {
+                0
+            }
+        }
+    })
 }
 
 static FACTORY: spa_handle_factory = spa_handle_factory {
@@ -543,18 +583,169 @@ pub unsafe extern "C" fn spa_handle_factory_enum(
     factory: *mut *const spa_handle_factory,
     index: *mut u32,
 ) -> c_int {
-    if factory.is_null() || index.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: both are non-null pointers the loader owns for the call.
-    unsafe {
-        if *index == 0 {
-            *factory = &FACTORY;
-            *index += 1;
-            1
-        } else {
-            0
+    no_unwind(-EINVAL, || {
+        if factory.is_null() || index.is_null() {
+            return -EINVAL;
         }
+        // SAFETY: both are non-null pointers the loader owns for the call.
+        unsafe {
+            if *index == 0 {
+                *factory = &FACTORY;
+                *index += 1;
+                1
+            } else {
+                0
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+#[expect(dead_code, reason = "its LADSPA host is for the LADSPA plugins")]
+#[path = "../../../testdata/plugin_faults.rs"]
+mod plugin_faults;
+
+/// The fault contract through the SPA interface, as `module-echo-cancel` drives
+/// it: factory, handle, `init`, `activate`, `run` with no far end, `clear`.
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use crate::plugin_faults::{self, BLOCK, Instance};
+
+    struct SpaHost {
+        /// The handle's storage, `get_size` bytes, 16-byte aligned.
+        memory: Vec<u128>,
+        aec: *mut spa_audio_aec,
+    }
+
+    impl SpaHost {
+        fn new() -> Self {
+            let (mut factory, mut index) = (ptr::null(), 0);
+            // SAFETY: both out-pointers are live locals.
+            let found = unsafe { spa_handle_factory_enum(&mut factory, &mut index) };
+            assert_eq!(found, 1);
+            // SAFETY: the plugin's factory is static.
+            let factory: &spa_handle_factory = unsafe { &*factory };
+            // SAFETY: as the loader calls it.
+            let size = unsafe { factory.get_size.unwrap()(factory, ptr::null()) };
+            let mut memory = vec![0u128; size.div_ceil(16)];
+            let handle = memory.as_mut_ptr().cast::<spa_handle>();
+            let model = std::ffi::CString::new(TEST_MODEL).unwrap();
+            let items = [spa_dict_item {
+                key: c"gtcrn.model".as_ptr(),
+                value: model.as_ptr(),
+            }];
+            let dict = spa_dict {
+                flags: 0,
+                n_items: 1,
+                items: items.as_ptr(),
+            };
+            let stream = spa_audio_info_raw {
+                format: SPA_AUDIO_FORMAT_F32P,
+                flags: 0,
+                rate: 48_000,
+                channels: 1,
+                position: [0; 64],
+            };
+            let mut aec: *mut c_void = ptr::null_mut();
+            // SAFETY: `handle` has `get_size` bytes; the dict and info outlive
+            // the calls.
+            unsafe {
+                assert_eq!(
+                    factory.init.unwrap()(factory, handle, ptr::null(), ptr::null(), 0),
+                    0
+                );
+                let get_interface = (*handle).get_interface.unwrap();
+                assert_eq!(get_interface(handle, AEC_TYPE.as_ptr().cast(), &mut aec), 0);
+                let aec = aec.cast::<spa_audio_aec>();
+                let object = (*aec).iface.cb.data;
+                let methods = &*(*aec).iface.cb.funcs.cast::<spa_audio_aec_methods>();
+                assert_eq!(methods.init.unwrap()(object, &dict, &stream), 0);
+                assert_eq!(methods.activate.unwrap()(object), 0);
+            }
+            Self {
+                memory,
+                aec: aec.cast(),
+            }
+        }
+
+        fn methods(&self) -> (&spa_audio_aec_methods, *mut c_void) {
+            // SAFETY: `aec` is the interface of the live handle.
+            unsafe {
+                let iface = &(*self.aec).iface;
+                (
+                    &*iface.cb.funcs.cast::<spa_audio_aec_methods>(),
+                    iface.cb.data,
+                )
+            }
+        }
+    }
+
+    impl Instance for SpaHost {
+        fn run(&mut self, x: &[f32]) -> Vec<f32> {
+            let (methods, object) = self.methods();
+            let far = [0.0f32; BLOCK];
+            let mut out = vec![0.0f32; x.len()];
+            let (rec, play, mut o) = ([x.as_ptr()], [far.as_ptr()], [out.as_mut_ptr()]);
+            // SAFETY: the three spans hold `x.len()` samples, at most `BLOCK`.
+            let result = unsafe {
+                methods.run.unwrap()(
+                    object,
+                    rec.as_ptr(),
+                    play.as_ptr(),
+                    o.as_mut_ptr(),
+                    x.len() as u32,
+                )
+            };
+            assert_eq!(result, 0);
+            out
+        }
+
+        fn activate(&mut self) {
+            let (methods, object) = self.methods();
+            // SAFETY: `object` is the live handle.
+            assert_eq!(unsafe { methods.activate.unwrap()(object) }, 0);
+        }
+
+        fn label(&self) -> &'static CStr {
+            LABEL
+        }
+    }
+
+    impl Drop for SpaHost {
+        fn drop(&mut self) {
+            let handle = self.memory.as_mut_ptr().cast::<spa_handle>();
+            // SAFETY: the handle is live and cleared once, here.
+            unsafe { (*handle).clear.unwrap()(handle) };
+        }
+    }
+
+    #[test]
+    fn panic_in_run_passes_input_through() {
+        plugin_faults::panic_contract(
+            concat!(module_path!(), "::panic_in_run_passes_input_through"),
+            &[],
+            SpaHost::new,
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite() {
+        plugin_faults::hostile_contract(
+            concat!(module_path!(), "::hostile_input_stays_finite"),
+            &[],
+            SpaHost::new,
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers() {
+        plugin_faults::poison_contract(
+            concat!(module_path!(), "::poisoned_state_recovers"),
+            &[],
+            100,
+            SpaHost::new,
+        );
     }
 }
 

@@ -17,7 +17,7 @@ from native_api import Native
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--lib", type=Path, default=Path("target/release-unwind/libdpdfnet_native.so")
+        "--lib", type=Path, default=Path("target/release/libdpdfnet_native.so")
     )
     p.add_argument("--bundle", type=Path, required=True)
     p.add_argument("--upstream", type=Path, required=True)
