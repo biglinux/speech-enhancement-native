@@ -764,6 +764,29 @@ mod tests {
         }
     }
 
+    // Extreme weights against extreme activations sum to 2^32 over 1024 columns,
+    // which wraps an i32 accumulator to 0; the batch's other vector stays in range.
+    #[test]
+    fn sum_past_i32_stays_exact() {
+        let (rows, cols) = (16, 1024);
+        let w = vec![i8::MIN; rows * cols];
+        let s: Vec<f32> = (0..rows).map(|i| 0.001 * (i % 9 + 1) as f32).collect();
+        let mut q = vec![1i16; 2 * cols];
+        q[cols..].fill(i16::MIN);
+        let sx = [0.004, 0.005];
+        let want: Vec<u32> = [-131_072.0f32, 4_294_967_296.0]
+            .iter()
+            .zip(sx)
+            .flat_map(|(&sum, sx)| s.iter().map(move |&s| ((sum * s) * sx).to_bits()))
+            .collect();
+        let bits = |y: &[f32]| y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let mut y = vec![0.0; 2 * rows];
+        matmul(&mut y, rows, &w, &s, &q, cols, &sx, rows, cols);
+        assert_eq!(bits(&y), want, "batch");
+        matvec(&mut y, &w, &s, &q[cols..], sx[1], rows, cols);
+        assert_eq!(bits(&y[..rows]), want[rows..], "one vector");
+    }
+
     // The dispatch only runs the host's tier, so call every kernel the host supports.
     #[cfg(target_arch = "x86_64")]
     #[test]
