@@ -43,10 +43,11 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
     scalar(y, w, s, q, sx, rows, cols);
 }
 
-/// [`matvec`] over `sx.len()` vectors: vector `n` is `q[n·qs..][..cols]` and
-/// its `rows` outputs go to `y[n·ys..]`, scaled by `sx[n]`. Each vector gives
-/// [`matvec`]'s bits. The AVX2 and AVX-VNNI tiles share each weight load among
-/// 4 or 6 vectors and each activation load among 16 rows.
+/// `y[n·ys + r] = (Σj w[r,j] · q[n·qs + j]) · s[r] · sx[n]` for each of the
+/// `sx.len()` vectors, over a pair-packed `rows × cols` matrix: `rows` a multiple
+/// of 8, `cols` even and at most 1024. Every tier gives the scalar product's bits.
+/// The AVX2 and AVX-VNNI tiles share each weight load among 4 or 6 vectors and
+/// each activation load among 16 rows.
 pub fn matmul(
     y: &mut [f32],
     ys: usize,

@@ -142,12 +142,6 @@ impl<P> Guarded<P> {
         &mut self.plugin
     }
 
-    /// Whether a panic failed the instance.
-    #[must_use]
-    pub fn failed(&self) -> bool {
-        self.failed
-    }
-
     /// LADSPA `activate`: runs `reset`, unless the instance failed; a panic fails it.
     pub fn activate(&mut self, reset: impl FnOnce(&mut P)) {
         if !self.failed {
@@ -330,7 +324,7 @@ mod tests {
                 activate(handle);
             }
             run(handle, 3);
-            assert!(guarded(handle).failed(), "{entry}: instance not failed");
+            assert!(guarded(handle).failed, "{entry}: instance not failed");
             assert_eq!(
                 fs::read(&file).unwrap(),
                 b"probe_label",
