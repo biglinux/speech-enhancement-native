@@ -375,22 +375,23 @@ impl Listener {
     }
 
     fn probability(&mut self) -> f32 {
-        if self.use_firered {
-            // The surest of the frames completed in this chunk; the first chunk
-            // completes one, later ones three or four.
-            let mut most = 0.0f32;
-            self.firered.push(&self.chunk, |p| most = most.max(p));
-            return most;
-        }
         let peak = self.chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         if peak < SILENT_PEAK {
             self.silent = self.silent.saturating_add(1);
             if self.silent == SILENT_RESET_CHUNKS {
                 self.detector.reset();
+                self.firered.reset();
             }
-            0.0
+            return 0.0;
+        }
+        self.silent = 0;
+        if self.use_firered {
+            // The surest of the frames completed in this chunk; the first chunk
+            // completes one, later ones three or four.
+            let mut most = 0.0f32;
+            self.firered.push(&self.chunk, |p| most = most.max(p));
+            most
         } else {
-            self.silent = 0;
             self.detector.process(&self.chunk)
         }
     }
@@ -612,6 +613,53 @@ mod tests {
         assert_eq!(gate.decided, 40);
         assert!(!gate.hysteresis.is_open);
         assert!(gate.gain(CHUNK_48K as i64 * 39) <= 0.011);
+    }
+
+    fn speech_48k() -> Vec<f32> {
+        include_bytes!("../../testdata/speech.pcm")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect()
+    }
+
+    /// A fresh stream model is the oracle of one that has heard nothing.
+    fn firered_is_fresh(gate: &mut VoiceGate) -> bool {
+        let chunk: [f32; CHUNK] = std::array::from_fn(|i| 0.1 * (i as f32 * 0.3).sin());
+        let mut heard = Vec::new();
+        gate.listener.firered.push(&chunk, |p| heard.push(p));
+        let mut fresh = Vec::new();
+        StreamVad::new(CHUNK).push(&chunk, |p| fresh.push(p));
+        heard == fresh
+    }
+
+    #[test]
+    fn silence_runs_no_detector() {
+        for firered in [false, true] {
+            let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+            gate.use_firered(firered);
+            // One chunk short of the restart, which would hide a detector that ran.
+            let chunks = SILENT_RESET_CHUNKS as usize - 1;
+            gate.feed(&vec![0.0; CHUNK_48K * chunks]);
+            assert_eq!(gate.decided, chunks as u64);
+            assert_eq!(gate.listener.detector.chunks, 0, "FireRedVAD {firered}");
+            assert!(firered_is_fresh(&mut gate), "FireRedVAD {firered}");
+        }
+    }
+
+    #[test]
+    fn long_silence_restarts_detector() {
+        let speech = speech_48k();
+        for firered in [false, true] {
+            let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+            gate.use_firered(firered);
+            gate.feed(&speech[..CHUNK_48K * 20]);
+            // The resampler's tail keeps the first silent chunk above the silence peak.
+            gate.feed(&vec![0.0; CHUNK_48K * (SILENT_RESET_CHUNKS as usize + 1)]);
+            assert_eq!(gate.listener.detector.chunks, 0, "FireRedVAD {firered}");
+            assert!(firered_is_fresh(&mut gate), "FireRedVAD {firered}");
+        }
     }
 
     #[test]

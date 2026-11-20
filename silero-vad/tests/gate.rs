@@ -54,3 +54,40 @@ fn detectors_open_only_on_speech() {
         );
     }
 }
+
+/// The speech sample for which a gate first opens, fed `silence` samples of digital
+/// silence and then the speech, its output `LAG` behind as in the plugins.
+fn opens_at(firered: bool, silence: usize) -> Option<usize> {
+    let mut x = vec![0.0; silence];
+    x.extend(speech_48k());
+    let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+    gate.use_firered(firered);
+    let mut fed = 0i64;
+    for piece in x.chunks(CHUNK_48K) {
+        gate.feed(piece);
+        for _ in piece {
+            let t = fed - VoiceGate::LAG as i64;
+            if gate.open_over(t, t) {
+                return usize::try_from(t).ok()?.checked_sub(silence);
+            }
+            fed += 1;
+        }
+    }
+    None
+}
+
+/// A fresh gate is the oracle: silence long enough to restart the detector (32
+/// chunks) must not cost the start of the word that follows it.
+#[test]
+fn silence_keeps_word_onset() {
+    for firered in [false, true] {
+        let fresh = opens_at(firered, 0).expect("the gate opens on the speech");
+        for chunks in [33, 40] {
+            let after_silence = opens_at(firered, chunks * CHUNK_48K);
+            assert!(
+                after_silence.is_some_and(|t| t <= fresh),
+                "FireRedVAD {firered}, {chunks} silent chunks: opens at {after_silence:?}, fresh at {fresh}"
+            );
+        }
+    }
+}
