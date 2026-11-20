@@ -1133,6 +1133,7 @@ mod tests {
             Keep::File(path.clone()),
             None,
         );
+        let enrollment = Arc::clone(&instance.enrollment);
         let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut isolating = -1.0f32;
         let mut buf = speech(4);
@@ -1146,14 +1147,12 @@ mod tests {
             run(h, 480);
             assert_eq!(isolating, 0.0);
             run(h, buf.len() as c_ulong);
-            for _ in 0..600 {
-                if path.exists() {
-                    break;
-                }
+            while enrollment.voice.get().is_none() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             run(h, 480);
             assert_eq!(isolating, 1.0);
+            // Joins the worker, which saves the voice once it has set it.
             cleanup(h);
         }
         let saved = read_voice(&path).unwrap();
