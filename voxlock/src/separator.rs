@@ -634,8 +634,8 @@ impl Separator {
             clippy::disallowed_methods,
             reason = "the panic waits for the workers to let go of the job, then resumes"
         )]
-        // SAFETY: a `Model` exists, and `Model::load` refuses CPUs without AVX2
-        // and FMA.
+        // SAFETY: a `Model` exists, and `Model::from_tensors`, which builds every
+        // one, refuses CPUs without AVX2 and FMA.
         let ran = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, &job) }));
         if ran.is_err() {
             job.failed.store(true, Ordering::Release);
@@ -787,7 +787,8 @@ fn serve(mb: &Mailbox, scratch: &mut Scratch) {
         // SAFETY: `frames` keeps the job alive until this worker counts itself done.
         let job = unsafe { &*job };
         if !no_unwind(false, || {
-            // SAFETY: a job exists only after `Model::load` checked AVX2 and FMA.
+            // SAFETY: a job holds a `Model`, which `Model::from_tensors` builds
+            // only on a CPU with AVX2 and FMA.
             unsafe { work(scratch, job) };
             true
         }) {
@@ -1290,11 +1291,14 @@ fn tf_map(me: &mut Scratch, voice: &Voice, tf: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{synthetic_model, synthetic_speech};
+    use crate::tests::{skipped, synthetic_model, synthetic_speech};
 
     // Every task a worker never takes, the caller runs, with the same bits.
     #[test]
     fn runs_alone_without_its_worker() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let wav = synthetic_speech(20 * HOP + N_FFT);
@@ -1321,6 +1325,9 @@ mod tests {
     // separator made after it on the same thread still spreads its workers.
     #[test]
     fn caller_keeps_its_cpus() {
+        if skipped() {
+            return;
+        }
         let cpus = || {
             // SAFETY: zero is an empty set, and the kernel fills at most its size.
             let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -1343,6 +1350,9 @@ mod tests {
     // frames per call change a bit.
     #[test]
     fn output_ignores_thread_count() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let frames = 24;

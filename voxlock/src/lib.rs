@@ -76,14 +76,13 @@ impl Model {
     }
 
     fn read(path: &Path, head: bool) -> Result<Self, String> {
-        #[cfg(target_arch = "x86_64")]
-        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
-            return Err("VoxLock needs a CPU with AVX2 and FMA".into());
-        }
         Self::from_tensors(&tensors::Tensors::read(path)?, head)
     }
 
+    /// Where every `Model` is built, so that one existing proves the CPU runs the
+    /// separator's kernels.
     fn from_tensors(t: &tensors::Tensors, head: bool) -> Result<Self, String> {
+        cpu_support()?;
         let mut planner = RealFftPlanner::new();
         Ok(Self {
             sep: separator::Weights::load(t)?,
@@ -123,6 +122,15 @@ impl Model {
     /// Needs a model from [`Model::load_with_embeddings`].
     pub fn embed(&self, audio: &[f32]) -> Result<[f32; EMBEDDING], String> {
         enroll::embed(&self.enroll, &self.fft, audio)
+    }
+}
+
+/// The separator is compiled for AVX2 and FMA and has no other path.
+fn cpu_support() -> Result<(), String> {
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        Ok(())
+    } else {
+        Err("VoxLock needs a CPU with AVX2 and FMA".into())
     }
 }
 
@@ -257,8 +265,31 @@ mod tests {
         Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
     }
 
+    /// Whether the calling test must return at once, this CPU being unable to run
+    /// the engine: it says so on stderr, past the harness's capture.
+    pub fn skipped() -> bool {
+        use std::io::Write;
+        let Err(why) = cpu_support() else {
+            return false;
+        };
+        let test = std::thread::current();
+        let name = test.name().unwrap_or("a test");
+        let _ = writeln!(std::io::stderr(), "skipped {name}: {why}");
+        true
+    }
+
+    // A model is built exactly where the CPU can run it, whichever CPU this is.
+    #[test]
+    fn model_needs_its_cpu() {
+        let built = Model::from_tensors(&tensors::Tensors::synthetic(), false);
+        assert_eq!(built.is_ok(), cpu_support().is_ok());
+    }
+
     #[test]
     fn enroll_refuses_unusable_samples() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let speech = synthetic_speech(VOICE_LEN);
         assert!(model.enroll(&speech).is_ok());

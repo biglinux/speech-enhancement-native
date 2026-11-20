@@ -904,7 +904,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 mod tests {
     use super::plugin_faults::{self, Plugin};
     use super::*;
-    use crate::tests::{private_dir, synthetic_model, synthetic_speech};
+    use crate::tests::{private_dir, skipped, synthetic_model, synthetic_speech};
 
     const LATENCY_PORT: usize = 2;
     const FAULT_PORT: usize = 3;
@@ -983,6 +983,9 @@ mod tests {
 
     #[test]
     fn panic_in_run_passes_input_through() {
+        if skipped() {
+            return;
+        }
         plugin_faults::panic_passes_input_through(
             &plugin(),
             concat!(module_path!(), "::panic_in_run_passes_input_through"),
@@ -991,6 +994,9 @@ mod tests {
 
     #[test]
     fn hostile_input_stays_finite() {
+        if skipped() {
+            return;
+        }
         plugin_faults::hostile_input_stays_finite(
             &plugin(),
             concat!(module_path!(), "::hostile_input_stays_finite"),
@@ -999,6 +1005,9 @@ mod tests {
 
     #[test]
     fn poisoned_state_recovers() {
+        if skipped() {
+            return;
+        }
         plugin_faults::poisoned_state_recovers(
             &plugin(),
             concat!(module_path!(), "::poisoned_state_recovers"),
@@ -1023,6 +1032,9 @@ mod tests {
     // Without a voice the output is the full-band input, `LATENCY` samples late.
     #[test]
     fn passthrough_reports_its_latency() {
+        if skipped() {
+            return;
+        }
         let x = tones(24000);
         let (y, ports) = run_plugin(passing(), &x, 480);
         assert_eq!(ports, [LATENCY as f32, 0.0, 0.0]);
@@ -1033,6 +1045,9 @@ mod tests {
     // the cross-fade joins aligned signals: its best match, and a close one.
     #[test]
     fn round_trip_has_the_same_latency() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let x = tones(24000);
         let (mut down, mut up, mut stream) =
@@ -1056,6 +1071,9 @@ mod tests {
 
     #[test]
     fn output_ignores_block_size() {
+        if skipped() {
+            return;
+        }
         let x = speech(1);
         let (want, ports) = run_plugin(with_voice(), &x, 480);
         assert_eq!(ports, [LATENCY as f32, 0.0, 1.0]);
@@ -1092,6 +1110,9 @@ mod tests {
     // voice it enrolled all stay off the heap.
     #[test]
     fn run_never_allocates() {
+        if skipped() {
+            return;
+        }
         for instance in [
             with_voice(),
             Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
@@ -1124,6 +1145,9 @@ mod tests {
     // and saves the 3 s it enrolled, readable by its owner only.
     #[test]
     fn enrolls_from_speech_and_saves_it() {
+        if skipped() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let dir = private_dir("enroll");
         let path = dir.join("voxlock-native/voice.f32");
@@ -1195,6 +1219,9 @@ mod tests {
     // process, which the host makes on a seek.
     #[test]
     fn learned_voice_outlives_its_instance() {
+        if skipped() {
+            return;
+        }
         let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Process, None);
         let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
         let mut buf = speech(4);
@@ -1219,6 +1246,9 @@ mod tests {
     // speech; off, it runs throughout.
     #[test]
     fn gate_rests_without_speech() {
+        if skipped() {
+            return;
+        }
         let mut input = speech(1);
         let talk = input.len();
         input.resize(talk + 3 * 48000, 0.0);
@@ -1293,6 +1323,9 @@ mod tests {
     // before, closes on it.
     #[test]
     fn unplugged_raw_reads_as_silence() {
+        if skipped() {
+            return;
+        }
         let dry = speech(2);
         let half = dry.len() / 2;
         let (mut buf, mut raw) = (dry.clone(), dry.clone());
@@ -1353,6 +1386,9 @@ mod tests {
     // fall by the depth, and the speech stays from its first word on.
     #[test]
     fn raw_gate_keeps_only_speech() {
+        if skipped() {
+            return;
+        }
         let lead = 1919;
         let talk = speech(1);
         let [on, off] = gated_and_plain(&talk, 48_000, lead, 480);
@@ -1374,6 +1410,9 @@ mod tests {
     // and has fallen silent during the output's last words.
     #[test]
     fn largest_lead_reads_its_decisions() {
+        if skipped() {
+            return;
+        }
         let talk = speech(1);
         let [on, off] = gated_and_plain(&talk, MAX_LEAD + LATENCY + SLICE, MAX_LEAD, SLICE);
         let at = |t: usize| t + MAX_LEAD + LATENCY;
