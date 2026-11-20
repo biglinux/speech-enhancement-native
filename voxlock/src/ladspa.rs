@@ -54,6 +54,11 @@ const LOUD: f32 = 1e-6;
 /// The probability a chunk needs to join the enrollment: Silero's usual
 /// threshold, stricter than the gate's, so the voice sample holds clear speech.
 const SPEECH: f32 = 0.5;
+/// The longest `Raw lead` the port takes: a second.
+const MAX_LEAD: usize = 48000;
+// The gate still remembers its decision for the output a whole slice, the
+// latency and that lead behind the `Raw` it has heard.
+const _: () = assert!(MAX_LEAD + LATENCY + SLICE <= VoiceGate::REMEMBERED);
 /// A voice file holds at most this many samples.
 const VOICE_LIMIT: usize = 30 * SAMPLE_RATE;
 
@@ -160,7 +165,7 @@ static HINTS: [Hint; PORT_COUNT] = [
     Hint {
         descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_INTEGER | HINT_DEFAULT_MINIMUM,
         lower: 0.0,
-        upper: 48000.0,
+        upper: MAX_LEAD as f32,
     },
     // Off. Above 0, with `Raw` connected, it attenuates the output by that many dB
     // while the detector hears no speech in `Raw`, and the separator rests;
@@ -562,7 +567,8 @@ impl Instance {
         if self.first_run && n > 0 {
             self.raw_gated = !raw.is_null() && depth > 0.0;
             self.lead = control(self.ports[LEAD_PORT])
-                .map_or(0.0, |v| v.clamp(0.0, 48000.0).round()) as usize;
+                .map_or(0.0, |v| v.clamp(0.0, MAX_LEAD as f32).round())
+                as usize;
             let firered = control(self.ports[DETECTOR_PORT]).is_some_and(|v| v >= 0.5);
             self.voice_gate.use_firered(firered);
             self.first_run = false;
@@ -1322,6 +1328,27 @@ mod tests {
         );
     }
 
+    /// A microphone on `Raw`, faint noise with `talk` from its sample 96000 and
+    /// `tail` samples after it, and on `Input` what a denoiser gives `lead` samples
+    /// later: the plugin's output with the voice gate at 40 dB, and without it.
+    fn gated_and_plain(talk: &[f32], tail: usize, lead: usize, block: usize) -> [Vec<f32>; 2] {
+        let mut state: u32 = 7;
+        let mut raw: Vec<f32> = (0..96_000 + talk.len() + tail)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((f64::from(state >> 8) / 16_777_216.0 - 0.5) as f32) * 0.02
+            })
+            .collect();
+        for (r, s) in raw[96_000..].iter_mut().zip(talk) {
+            *r += s;
+        }
+        let mut main = vec![0.0; lead];
+        main.extend_from_slice(&raw[..raw.len() - lead]);
+        let controls = [(LEAD_PORT, lead as f32), (DEPTH_PORT, 40.0)];
+        [&controls[..], &controls[..1]]
+            .map(|controls| run_with_raw(passing(), &main, &raw, controls, block))
+    }
+
     // Fed the microphone on `Raw`, ahead of a denoiser that delays it by `lead`,
     // the plugin gates its output as the denoiser's voice gate would: the pauses
     // fall by the depth, and the speech stays from its first word on.
@@ -1329,21 +1356,7 @@ mod tests {
     fn raw_gate_keeps_only_speech() {
         let lead = 1919;
         let talk = speech(1);
-        let mut state: u32 = 7;
-        let mut raw: Vec<f32> = (0..48_000 * 3 + talk.len())
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((f64::from(state >> 8) / 16_777_216.0 - 0.5) as f32) * 0.02
-            })
-            .collect();
-        for (r, s) in raw[96_000..].iter_mut().zip(&talk) {
-            *r += s;
-        }
-        let mut main = vec![0.0; lead];
-        main.extend_from_slice(&raw[..raw.len() - lead]);
-        let controls = [(LEAD_PORT, lead as f32), (DEPTH_PORT, 40.0)];
-        let on = run_with_raw(passing(), &main, &raw, &controls, 480);
-        let off = run_with_raw(passing(), &main, &raw, &[(LEAD_PORT, lead as f32)], 480);
+        let [on, off] = gated_and_plain(&talk, 48_000, lead, 480);
         // Raw sample `t` comes out at `t + lead + LATENCY`.
         let at = |t: usize| t + lead + LATENCY;
         let pause = at(24_000)..at(96_000 - 4_800);
@@ -1354,5 +1367,22 @@ mod tests {
             let ratio = rms(&on[words.clone()]) / rms(&off[words]);
             assert!(ratio > kept, "{len} samples from the onset keep {ratio}");
         }
+    }
+
+    // At the largest lead each output still gets the decision made for its own
+    // `Raw` sample. The newest decision, which a forgetful gate answers with,
+    // differs twice: `Raw` already speaks during the end of the output's pause,
+    // and has fallen silent during the output's last words.
+    #[test]
+    fn largest_lead_reads_its_decisions() {
+        let talk = speech(1);
+        let [on, off] = gated_and_plain(&talk, MAX_LEAD + LATENCY + SLICE, MAX_LEAD, SLICE);
+        let at = |t: usize| t + MAX_LEAD + LATENCY;
+        let kept = |r: std::ops::Range<usize>| rms(&on[r.clone()]) / rms(&off[r]);
+        let pause = kept(at(48_000)..at(96_000 - 4_800));
+        assert!(pause <= 0.05, "the pause keeps {pause}");
+        let end = 96_000 + talk.len();
+        let words = kept(at(end - 24_000)..at(end - 2_000));
+        assert!(words > 0.9, "the last words keep {words}");
     }
 }
