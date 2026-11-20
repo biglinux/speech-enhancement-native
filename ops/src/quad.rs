@@ -9,6 +9,13 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    /// Calls on this thread that took a SIMD path: the paths give the scalar bits,
+    /// so no result shows which one ran.
+    static SIMD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Repacks a row-major `rows × cols` matrix, `rows` a multiple of 8 and `cols`
 /// of 4.
 pub fn pack_quads(w: &[i8], rows: usize, cols: usize) -> Vec<i8> {
@@ -28,13 +35,15 @@ pub fn pack_quads(w: &[i8], rows: usize, cols: usize) -> Vec<i8> {
 pub fn quantize_u8(x: &[f32], out: &mut [u8]) -> (f32, f32) {
     assert!(out.len() >= x.len(), "quantize_u8: output too short");
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was just detected.
+    if crate::simd_levels().avx2 {
+        #[cfg(test)]
+        SIMD_CALLS.set(SIMD_CALLS.get() + 1);
+        // SAFETY: `simd_levels` found AVX2.
         let (lo, hi) = unsafe { range_avx2(x) };
         let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
         let zero = (-lo / scale).round();
         if lo.is_finite() && hi.is_finite() && scale.is_normal() {
-            // SAFETY: AVX2 was just detected and `out` holds `x.len()` values.
+            // SAFETY: `simd_levels` found AVX2, and `out` holds `x.len()` values.
             unsafe { quantize_avx2(x, out, scale, zero) };
             return (scale, zero);
         }
@@ -144,8 +153,10 @@ pub fn matmul_w8a8(
     }
     assert!(y.len() >= (n - 1) * ys + rows && q.len() >= (n - 1) * qs + cols);
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni") {
-        // SAFETY: AVX2 and AVX-VNNI were just detected; the asserts above give the
+    if crate::simd_levels().avx_vnni {
+        #[cfg(test)]
+        SIMD_CALLS.set(SIMD_CALLS.get() + 1);
+        // SAFETY: `simd_levels` found AVX2 and AVX-VNNI; the asserts above give the
         // shapes.
         unsafe { vnni_many(y, ys, w, sums, s, q, qs, sx, zero, rows, cols) };
         return;
@@ -320,6 +331,34 @@ mod tests {
             seed ^= seed << 5;
             seed
         }
+    }
+
+    // Under a diagnostic cap both entry points stay scalar; without one, each takes
+    // the path the CPU has.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn caps_keep_paths_scalar() {
+        let capped = cfg!(any(feature = "force-sse41", feature = "force-avx1"));
+        let avx2 = !capped && is_x86_feature_detected!("avx2");
+        let vnni = avx2 && is_x86_feature_detected!("avxvnni");
+        quantize_u8(&[0.0, 1.0], &mut [0; 2]);
+        assert_eq!(SIMD_CALLS.get(), usize::from(avx2), "quantize_u8");
+        let (mut y, w, q) = ([0.0; 8], [1; 32], [1; 4]);
+        matmul_w8a8(
+            &mut y,
+            8,
+            &w,
+            &[4; 8],
+            &[1.0; 8],
+            &q,
+            4,
+            &[1.0],
+            &[0.0],
+            8,
+            4,
+        );
+        let simd = usize::from(avx2) + usize::from(vnni);
+        assert_eq!(SIMD_CALLS.get(), simd, "matmul_w8a8");
     }
 
     // The SIMD quantizer gives the formula's bits. `0..=255` makes the scale 1,

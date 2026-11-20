@@ -27,9 +27,9 @@ compile_error!(
 );
 
 use std::ffi::{CStr, c_void};
-use std::fs::{self, DirBuilder};
-use std::io::Write;
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
@@ -142,12 +142,6 @@ impl<P> Guarded<P> {
         &mut self.plugin
     }
 
-    /// Whether a panic failed the instance.
-    #[must_use]
-    pub fn failed(&self) -> bool {
-        self.failed
-    }
-
     /// LADSPA `activate`: runs `reset`, unless the instance failed; a panic fails it.
     pub fn activate(&mut self, reset: impl FnOnce(&mut P)) {
         if !self.failed {
@@ -196,7 +190,20 @@ impl<P> Guarded<P> {
             .recursive(true)
             .mode(0o700)
             .create(&dir)
-            .and_then(|()| fs::write(&file, self.label.to_bytes()));
+            .and_then(|()| match fs::remove_file(&file) {
+                // A dead process had this pid and address, or the path was planted.
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
+            // `create_new` never opens through a link.
+            .and_then(|()| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&file)
+            })
+            .and_then(|mut fault| fault.write_all(self.label.to_bytes()));
         match written {
             Ok(()) => self.fault_file = Some(file),
             Err(e) => {
@@ -229,6 +236,7 @@ impl<P> Drop for Guarded<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// Doubles its input into its output, counts its runs, and panics in the call
     /// `panic_in` names.
@@ -248,12 +256,17 @@ mod tests {
         }
     }
 
-    /// A probe behind its guard, its fault files under `dir`.
-    fn probe(dir: &std::path::Path) -> *mut c_void {
+    /// A probe behind its guard, and the runtime directory its fault files go under,
+    /// named for `test`.
+    fn probe(test: &str) -> (PathBuf, *mut c_void) {
+        let dir =
+            std::env::temp_dir().join(format!("plugin-guard-test-{}-{test}", std::process::id()));
+        // Created here and private, so nothing else can have planted it.
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let handle = instantiate(c"probe_label", || Some(Probe::new()));
         // SAFETY: a live handle from `instantiate` over a `Probe`.
-        unsafe { instance::<Probe>(handle) }.unwrap().runtime_dir = Some(dir.to_path_buf());
-        handle
+        unsafe { instance::<Probe>(handle) }.unwrap().runtime_dir = Some(dir.clone());
+        (dir, handle)
     }
 
     fn guarded<'a>(handle: *mut c_void) -> &'a mut Guarded<Probe> {
@@ -290,9 +303,7 @@ mod tests {
     #[test]
     fn panic_fails_instance_to_pass_through() {
         for entry in ["activate", "run"] {
-            let dir = std::env::temp_dir()
-                .join(format!("plugin-guard-test-{}-{entry}", std::process::id()));
-            let handle = probe(&dir);
+            let (dir, handle) = probe(entry);
             let file = dir.join(format!(
                 "bigsound/faults/{}-{:x}",
                 std::process::id(),
@@ -313,7 +324,7 @@ mod tests {
                 activate(handle);
             }
             run(handle, 3);
-            assert!(guarded(handle).failed(), "{entry}: instance not failed");
+            assert!(guarded(handle).failed, "{entry}: instance not failed");
             assert_eq!(
                 fs::read(&file).unwrap(),
                 b"probe_label",
@@ -331,6 +342,34 @@ mod tests {
             // SAFETY: the handle is live and not used again.
             unsafe { cleanup::<Probe>(handle) };
             assert!(!file.exists(), "{entry}: fault file left behind");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn fault_file_replaces_planted_path() {
+        for planted in ["link", "leftover"] {
+            let (dir, handle) = probe(planted);
+            let faults = dir.join("bigsound/faults");
+            let file = faults.join(format!("{}-{:x}", std::process::id(), handle.addr()));
+            let victim = dir.join("victim");
+            fs::create_dir_all(&faults).unwrap();
+            fs::write(&victim, b"kept").unwrap();
+            if planted == "link" {
+                std::os::unix::fs::symlink(&victim, &file).unwrap();
+            } else {
+                fs::write(&file, b"an earlier process's label").unwrap();
+            }
+
+            guarded(handle).plugin().panic_in = "activate";
+            activate(handle);
+            let metadata = fs::symlink_metadata(&file).unwrap();
+            assert!(metadata.is_file(), "{planted}: not a regular file");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600, "{planted}");
+            assert_eq!(fs::read(&file).unwrap(), b"probe_label", "{planted}");
+            assert_eq!(fs::read(&victim).unwrap(), b"kept", "{planted}");
+            // SAFETY: the handle is live and not used again.
+            unsafe { cleanup::<Probe>(handle) };
             fs::remove_dir_all(dir).unwrap();
         }
     }
