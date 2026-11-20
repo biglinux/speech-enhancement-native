@@ -20,9 +20,13 @@ tier.
 | `dpdfnet-native` | DPDFNet-2 48 kHz HR noise suppression | `/usr/lib/ladspa/libdpdfnet_native.so` | `dpdfnet_native_48hr` |
 | | The same model over whole files, on several threads ([how](docs/dpdfnet.md#whole-recordings)) | `/usr/bin/dpdfnet-enhance` | |
 | `gtcrn-aec-native` | GTCRN-AEC echo cancellation | `/usr/lib/spa-0.2/aec/libspa-aec-gtcrn.so` | `library.name = aec/libspa-aec-gtcrn` |
+| `voxlock-native` | VoxLock target-speaker extraction ([which label](docs/voxlock.md#plugin)) | `/usr/lib/ladspa/libvoxlock.so` | `voxlock_native`, `voxlock_native_raw`, `voxlock_native_media` |
+| | The same model over a whole call | `/usr/bin/voxlock-isolate` | |
+| | The speakers of a recording, one file each ([how](docs/voxlock.md#speakers-of-a-recording)) | `/usr/bin/voxlock-diarize` | |
 
 All plugins take mono at 48 kHz (the limiter at any rate) and accept any host
-block size. The DeepFilterNet3
+block size. They run on any x86-64 CPU, except VoxLock, which needs AVX2 and
+FMA. The DeepFilterNet3
 and DPDFNet plugins include a voice gate that mutes the output while nobody
 speaks, with Silero or, by choice, FireRedVAD as its detector, at one of five
 sensitivity levels. It raises the latency of every engine to 66 ms, from 40 ms
@@ -45,6 +49,7 @@ CPU seconds per minute of audio, one core, measured with `perf stat`
 | GTCRN-AEC (16 kHz core) | 1.2 | 7.2 |
 | Voice gate with Silero, added to any engine | 0.33 | not measured |
 | Voice gate with FireRedVAD, added to any engine | 0.55 | not measured |
+| VoxLock ([by block size](docs/voxlock.md#engine)) | 23 | does not run (no AVX2) |
 
 ## Build
 
@@ -52,7 +57,7 @@ Rust 1.98.1 or newer (`rust-toolchain.toml`).
 
 ```sh
 cargo build --release --locked \
-    -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn
+    -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock
 
 cargo test --release --locked --workspace
 ```
@@ -63,12 +68,16 @@ unwinding: the plugins refuse to build with `panic = "abort"`.
 
 The tests use the models in the repository.
 
-`pkgbuild/PKGBUILD` builds the three packages the same way.
+`pkgbuild/PKGBUILD` builds the four packages the same way. It also downloads
+VoxLock's checkpoint and turns it into the model file `voxlock-native` installs
+(`voxlock-bundle`); the other models are in the repository.
 
 ## Layout
 
 ```text
 ops/              int8/SIMD kernels and resampler shared by all engines
+plugin-guard/     what every plugin does at its C entry points: catch a panic,
+                  pass the input through, clean the host's samples
 deepfilternet3/   DeepFilterNet3 engine, its LADSPA plugin crate, CLI and
                   benchmark, weight quantizer
 silero-vad/       Silero VAD and the voice gate of the denoiser plugins
@@ -78,7 +87,10 @@ limiter-ladspa/   peak limiter
 dpdfnet/          DPDFNet engine, model bundle, export tools
 gtcrn-aec/        GTCRN-AEC engine, PipeWire SPA plugin, model, evaluation harness
 voxlock/          VoxLock target-speaker extraction engine, LADSPA plugin, whole-call
-                  CLI, numpy reference and scorer (not packaged yet)
+                  and diarization tools, numpy reference and scorer
+pyannote-segmentation/
+                  pyannote's segmentation model, which voxlock-diarize uses to
+                  find who speaks when
 pkgbuild/         Arch/BigLinux split package
 testdata/         synthetic speech and the allocation counter shared by the tests
 docs/             design notes per engine and performance method
@@ -89,7 +101,9 @@ docs/             design notes per engine and performance method
 - [DeepFilterNet3](docs/deepfilternet3.md)
 - [DPDFNet](docs/dpdfnet.md)
 - [GTCRN-AEC](docs/gtcrn-aec.md)
+- [FireRedVAD](docs/firered-vad.md)
 - [VoxLock](docs/voxlock.md)
+- [pyannote segmentation](docs/pyannote-segmentation.md)
 - [Performance and numerical rules](docs/performance.md)
 
 ## License
