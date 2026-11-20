@@ -5,6 +5,8 @@
 - Intel Core i3-2375M (Sandy Bridge, 2011): AVX without AVX2, FMA or VNNI,
   3 MB L3, 1.5 GHz. This is the machine a change has to help.
 - Intel Core i5-13400: AVX2, FMA, AVX-VNNI, hybrid P/E cores. Measure on a P-core.
+- AMD Ryzen 7 5700U: AVX2 and FMA without VNNI, the second machine of the
+  [VoxLock](voxlock.md) figures, which the i3 cannot run.
 
 ## Current cost
 
@@ -32,7 +34,8 @@ taskset -c 4 perf stat -e task-clock,cycles:u,instructions:u -- <command>
 
 ## Build rules
 
-- **No `target-cpu`.** The packages run on any x86-64. Wider SIMD is reached only
+- **No `target-cpu`.** The packages run on any x86-64, except `voxlock-native`,
+  whose engine refuses a CPU without AVX2 and FMA. Wider SIMD is reached only
   through `#[target_feature]` functions chosen at runtime by `simd_tier()`
   (0 scalar, 1 SSE4.1, 2 AVX, 3 AVX2+FMA), which is resolved once and cached.
   The diagnostic features `force-sse41` and `force-avx1` cap that tier, to
@@ -46,8 +49,8 @@ taskset -c 4 perf stat -e task-clock,cycles:u,instructions:u -- <command>
   ABI (`plugin-guard` refuses `panic = "abort"`). A bounds check that can unwind
   after a store keeps a loop scalar, which made the GTCRN-AEC DAF 18% slower in
   instructions; its update loops cut their slices to length before the loop.
-- `cargo test` always builds with unwinding. Do not benchmark binaries that were
-  left in `target/` by a test run.
+- Benchmark the release build only. The dev profile, which `cargo test` uses,
+  is optimized just enough to run the suite and keeps the overflow checks.
 
 ## Measured and rejected
 
