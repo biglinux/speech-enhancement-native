@@ -649,6 +649,34 @@ mod tests {
         );
     }
 
+    /// The model file with the two dims of `erb.bm` swapped keeps its bytes and
+    /// element counts, so the GGUF reader accepts it and only the schema can refuse.
+    #[test]
+    fn reshaped_tensor_fails_model_load() {
+        let mut bytes = std::fs::read(test_model::model_path()).unwrap();
+        // A tensor record: the name as a length-prefixed string, the rank, the dims.
+        let name = b"erb.bm";
+        let mut record = (name.len() as u64).to_le_bytes().to_vec();
+        record.extend(name);
+        record.extend(2u32.to_le_bytes());
+        let dims = bytes
+            .windows(record.len())
+            .position(|window| window == record)
+            .expect("erb.bm record")
+            + record.len();
+        let (first, second) = bytes[dims..dims + 16].split_at_mut(8);
+        first.swap_with_slice(second);
+        let path = std::env::temp_dir().join(format!(
+            "gtcrn-aec-reshaped-tensor-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = Model::load(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let error = loaded.err().expect("a model with a reshaped tensor loaded");
+        assert!(error.contains("erb.bm"), "{error}");
+    }
+
     #[test]
     fn semantically_wrong_model_fails_to_load() {
         let mut geometry = Geometry {
