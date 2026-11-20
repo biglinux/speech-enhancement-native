@@ -137,7 +137,11 @@ impl Tensors {
     /// quantized per row: as a bundle stores it, in `name.q` and `name.scale`, or
     /// from the f32 tensor.
     pub fn int8(&self, name: &str, shape: &[usize]) -> Result<Int8, String> {
-        let (rows, cols) = (shape[0], shape[1..].iter().product());
+        let (rows, cols) = (shape[0], value_count(name, &shape[1..])?);
+        // With a column, every row has a value in the file, whose size bounds them.
+        if cols == 0 {
+            return Err(format!("tensor {name}: a matrix without columns"));
+        }
         let q_name = format!("{name}.q");
         if !self.index.contains_key(&q_name) {
             return Ok(Int8::quantize(&self.get(name, shape)?, rows, cols));
@@ -174,7 +178,7 @@ impl Tensors {
                 e.dtype, e.shape
             ));
         }
-        if e.end - e.start != shape.iter().product::<usize>() * size {
+        if value_count(name, shape)?.checked_mul(size) != Some(e.end - e.start) {
             return Err(format!(
                 "tensor {name}: byte range does not match its shape"
             ));
@@ -199,6 +203,14 @@ impl Tensors {
         out.sort_by_key(|e| e.0);
         out
     }
+}
+
+/// How many values `shape` holds; a product past `usize` is refused.
+fn value_count(name: &str, shape: &[usize]) -> Result<usize, String> {
+    shape
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| format!("tensor {name}: shape {shape:?} is too large"))
 }
 
 #[cfg(test)]
@@ -243,6 +255,24 @@ mod tests {
                 .get("a", &[3])
                 .is_err()
         );
+    }
+
+    // A shape sizes nothing before its values are known to be in the file: one
+    // whose product overflows is refused, and so are rows without columns.
+    #[test]
+    fn refuses_hostile_shapes() {
+        for (shape, readable) in [
+            ("[4294967296,4294967296]", false),
+            ("[4611686018427387904,4]", false),
+            ("[4611686018427387904,2]", false),
+            ("[18446744073709551615,0]", true),
+        ] {
+            let h = format!(r#"{{"a":{{"dtype":"F32","shape":{shape},"data_offsets":[0,0]}}}}"#);
+            let t = Tensors::parse(file(&h, &[])).unwrap();
+            let dims = t.entries()[0].2.to_vec();
+            assert_eq!(t.get("a", &dims).is_ok(), readable, "{shape}");
+            assert!(t.int8("a", &dims).is_err(), "{shape}");
+        }
     }
 
     #[test]
