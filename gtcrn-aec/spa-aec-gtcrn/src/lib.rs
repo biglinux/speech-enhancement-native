@@ -19,6 +19,8 @@
 //!
 //! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state
 //! where the engine runs and checks the fault contract through the SPA interface.
+//! `heap_calls` (tests only, from `testdata/`) is the counting allocator behind
+//! the checks that `Engine::run` never touches the heap.
 
 #![allow(non_camel_case_types)]
 
