@@ -38,7 +38,7 @@ pub use conv::{depthwise_1x3, dw_row_k3s1_accum, dw_row_k3s2_accum, pointwise_co
 #[cfg(target_arch = "x86_64")]
 pub use gru::{exp8, sigmoid8, tanh8};
 pub use gru::{gru_cell_packed, gru_update, gru8};
-pub use matvec::{grouped_linear, matvec_t};
+pub use matvec::{grouped_linear, matmul_t, matvec_t};
 pub use packed::{matmul as matmul_w8a16, matvec as matvec_w8a16};
 pub use quad::{matmul_w8a8, pack_quads, quantize_u8};
 pub use quant::quantize_i16;

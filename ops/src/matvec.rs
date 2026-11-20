@@ -38,6 +38,130 @@ fn matvec_on(tier: u8, y: &mut [f32], a: &[f32], x: &[f32], m: usize, n: usize) 
     }
 }
 
+/// `y[r][..n] += x[r·xs..][..m] · A[m][n]` for each of `rows` rows, `y`
+/// row-major; rows of `x` may overlap, as a strided convolution's windows do. Each output sums over `i = 0..m` in
+/// order onto its value; AVX2 fuses each step's multiply and add. Its tiles of 6
+/// rows by 16 columns share each load of `A` among 6 rows and keep 12
+/// accumulators, enough to cover the FMA latency.
+pub fn matmul_t(y: &mut [f32], a: &[f32], x: &[f32], xs: usize, rows: usize, m: usize, n: usize) {
+    matmul_on(simd_tier(), y, a, x, xs, rows, m, n);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_on(
+    tier: u8,
+    y: &mut [f32],
+    a: &[f32],
+    x: &[f32],
+    xs: usize,
+    rows: usize,
+    m: usize,
+    n: usize,
+) {
+    if rows == 0 {
+        return;
+    }
+    assert!(y.len() >= rows * n && x.len() >= (rows - 1) * xs + m && a.len() >= m * n);
+    #[cfg(target_arch = "x86_64")]
+    if tier == 3 {
+        // SAFETY: tier 3 means AVX2+FMA; the assert above gives the lengths.
+        return unsafe { matmul_avx2(y, a, x, xs, rows, m, n) };
+    }
+    let _ = tier;
+    for r in 0..rows {
+        let (xr, yr) = (&x[r * xs..r * xs + m], &mut y[r * n..r * n + n]);
+        for i in 0..m {
+            let row = &a[i * n..i * n + n];
+            for j in 0..n {
+                yr[j] += xr[i] * row[j];
+            }
+        }
+    }
+}
+
+/// # Safety
+/// AVX2 and FMA, and the lengths [`matmul_on`] asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matmul_avx2(
+    y: &mut [f32],
+    a: &[f32],
+    x: &[f32],
+    xs: usize,
+    rows: usize,
+    m: usize,
+    n: usize,
+) {
+    let mut r = 0;
+    while r < rows {
+        // SAFETY: rows `r..r + R` are in bounds by the caller's lengths.
+        unsafe {
+            match rows - r {
+                1 => tile::<1>(y, a, x, xs, r, m, n),
+                2 => tile::<2>(y, a, x, xs, r, m, n),
+                3 => tile::<3>(y, a, x, xs, r, m, n),
+                4 => tile::<4>(y, a, x, xs, r, m, n),
+                5 => tile::<5>(y, a, x, xs, r, m, n),
+                _ => tile::<6>(y, a, x, xs, r, m, n),
+            }
+        }
+        r += 6;
+    }
+}
+
+/// Rows `r..r + R` of [`matmul_avx2`].
+///
+/// # Safety
+/// As [`matmul_avx2`], with `r + R <= rows`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile<const R: usize>(
+    y: &mut [f32],
+    a: &[f32],
+    x: &[f32],
+    xs: usize,
+    r: usize,
+    m: usize,
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    let wide = n / 16 * 16;
+    for j in (0..wide).step_by(16) {
+        // SAFETY: every index stays below the asserted lengths: rows `r..r + R`,
+        // columns `j..j + 16` of `y` and of each row of `A`.
+        unsafe {
+            let mut acc = [[_mm256_setzero_ps(); 2]; R];
+            for (q, acc) in acc.iter_mut().enumerate() {
+                let p = y.as_ptr().add((r + q) * n + j);
+                *acc = [_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8))];
+            }
+            for i in 0..m {
+                let p = a.as_ptr().add(i * n + j);
+                let (w0, w1) = (_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8)));
+                for (q, acc) in acc.iter_mut().enumerate() {
+                    let v = _mm256_set1_ps(*x.get_unchecked((r + q) * xs + i));
+                    acc[0] = _mm256_fmadd_ps(v, w0, acc[0]);
+                    acc[1] = _mm256_fmadd_ps(v, w1, acc[1]);
+                }
+            }
+            for (q, acc) in acc.iter().enumerate() {
+                let p = y.as_mut_ptr().add((r + q) * n + j);
+                _mm256_storeu_ps(p, acc[0]);
+                _mm256_storeu_ps(p.add(8), acc[1]);
+            }
+        }
+    }
+    for q in 0..R {
+        for j in wide..n {
+            let mut s = y[(r + q) * n + j];
+            for i in 0..m {
+                s = x[(r + q) * xs + i].mul_add(a[i * n + j], s);
+            }
+            y[(r + q) * n + j] = s;
+        }
+    }
+}
+
 /// Grouped linear (einsum `g i -> g o`): per group, `y_g = W_gᵀ · x_g`, with `W_g`
 /// laid out `[in_per_group][out_per_group]`.
 pub fn grouped_linear(
@@ -204,6 +328,42 @@ mod tests {
         (0..n)
             .map(|i| ((i * 71 + seed) % 257) as f32 / 128.0 - 1.0)
             .collect()
+    }
+
+    // Every row count of a tile, every column tail and overlapping input rows,
+    // onto existing values.
+    #[test]
+    fn matmul_matches_reference_bits() {
+        for rows in [1usize, 2, 3, 4, 5, 6, 7, 11, 13] {
+            for (m, n) in [(1usize, 16usize), (7, 32), (64, 48), (130, 21), (33, 192)] {
+                for xs in [m, m + 3, m.div_ceil(2)] {
+                    let (a, x) = (values(m * n, 1), values((rows - 1) * xs + m, 5));
+                    let start = values(rows * n, 9);
+                    for tier in 0..=simd_tier() {
+                        let mut y = start.clone();
+                        matmul_on(tier, &mut y, &a, &x, xs, rows, m, n);
+                        for r in 0..rows {
+                            for j in 0..n {
+                                let mut want = start[r * n + j];
+                                for i in 0..m {
+                                    let (p, q) = (x[r * xs + i], a[i * n + j]);
+                                    want = if tier == 3 {
+                                        p.mul_add(q, want)
+                                    } else {
+                                        want + p * q
+                                    };
+                                }
+                                assert_eq!(
+                                    y[r * n + j].to_bits(),
+                                    want.to_bits(),
+                                    "tier {tier} {rows}x{m}x{n} stride {xs}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Covers every tile boundary of both widths, and checks that nothing past `n`
