@@ -45,16 +45,10 @@ def perceptual(est: np.ndarray, clean: np.ndarray, rate: int) -> dict:
     e, c = _to16k(est[:n], rate), _to16k(clean[:n], rate)
     m = min(len(e), len(c))
     e, c = e[:m], c[:m]
-    out = {}
-    try:
-        out["PESQ"] = round(float(_pesq(16000, c, e, "wb")), 2)
-    except Exception:
-        pass
-    try:
-        out["STOI"] = round(float(_stoi(c, e, 16000, extended=False)), 3)
-    except Exception:
-        pass
-    return out
+    return {
+        "PESQ": round(float(_pesq(16000, c, e, "wb")), 2),
+        "STOI": round(float(_stoi(c, e, 16000, extended=False)), 3),
+    }
 
 
 FRAME = 0.02  # 20 ms analysis frames for activity/segmental metrics

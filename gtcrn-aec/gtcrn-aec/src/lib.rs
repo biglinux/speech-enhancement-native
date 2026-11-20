@@ -3,6 +3,8 @@
 //! end from `ggml/daf_frontend.cpp`, at 16 kHz in 256-sample hops. `run_aec`
 //! mirrors LocalVQE's whole-file mode; `Streamer` is the per-hop path the
 //! PipeWire plugin drives. Accuracy against the reference: `docs/gtcrn-aec.md`.
+//!
+//! `test_model` (tests only) loads the model every test runs on.
 
 pub mod daf;
 mod erb;
@@ -11,6 +13,8 @@ pub mod gguf;
 pub mod hbaec;
 pub mod model;
 pub mod stft;
+#[cfg(test)]
+mod test_model;
 
 use gguf::Gguf;
 
@@ -350,16 +354,6 @@ impl Model {
 mod tests {
     use super::*;
 
-    const SHIPPED_MODEL: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../model/localvqe-pi-aec-v1-49k-f32.gguf"
-    );
-
-    fn model() -> Model {
-        let path = std::env::var("AEC_GTCRN_GGUF").unwrap_or_else(|_| SHIPPED_MODEL.into());
-        Model::load(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
-    }
-
     fn noise(n: usize, mut seed: u32) -> Vec<f32> {
         (0..n)
             .map(|_| {
@@ -395,7 +389,7 @@ mod tests {
 
     #[test]
     fn non_dft_stft_matrices_are_rejected() {
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, icos, isin, _] = m.stft_tensors();
         assert!(stft::dft_window(wcos, wsin, icos, isin).is_some());
         let mut bent = wcos.to_vec();
@@ -406,7 +400,7 @@ mod tests {
 
     #[test]
     fn stft_istft_round_trips() {
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, icos, isin, win2] = m.stft_tensors();
         let l = stft::HOP * 40;
         let sig = noise(l, 0x1234_5678);
@@ -450,13 +444,13 @@ mod tests {
     }
 
     // The oracle is the LocalVQE `gtcrn.cpp` reference run on the same GGUF by
-    // eval/dump_gtcrn.cpp: AEC_GTCRN_FIXTURES holds its input spectra
+    // gtcrn-aec/eval/dump_gtcrn.cpp: AEC_GTCRN_FIXTURES holds its input spectra
     // (in_spec_e.npy, in_spec_y.npy) and the stage dumps it wrote for them.
     #[test]
     #[ignore = "needs AEC_GTCRN_FIXTURES, a reference dump from eval/dump_gtcrn.cpp"]
     fn core_stages_match_reference_dump() {
         let fix = std::env::var("AEC_GTCRN_FIXTURES").expect("AEC_GTCRN_FIXTURES");
-        let m = model();
+        let m = test_model::model();
         let (she, e) = npy_f32(&format!("{fix}/in_spec_e.npy"));
         let (_, y) = npy_f32(&format!("{fix}/in_spec_y.npy"));
         let t_n = she[2];
@@ -476,7 +470,7 @@ mod tests {
     fn streaming_core_matches_batch() {
         // The core is causal over time, so feeding frames one by one through
         // the stateful core must reproduce the batch forward.
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, ..] = m.stft_tensors();
         let l = stft::HOP * 60;
         let t_n = stft::n_frames(l);
@@ -516,7 +510,7 @@ mod tests {
 
     #[test]
     fn run_aec_cancels_echo() {
-        let m = model();
+        let m = test_model::model();
         let (mic, reference) = echo_only(16000 * 3, 0xABCD_1234);
         let out = run_aec(&m, &mic, &reference).unwrap();
         assert!(out.iter().all(|v| v.is_finite()));
@@ -529,7 +523,7 @@ mod tests {
     fn stft_frame_matches_batch() {
         // The per-frame primitive must equal the batch STFT on the same
         // 512-sample window.
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, ..] = m.stft_tensors();
         let l = stft::HOP * 20;
         let sig = noise(l, 0x2468);
@@ -559,7 +553,7 @@ mod tests {
 
     #[test]
     fn run_aec_stream_cancels_echo() {
-        let m = model();
+        let m = test_model::model();
         let (mic, reference) = echo_only(16000 * 3, 0x5151);
         let out = run_aec_stream(&m, &mic, &reference).unwrap();
         assert!(out.iter().all(|v| v.is_finite()));
@@ -575,7 +569,7 @@ mod tests {
 
     #[test]
     fn fault_resets_to_the_fresh_state() {
-        let m = model();
+        let m = test_model::model();
         let (mic, reference) = echo_only(Streamer::HOP * 40, 0x77);
         let hops = |s: &mut Streamer| -> Vec<[f32; Streamer::HOP]> {
             mic.as_chunks()
@@ -616,7 +610,7 @@ mod tests {
 
     #[test]
     fn schema_lists_the_shipped_model() {
-        let generated = schema_of(&Gguf::load(SHIPPED_MODEL).unwrap());
+        let generated = schema_of(&Gguf::load(&test_model::model_path()).unwrap());
         assert!(
             generated == SCHEMA,
             "src/gtcrn_aec_schema.txt is out of date; replace it with:\n{generated}"
@@ -653,6 +647,34 @@ mod tests {
             err.contains("stft.wcos") && err.contains("expected"),
             "{err}"
         );
+    }
+
+    /// The model file with the two dims of `erb.bm` swapped keeps its bytes and
+    /// element counts, so the GGUF reader accepts it and only the schema can refuse.
+    #[test]
+    fn reshaped_tensor_fails_model_load() {
+        let mut bytes = std::fs::read(test_model::model_path()).unwrap();
+        // A tensor record: the name as a length-prefixed string, the rank, the dims.
+        let name = b"erb.bm";
+        let mut record = (name.len() as u64).to_le_bytes().to_vec();
+        record.extend(name);
+        record.extend(2u32.to_le_bytes());
+        let dims = bytes
+            .windows(record.len())
+            .position(|window| window == record)
+            .expect("erb.bm record")
+            + record.len();
+        let (first, second) = bytes[dims..dims + 16].split_at_mut(8);
+        first.swap_with_slice(second);
+        let path = std::env::temp_dir().join(format!(
+            "gtcrn-aec-reshaped-tensor-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = Model::load(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let error = loaded.err().expect("a model with a reshaped tensor loaded");
+        assert!(error.contains("erb.bm"), "{error}");
     }
 
     #[test]

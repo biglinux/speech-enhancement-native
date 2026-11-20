@@ -19,6 +19,10 @@
 //!
 //! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state
 //! where the engine runs and checks the fault contract through the SPA interface.
+//! `heap_calls` (tests only, from `testdata/`) is the counting allocator behind
+//! the checks that `Engine::run` never touches the heap.
+//! `test_model` (tests only, from `gtcrn-aec`) loads the model every test runs
+//! on.
 
 #![allow(non_camel_case_types)]
 
@@ -31,9 +35,9 @@ use plugin_guard::{Guarded, input_sample, no_unwind};
 
 mod engine;
 
-use engine::{Engine, MAX_CHUNK};
 #[cfg(test)]
-use engine::{TEST_MODEL, test_engine};
+use engine::test_engine;
+use engine::{Engine, MAX_CHUNK};
 
 // SPA ABI, mirroring spa/support/plugin.h and spa/interfaces/audio/aec.h.
 
@@ -198,6 +202,7 @@ const FACTORY_NAME: &[u8] = b"audio.aec\0";
 // these strings through the installed C headers.
 const AEC_BLOCK: &[u8] = b"768/48000\0";
 const AEC_NAME: &[u8] = b"gtcrn\0";
+// Both from spa/param/audio/raw.h; spa-aec-abi-check.c asserts them against it.
 const SPA_AUDIO_FORMAT_F32P: u32 = 0x206;
 const SPA_AUDIO_CHANNEL_MONO: u32 = 2;
 const DEFAULT_MODEL: &str = "/usr/share/gtcrn-aec-native/localvqe-pi-aec-v1-49k-f32.gguf";
@@ -630,7 +635,7 @@ mod fault_tests {
             let size = unsafe { factory.get_size.unwrap()(factory, ptr::null()) };
             let mut memory = vec![0u128; size.div_ceil(16)];
             let handle = memory.as_mut_ptr().cast::<spa_handle>();
-            let model = std::ffi::CString::new(TEST_MODEL).unwrap();
+            let model = std::ffi::CString::new(test_model::model_path()).unwrap();
             let items = [spa_dict_item {
                 key: c"gtcrn.model".as_ptr(),
                 value: model.as_ptr(),
@@ -780,7 +785,7 @@ mod abi_contract_tests {
 
     #[test]
     fn init2_makes_default_stereo_mono() {
-        let model = std::ffi::CString::new(TEST_MODEL).unwrap();
+        let model = std::ffi::CString::new(test_model::model_path()).unwrap();
         let items = [spa_dict_item {
             key: c"gtcrn.model".as_ptr(),
             value: model.as_ptr(),
@@ -920,10 +925,9 @@ mod abi_contract_tests {
         (mic, far)
     }
 
-    /// Run the signals through the C ABI in host blocks of `block` samples,
-    /// writing the output over the microphone buffer when `in_place`.
-    fn run_through_abi(mic: &[f32], far: &[f32], block: usize, in_place: bool) -> Vec<f32> {
-        let model = std::ffi::CString::new(TEST_MODEL).unwrap();
+    /// Runs `host` on a handle whose `init` loaded the test model, then clears it.
+    fn with_engine<R>(host: impl FnOnce(*mut c_void) -> R) -> R {
+        let model = std::ffi::CString::new(test_model::model_path()).unwrap();
         let items = [spa_dict_item {
             key: c"gtcrn.model".as_ptr(),
             value: model.as_ptr(),
@@ -940,18 +944,29 @@ mod abi_contract_tests {
             channels: 1,
             position: [0; 64],
         };
-        let mut rec = mic.to_vec();
-        let mut out = vec![0.0; mic.len()];
         let mut handle = std::mem::MaybeUninit::<Handle>::uninit();
-        // SAFETY: `handle` has room for a Handle, the buffers outlive the calls,
-        // and the handle is cleared once.
+        let h = handle.as_mut_ptr();
+        // SAFETY: `handle` has room for a Handle; the dict and the stream
+        // outlive the calls.
         unsafe {
-            let h = handle.as_mut_ptr();
             assert_eq!(
                 f_init(ptr::null(), h.cast(), ptr::null(), ptr::null(), 0),
                 0
             );
             assert_eq!(m_init(h.cast(), &dict, &stream), 0);
+        }
+        let result = host(h.cast());
+        // SAFETY: the handle is initialized and cleared once, here.
+        unsafe { h_clear(h.cast()) };
+        result
+    }
+
+    /// Run the signals through the C ABI in host blocks of `block` samples,
+    /// writing the output over the microphone buffer when `in_place`.
+    fn run_through_abi(mic: &[f32], far: &[f32], block: usize, in_place: bool) -> Vec<f32> {
+        let mut rec = mic.to_vec();
+        let mut out = vec![0.0; mic.len()];
+        with_engine(|object| {
             let mut offset = 0;
             while offset < mic.len() {
                 let n = block.min(mic.len() - offset);
@@ -962,15 +977,42 @@ mod abi_contract_tests {
                 } else {
                     out[offset..].as_mut_ptr()
                 }];
-                assert_eq!(
-                    m_run(h.cast(), r.as_ptr(), p.as_ptr(), o.as_mut_ptr(), n as u32),
-                    0
-                );
+                // SAFETY: the three spans hold `n` samples, and the output is
+                // the microphone span itself or a separate buffer.
+                let result =
+                    unsafe { m_run(object, r.as_ptr(), p.as_ptr(), o.as_mut_ptr(), n as u32) };
+                assert_eq!(result, 0);
                 offset += n;
             }
-            h_clear(h.cast());
-        }
+        });
         if in_place { rec } else { out }
+    }
+
+    #[test]
+    fn run_refuses_partial_overlap() {
+        const N: usize = 32;
+        let mut samples = [0.0f32; 2 * N];
+        let separate = [0.0f32; N];
+        let base = samples.as_mut_ptr();
+        let shifted = base.wrapping_add(1);
+        with_engine(|object| {
+            let run = |mic: *const f32, far: *const f32, output: *mut f32| {
+                let (rec, play, mut out) = ([mic], [far], [output]);
+                // SAFETY: every span holds `N` samples inside its array.
+                unsafe {
+                    m_run(
+                        object,
+                        rec.as_ptr(),
+                        play.as_ptr(),
+                        out.as_mut_ptr(),
+                        N as u32,
+                    )
+                }
+            };
+            assert_eq!(run(base, separate.as_ptr(), base), 0, "exact in place");
+            assert_eq!(run(base, separate.as_ptr(), shifted), -EINVAL, "microphone");
+            assert_eq!(run(separate.as_ptr(), base, shifted), -EINVAL, "far end");
+        });
     }
 
     #[test]
@@ -1003,7 +1045,7 @@ mod abi_contract_tests {
     fn init_reports_unusable_model_reason() {
         assert_eq!(init_with_model("/nonexistent/model.gguf"), -2); // ENOENT
         assert_eq!(init_with_model(env!("CARGO_MANIFEST_PATH")), -EINVAL);
-        assert_eq!(init_with_model(TEST_MODEL), 0);
+        assert_eq!(init_with_model(&test_model::model_path()), 0);
     }
 
     #[test]
@@ -1021,6 +1063,10 @@ mod abi_contract_tests {
 #[cfg(test)]
 #[path = "../../../testdata/heap_calls.rs"]
 mod heap_calls;
+
+#[cfg(test)]
+#[path = "../../gtcrn-aec/src/test_model.rs"]
+mod test_model;
 
 // The engine runs on PipeWire's data thread: after warm-up, and on the first
 // callback from a thread other than the one that built it, it must not touch
