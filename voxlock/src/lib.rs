@@ -258,6 +258,26 @@ mod tests {
     }
 
     #[test]
+    fn enroll_refuses_unusable_samples() {
+        let model = synthetic_model();
+        let speech = synthetic_speech(VOICE_LEN);
+        assert!(model.enroll(&speech).is_ok());
+        let holding = |v: f32| {
+            let mut sample = speech.clone();
+            sample[1000] = v;
+            sample
+        };
+        for (what, sample) in [
+            ("too short", speech[..VOICE_LEN - 1].to_vec()),
+            ("silent", vec![0.0; VOICE_LEN]),
+            ("NaN", holding(f32::NAN)),
+            ("infinite", holding(f32::INFINITY)),
+        ] {
+            assert!(model.enroll(&sample).is_err(), "{what}");
+        }
+    }
+
+    #[test]
     fn bounded_read_stops_past_limit() {
         let mut source: &[u8] = &[7; 100];
         assert_eq!(read_within(&mut source, 10).unwrap(), None);

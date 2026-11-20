@@ -275,6 +275,31 @@ mod tests {
         }
     }
 
+    // A bundle's rows are read only as the engine writes them: positive finite
+    // scales, and never -128.
+    #[test]
+    fn refuses_foreign_int8_rows() {
+        let bundle = |q: [u8; 2], scale: f32| {
+            let h = r#"{"a.q":{"dtype":"I8","shape":[1,2],"data_offsets":[0,2]},
+                "a.scale":{"dtype":"F32","shape":[1],"data_offsets":[2,6]}}"#;
+            let mut bytes = q.to_vec();
+            bytes.extend(scale.to_le_bytes());
+            Tensors::parse(file(h, &bytes)).unwrap()
+        };
+        let read = bundle([1, 0xff], 0.5).int8("a", &[1, 2]).unwrap();
+        assert_eq!((read.q, read.scale), (vec![1, -1], vec![0.5]));
+        for (q, scale) in [
+            ([1, 0x80], 0.5),
+            ([1, 2], 0.0),
+            ([1, 2], -0.5),
+            ([1, 2], f32::NAN),
+            ([1, 2], f32::INFINITY),
+        ] {
+            let refused = bundle(q, scale).int8("a", &[1, 2]).is_err();
+            assert!(refused, "{q:?} at scale {scale}");
+        }
+    }
+
     #[test]
     fn rejects_bad_header_length() {
         let mut b = file("{}", &[]);
