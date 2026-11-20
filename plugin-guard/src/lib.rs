@@ -292,6 +292,8 @@ mod tests {
         for entry in ["activate", "run"] {
             let dir = std::env::temp_dir()
                 .join(format!("plugin-guard-test-{}-{entry}", std::process::id()));
+            // Created here and private, so nothing else can have planted it.
+            DirBuilder::new().mode(0o700).create(&dir).unwrap();
             let handle = probe(&dir);
             let file = dir.join(format!(
                 "bigsound/faults/{}-{:x}",
