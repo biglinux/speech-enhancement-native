@@ -49,6 +49,8 @@ const RING: usize = 1 << 17;
 const MAX_BLOCK: usize = 8192;
 /// The longest a worker that is behind computes without blocking.
 pub const BLOCK_AT_LEAST: Duration = Duration::from_millis(50);
+/// A park at least this long blocked the worker rather than consumed a token.
+const RESTED: Duration = Duration::from_micros(50);
 
 /// LADSPA 1.1's port range hint.
 #[repr(C)]
@@ -634,8 +636,13 @@ fn work(s: &Shared, mut worker: Worker) {
             s.inbox.skip((waiting - MAX_DELAY / 2) * channels_in);
         }
         if s.inbox.len() < WORK_BLOCK * channels_in {
+            // A wake-up token left by an earlier `unpark` returns at once
+            // without blocking, which RTKit's limit does not count as a rest.
+            let parked = Instant::now();
             std::thread::park();
-            busy_since = Instant::now();
+            if parked.elapsed() >= RESTED {
+                busy_since = Instant::now();
+            }
             continue;
         }
         if busy_since.elapsed() > BLOCK_AT_LEAST {
