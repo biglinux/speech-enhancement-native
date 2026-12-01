@@ -17,17 +17,8 @@ usage: voxlock-diarize --model FILE --voice NAME=FILE... --out DIR [--threads N]
                      turns.tsv: NAME, start and end in seconds of each turn
   --threads N        1 to 32 (default: one per core of the fastest kind, at most 8)";
 
-fn read_f32(mut r: impl Read, what: &str) -> Result<Vec<f32>, String> {
-    let mut bytes = Vec::new();
-    r.read_to_end(&mut bytes)
-        .map_err(|e| format!("{what}: {e}"))?;
-    let (samples, rest) = bytes.as_chunks::<4>();
-    if !rest.is_empty() {
-        return Err(format!(
-            "{what}: length is not a whole number of f32 samples"
-        ));
-    }
-    Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
+fn read_f32(r: impl Read, what: &str) -> Result<Vec<f32>, String> {
+    voxlock::read_f32le(r, usize::MAX).map_err(|e| format!("{what}: {e}"))
 }
 
 fn run() -> Result<(), String> {
