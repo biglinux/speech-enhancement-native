@@ -510,7 +510,9 @@ impl Instance {
         }
         // A full inbox means a worker seconds behind: what does not fit is lost.
         s.inbox.push(&self.frames_in[..n * channels_in]);
-        s.wake();
+        if s.inbox.len() >= WORK_BLOCK * channels_in {
+            s.wake();
+        }
 
         let processed = w.audio_out.len();
         let channels_out = processed + channels_in;
