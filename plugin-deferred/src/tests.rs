@@ -110,7 +110,7 @@ static INNER: InnerDescriptor = InnerDescriptor(Descriptor {
 
 fn wrapped() -> &'static Deferred {
     static WRAPPED: OnceLock<Deferred> = OnceLock::new();
-    WRAPPED.get_or_init(|| wrap(&INNER.0))
+    WRAPPED.get_or_init(|| wrap(&INNER.0, c"stand_in_deferred", 2))
 }
 
 /// The longest block a test plays.
@@ -212,8 +212,8 @@ fn ramp(len: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The published descriptor: the inner label and ports, then the delayed
-/// copy of the input.
+/// The published descriptor: its own label and id, the inner ports, then
+/// the delayed copy of the input.
 #[test]
 fn delayed_input_port_appended() {
     let w = wrapped();
@@ -227,7 +227,8 @@ fn delayed_input_port_appended() {
             CStr::from_ptr(*desc.port_names.add(4)),
         )
     };
-    assert_eq!((label, last), (c"stand_in", c"Input (delayed)"));
+    assert_eq!((label, last), (c"stand_in_deferred", c"Input (delayed)"));
+    assert_eq!(desc.unique_id, 2);
 }
 
 /// A worker that keeps up: the output is the inner plugin's, the slack

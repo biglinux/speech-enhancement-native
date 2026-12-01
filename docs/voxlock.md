@@ -263,10 +263,10 @@ read at the first run.
 | 9 `Voice detector (0 Silero, 1 FireRedVAD)` | control in | the gate's detector |
 | 10 `Voice sensitivity (1 sensitive, 3 normal, 5 strict)` | control in | the gate's sensitivity, 3 by default |
 
-The capture plugins, `voxlock_native` and `voxlock_native_raw`, run on a worker
-thread (README) and end with one audio output per audio input, `Input (delayed)`
-and `Raw (delayed)`: that input as late as `Output`. Their `latency` adds the
-worker's starting delay; `voxlock_native_media` runs on the host's thread.
+`voxlock_native_deferred` and `voxlock_native_raw_deferred` run the capture
+plugins on a worker thread (README) and end with one audio output per audio
+input, `Input (delayed)` and `Raw (delayed)`: that input as late as `Output`.
+Their `latency` adds the worker's starting delay.
 
 PipeWire 1.6 shows a filter-chain's input controls in the node's `Props` and
 not its output controls, so an application cannot read `Isolating`; the saved
@@ -295,16 +295,16 @@ filter.graph = {
 }
 ```
 
-After DeepFilterNet3, with the gate on `Raw`, fed DeepFilterNet3's input as late
-as its output:
+After DeepFilterNet3, both on worker threads, with the gate on `Raw`, fed
+DeepFilterNet3's input as late as its output:
 
 ```text
 filter.graph = {
     nodes = [
         { type = ladspa name = dfn plugin = /usr/lib/ladspa/libdfn3_ladspa.so
-          label = deep_filter_net3_rs_mono control = { "Voice gate depth (dB)" = 0 } }
+          label = deep_filter_net3_rs_mono_deferred control = { "Voice gate depth (dB)" = 0 } }
         { type = ladspa name = vox plugin = /usr/lib/ladspa/libvoxlock.so
-          label = voxlock_native_raw
+          label = voxlock_native_raw_deferred
           control = { "Raw lead (samples)" = 1919 "Voice gate depth (dB)" = 40 } }
     ]
     links = [

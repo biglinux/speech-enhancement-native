@@ -359,16 +359,21 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();
-    if index != 0 {
-        return std::ptr::null();
+    match index {
+        0 => &raw const DESC,
+        1 => {
+            // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s
+            // too, and `DESC` is static.
+            let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
+            DEFERRED
+                .get_or_init(|| {
+                    plugin_deferred::wrap(inner, c"dpdfnet_native_48hr_deferred", 0xE256)
+                })
+                .descriptor()
+                .cast()
+        }
+        _ => std::ptr::null(),
     }
-    // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
-    // and `DESC` is static.
-    let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
-    DEFERRED
-        .get_or_init(|| plugin_deferred::wrap(inner))
-        .descriptor()
-        .cast()
 }
 #[cfg(test)]
 mod tests {
@@ -535,12 +540,13 @@ mod tests {
         }
     }
 
-    /// Hosts get the deferred plugin: the same label, the same ports, then
-    /// the input's delayed copy.
+    /// Hosts get the plugin on their own thread, and under a label of its
+    /// own the deferred one: the same ports, then the input's delayed copy.
     #[test]
     fn published_deferred_with_delayed_input() {
+        assert!(std::ptr::eq(ladspa_descriptor(0), &raw const DESC));
         // SAFETY: the entry point hands out a static descriptor.
-        let desc = unsafe { &*ladspa_descriptor(0) };
+        let desc = unsafe { &*ladspa_descriptor(1) };
         assert_eq!(desc.port_count as usize, PORT_COUNT + 1);
         // SAFETY: as above, `port_count` names.
         let (label, last) = unsafe {
@@ -549,8 +555,11 @@ mod tests {
                 std::ffi::CStr::from_ptr(*desc.port_names.add(PORT_COUNT)),
             )
         };
-        assert_eq!((label, last), (c"dpdfnet_native_48hr", c"Input (delayed)"));
-        assert!(ladspa_descriptor(1).is_null());
+        assert_eq!(
+            (label, last),
+            (c"dpdfnet_native_48hr_deferred", c"Input (delayed)")
+        );
+        assert!(ladspa_descriptor(2).is_null());
     }
 
     fn plugin() -> Plugin {

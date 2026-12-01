@@ -3,8 +3,10 @@
 //! wakes the worker, so a model that takes longer than the host's period
 //! delays the voice instead of making the audio server's cycle late.
 //!
-//! [`wrap`] publishes the inner plugin's ports, then one audio output
-//! `<name> (delayed)` per audio input: that input, delayed exactly as the
+//! [`wrap`] publishes the inner plugin under a label of its own, for live
+//! hosts: a host that runs plugins faster than real time (ffmpeg, mpv) keeps
+//! the inner one, as the worker keeps time. The ports are the inner plugin's,
+//! then one audio output `<name> (delayed)` per audio input: that input, delayed exactly as the
 //! outputs are. A later plugin that compares a signal with its processed
 //! copy (VoxLock's `Raw` against a denoiser's output) takes it from there
 //! and stays aligned however the delay floats.
@@ -97,6 +99,7 @@ pub struct Deferred {
     control_out: Vec<usize>,
     /// The inner `latency` output, by its index among `control_out`.
     latency: Option<usize>,
+    _name: CString,
     _strings: Vec<CString>,
     _names: Vec<*const c_char>,
     _kinds: Vec<c_int>,
@@ -116,12 +119,13 @@ impl Deferred {
     }
 }
 
-/// `inner`, published under its own label, name and id, with the delayed
-/// copy of each audio input appended to its ports.
+/// `inner`, published as `label` with `unique_id`, its name marked as run on a
+/// worker thread, and the delayed copy of each audio input appended to its
+/// ports.
 ///
 /// # Panics
-/// When a port name holds a NUL byte, which no LADSPA name can.
-pub fn wrap(inner: &'static Descriptor) -> Deferred {
+/// When a name holds a NUL byte, which no LADSPA name can.
+pub fn wrap(inner: &'static Descriptor, label: &'static CStr, unique_id: c_ulong) -> Deferred {
     let count = usize::try_from(inner.port_count).unwrap_or(0);
     let (mut audio_in, mut audio_out, mut control_in, mut control_out) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -167,11 +171,15 @@ pub fn wrap(inner: &'static Descriptor) -> Deferred {
         });
     }
     let names: Vec<*const c_char> = strings.iter().map(|name| name.as_ptr()).collect();
+    // SAFETY: the inner descriptor's name is a terminated string.
+    let mut name = unsafe { CStr::from_ptr(inner.name) }.to_bytes().to_vec();
+    name.extend_from_slice(b", on a worker thread");
+    let name = CString::new(name).expect("names hold no NUL");
     let desc = Descriptor {
-        unique_id: inner.unique_id,
-        label: inner.label,
+        unique_id,
+        label: label.as_ptr(),
         properties: 0,
-        name: inner.name,
+        name: name.as_ptr(),
         maker: inner.maker,
         copyright: inner.copyright,
         port_count: kinds.len() as c_ulong,
@@ -196,6 +204,7 @@ pub fn wrap(inner: &'static Descriptor) -> Deferred {
         control_in,
         control_out,
         latency,
+        _name: name,
         _strings: strings,
         _names: names,
         _kinds: kinds,

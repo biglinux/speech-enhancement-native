@@ -49,16 +49,21 @@ pub static DESCRIPTOR: Descriptor = descriptor::<Dfn3Network>(
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();
-    if index != 0 {
-        return std::ptr::null();
+    match index {
+        0 => &raw const DESCRIPTOR,
+        1 => {
+            // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s
+            // too, and `DESCRIPTOR` is static.
+            let inner = unsafe { &*(&raw const DESCRIPTOR).cast::<plugin_deferred::Descriptor>() };
+            DEFERRED
+                .get_or_init(|| {
+                    plugin_deferred::wrap(inner, c"deep_filter_net3_rs_mono_deferred", 0x00DF_3144)
+                })
+                .descriptor()
+                .cast()
+        }
+        _ => std::ptr::null(),
     }
-    // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
-    // and `DESCRIPTOR` is static.
-    let inner = unsafe { &*(&raw const DESCRIPTOR).cast::<plugin_deferred::Descriptor>() };
-    DEFERRED
-        .get_or_init(|| plugin_deferred::wrap(inner))
-        .descriptor()
-        .cast()
 }
 
 /// The DeepFilterNet3 encoder, ERB decoder and deep-filter decoder.
