@@ -7,7 +7,6 @@ import argparse
 import ctypes as C
 import json
 import os
-import time
 from pathlib import Path
 
 import numpy as np
@@ -71,53 +70,40 @@ def main() -> None:
     lib = C.CDLL(str(args.lib.resolve()))
     lib.ladspa_descriptor.argtypes = [C.c_ulong]
     lib.ladspa_descriptor.restype = C.POINTER(Descriptor)
-    assert not lib.ladspa_descriptor(1)
+    assert lib.ladspa_descriptor(1).contents.label == b"dpdfnet_native_48hr_deferred"
+    assert not lib.ladspa_descriptor(2)
     desc = lib.ladspa_descriptor(0)
     d = desc.contents
-    delayed_port = d.port_count - 1
     assert d.label == b"dpdfnet_native_48hr"
-    assert d.names[delayed_port] == b"Input (delayed)"
+    assert [d.names[i] for i in range(5)] == [
+        b"Input",
+        b"Output",
+        b"Attenuation Limit (dB)",
+        b"latency",
+        b"Processing fault",
+    ]
     assert not d.instantiate(desc, 44100)
     h = d.instantiate(desc, 48000)
     assert h, "LADSPA instantiate failed"
-    # The worker thread starts the output one host block and two of its own
-    # 480-frame blocks late; blocks come in real time so it keeps up.
-    block = 480
-    slack = 3 * block
-    db = C.c_float(100)
-    latency = C.c_float()
-    fault = C.c_float()
-
-    def play(inplace: bool) -> tuple[np.ndarray, np.ndarray]:
-        total = -(-(x.size + slack) // block) * block
-        source = np.zeros(total, np.float32)
-        source[: x.size] = x
-        out = np.zeros(total, np.float32)
-        delayed = np.zeros(total, np.float32)
-        buf = np.zeros(block, np.float32)
-        out_buf = buf if inplace else np.zeros(block, np.float32)
-        delayed_buf = np.zeros(block, np.float32)
-        d.connect(h, 0, buf.ctypes.data_as(P))
-        d.connect(h, 1, out_buf.ctypes.data_as(P))
-        d.connect(h, delayed_port, delayed_buf.ctypes.data_as(P))
-        d.activate(h)
-        for k in range(0, total, block):
-            buf[:] = source[k : k + block]
-            d.run(h, block)
-            out[k : k + block] = out_buf
-            delayed[k : k + block] = delayed_buf
-            time.sleep(block / 48000)
-        return out[slack : slack + x.size], delayed[slack : slack + x.size]
-
     try:
+        y = np.zeros_like(x)
+        db = C.c_float(100)
+        latency = C.c_float()
+        fault = C.c_float()
+        d.connect(h, 0, x.ctypes.data_as(P))
+        d.connect(h, 1, y.ctypes.data_as(P))
         for index, control in [(2, db), (3, latency), (4, fault)]:
             d.connect(h, index, C.pointer(control))
-        y, delayed = play(inplace=False)
+        d.activate(h)
+        d.run(h, x.size)
         np.testing.assert_array_equal(y, normal)
-        np.testing.assert_array_equal(delayed, x)
-        assert latency.value == 2880 + slack and fault.value == 0
+        assert latency.value == 2880 and fault.value == 0
         # Exact aliasing through the actual LADSPA callbacks, not just the auxiliary C API.
-        z, _ = play(inplace=True)
+        z = x.copy()
+        d.connect(h, 0, z.ctypes.data_as(P))
+        d.connect(h, 1, z.ctypes.data_as(P))
+        d.activate(h)
+        d.run(h, z.size)
         np.testing.assert_array_equal(z, normal)
     finally:
         d.cleanup(h)
@@ -127,8 +113,7 @@ def main() -> None:
             "C ABI in-place",
             "descriptor layout",
             "unsupported rate rejection",
-            "LADSPA vs C API output, one worker slack late",
-            "delayed input port",
+            "LADSPA vs C API output",
             "latency port",
             "LADSPA in-place",
             "activate resets stream",
