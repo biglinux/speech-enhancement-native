@@ -6,8 +6,8 @@
 //! [`wrap`] publishes the inner plugin under a label of its own, for live
 //! hosts: a host that runs plugins faster than real time (ffmpeg, mpv) keeps
 //! the inner one, as the worker keeps time. The ports are the inner plugin's,
-//! then one audio output `<name> (delayed)` per audio input: that input, delayed exactly as the
-//! outputs are. A later plugin that compares a signal with its processed
+//! then one audio output `<name> (delayed)` per audio input: that input,
+//! delayed exactly as the outputs are. A later plugin that compares a signal with its processed
 //! copy (VoxLock's `Raw` against a denoiser's output) takes it from there
 //! and stays aligned however the delay floats.
 //!

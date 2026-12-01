@@ -354,8 +354,9 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
         }
     });
 }
-/// LADSPA host entry point: the plugin as `plugin_deferred` runs it, on a
-/// worker thread behind elastic queues, its input's delayed copy appended.
+/// LADSPA host entry point: the plugin on the host's thread, then as
+/// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
+/// input's delayed copy appended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();

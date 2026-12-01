@@ -44,8 +44,9 @@ pub static DESCRIPTOR: Descriptor = descriptor::<Dfn3Network>(
     c"DeepFilterNet3 (Rust) mono noise reducer",
 );
 
-/// LADSPA host entry point: the plugin as `plugin_deferred` runs it, on a
-/// worker thread behind elastic queues, its input's delayed copy appended.
+/// LADSPA host entry point: the plugin on the host's thread, then as
+/// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
+/// input's delayed copy appended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();
