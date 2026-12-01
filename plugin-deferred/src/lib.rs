@@ -747,6 +747,7 @@ fn rtkit_realtime(priority: u32) -> bool {
     type SendBlock =
         unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_void) -> *mut c_void;
     type Unref = unsafe extern "C" fn(*mut c_void);
+    type SetExit = unsafe extern "C" fn(*mut c_void, u32);
     const BUS_SYSTEM: c_int = 1;
     const TYPE_UINT64: c_int = b't' as c_int;
     const TYPE_UINT32: c_int = b'u' as c_int;
@@ -769,7 +770,9 @@ fn rtkit_realtime(priority: u32) -> bool {
     };
     let (
         Some(error_init),
+        Some(error_free),
         Some(bus_get),
+        Some(set_exit),
         Some(new_call),
         Some(append),
         Some(send),
@@ -778,7 +781,9 @@ fn rtkit_realtime(priority: u32) -> bool {
         Some(unref_connection),
     ) = (
         symbol(c"dbus_error_init"),
+        symbol(c"dbus_error_free"),
         symbol(c"dbus_bus_get_private"),
+        symbol(c"dbus_connection_set_exit_on_disconnect"),
         symbol(c"dbus_message_new_method_call"),
         symbol(c"dbus_message_append_args"),
         symbol(c"dbus_connection_send_with_reply_and_block"),
@@ -790,9 +795,22 @@ fn rtkit_realtime(priority: u32) -> bool {
         return false;
     };
     // SAFETY: libdbus's documented signatures.
-    let (error_init, bus_get, new_call, append, send, unref_message, close, unref_connection): (
+    let (
+        error_init,
+        error_free,
+        bus_get,
+        set_exit,
+        new_call,
+        append,
+        send,
+        unref_message,
+        close,
+        unref_connection,
+    ): (
+        Unref,
         Unref,
         BusGet,
+        SetExit,
         NewCall,
         AppendArgs,
         SendBlock,
@@ -802,7 +820,9 @@ fn rtkit_realtime(priority: u32) -> bool {
     ) = unsafe {
         (
             std::mem::transmute::<*mut c_void, Unref>(error_init),
+            std::mem::transmute::<*mut c_void, Unref>(error_free),
             std::mem::transmute::<*mut c_void, BusGet>(bus_get),
+            std::mem::transmute::<*mut c_void, SetExit>(set_exit),
             std::mem::transmute::<*mut c_void, NewCall>(new_call),
             std::mem::transmute::<*mut c_void, AppendArgs>(append),
             std::mem::transmute::<*mut c_void, SendBlock>(send),
@@ -822,8 +842,10 @@ fn rtkit_realtime(priority: u32) -> bool {
         error_init(error.as_mut_ptr().cast());
         let connection = bus_get(BUS_SYSTEM, error.as_mut_ptr().cast());
         if connection.is_null() {
+            error_free(error.as_mut_ptr().cast());
             return false;
         }
+        set_exit(connection, 0);
         let call = new_call(
             c"org.freedesktop.RealtimeKit1".as_ptr(),
             c"/org/freedesktop/RealtimeKit1".as_ptr(),
@@ -859,6 +881,7 @@ fn rtkit_realtime(priority: u32) -> bool {
         }
         close(connection);
         unref_connection(connection);
+        error_free(error.as_mut_ptr().cast());
         !reply.is_null()
     }
 }
