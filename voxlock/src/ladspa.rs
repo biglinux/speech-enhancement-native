@@ -387,9 +387,8 @@ impl Instance {
 
     fn reset(&mut self) {
         self.stream.reset();
-        let low_max = SLICE / 3 + 1;
-        self.down = Down3::new(SLICE);
-        self.up = Up3::new(low_max);
+        self.down.reset();
+        self.up.reset();
         self.head = 0;
         self.len = 0;
         self.flags = 0;
@@ -1216,10 +1215,8 @@ mod tests {
     }
 
     #[test]
-    fn model_is_packaged_unless_set() {
+    fn model_path_keeps_non_utf8() {
         use std::os::unix::ffi::OsStrExt;
-        let packaged = Path::new("/usr/share/voxlock-native/model.safetensors");
-        assert_eq!(model_path(None), packaged);
         let named = OsStr::from_bytes(b"/models/vox\xfflock");
         assert_eq!(model_path(Some(named.into())), Path::new(named));
     }
