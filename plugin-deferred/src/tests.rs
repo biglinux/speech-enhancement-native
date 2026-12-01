@@ -267,3 +267,27 @@ fn late_worker_delays_then_catches_up() {
         "{first} frames late, slack {slack}"
     );
 }
+
+/// `activate` while the worker is inside a block of the old stream: that
+/// block never plays in the new one.
+#[test]
+fn reactivation_drops_old_stream() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let block = 480;
+    let period = Duration::from_millis(10);
+    let mut host = Host::new(block, 1.0);
+    host.play(&vec![0.5; 9_600], period);
+    STALL_MS.store(40, Ordering::Relaxed);
+    host.play(&vec![0.5; 4_800], period);
+    // SAFETY: a live instance, between runs.
+    unsafe { activate(host.h) };
+    STALL_MS.store(0, Ordering::Relaxed);
+    let (out, delayed) = host.play(&vec![0.25; 24_000], period);
+    assert!(
+        !out.contains(&0.5) && !delayed.contains(&0.5),
+        "the old stream played after activate"
+    );
+    assert!(out.contains(&0.25), "the new stream never played");
+}

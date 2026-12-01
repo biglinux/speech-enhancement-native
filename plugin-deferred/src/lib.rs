@@ -270,6 +270,12 @@ struct Shared {
     /// How many samples the inbox had taken when `activate` ran: the worker
     /// drops those, the old stream's, and keeps the new one's.
     reset_at: AtomicUsize,
+    /// The generation whose output the outbox holds from `out_reset_at` on,
+    /// stored by the worker once it has started that generation.
+    out_generation: AtomicU32,
+    /// Samples the outbox had taken when the worker started `out_generation`:
+    /// those before belong to an older stream.
+    out_reset_at: AtomicUsize,
     /// The host's input controls, NaN while unconnected.
     control_in: Vec<AtomicU32>,
     control_out: Vec<AtomicU32>,
@@ -291,6 +297,10 @@ struct Instance {
     shared: Arc<Shared>,
     worker: Option<Spawned>,
     inner_handle: usize,
+    /// The generation the last `activate` started.
+    generation: u32,
+    /// Whether the outbox was cut to `generation`'s first sample.
+    synced: bool,
     slack: usize,
     lead_in: usize,
     started: bool,
@@ -374,6 +384,8 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         stop: AtomicBool::new(false),
         generation: AtomicU32::new(0),
         reset_at: AtomicUsize::new(0),
+        out_generation: AtomicU32::new(u32::MAX),
+        out_reset_at: AtomicUsize::new(0),
         control_in: w
             .control_in
             .iter()
@@ -404,6 +416,8 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         shared,
         worker: Some(thread),
         inner_handle: handle as usize,
+        generation: 0,
+        synced: false,
         slack: 0,
         lead_in: 0,
         started: false,
@@ -430,10 +444,10 @@ unsafe extern "C" fn activate(h: *mut c_void) {
         return;
     };
     let s = &instance.shared;
-    s.outbox.skip(usize::MAX);
     s.reset_at
         .store(s.inbox.written.load(Ordering::Relaxed), Ordering::Relaxed);
-    s.generation.fetch_add(1, Ordering::AcqRel);
+    instance.generation = s.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    instance.synced = false;
     instance.started = false;
     instance.shared.wake();
 }
@@ -498,11 +512,19 @@ impl Instance {
 
         let processed = w.audio_out.len();
         let channels_out = processed + channels_in;
+        if !self.synced && s.out_generation.load(Ordering::Acquire) == self.generation {
+            let start = s.out_reset_at.load(Ordering::Relaxed);
+            s.outbox
+                .skip(start.saturating_sub(s.outbox.read.load(Ordering::Relaxed)));
+            self.synced = true;
+        }
+        // Until the worker has started this stream, the outbox holds the old one's.
+        let ready = if self.synced { s.outbox.len() } else { 0 };
         let silent = self.lead_in.min(n);
         self.lead_in -= silent;
         let out = &mut self.frames_out[..n * channels_out];
         out[..silent * channels_out].fill(0.0);
-        let got = (s.outbox.len() / channels_out).min(n - silent);
+        let got = (ready / channels_out).min(n - silent);
         s.outbox
             .peek(&mut out[silent * channels_out..(silent + got) * channels_out]);
         s.outbox.skip(got * channels_out);
@@ -538,6 +560,9 @@ impl Instance {
             unsafe { *p = value };
         }
 
+        if !self.synced {
+            return;
+        }
         let behind =
             s.inbox.len() / channels_in.max(1) + s.outbox.len() / channels_out + self.lead_in;
         // Behind by more than the slack and the hop in the worker's hands.
@@ -588,6 +613,9 @@ fn work(s: &Shared, mut worker: Worker) {
             let old = s.reset_at.load(Ordering::Relaxed);
             s.inbox
                 .skip(old.saturating_sub(s.inbox.read.load(Ordering::Relaxed)));
+            s.out_reset_at
+                .store(s.outbox.written.load(Ordering::Relaxed), Ordering::Relaxed);
+            s.out_generation.store(now, Ordering::Release);
             // SAFETY: the inner instance is this thread's alone.
             unsafe {
                 if active && let Some(deactivate) = w.inner.deactivate {
@@ -646,6 +674,11 @@ fn work(s: &Shared, mut worker: Worker) {
             for c in 0..channels_in {
                 frames_out[k * channels_out + processed + c] = frames_in[k * channels_in + c];
             }
+        }
+        // A block of a stream `activate` ended goes unplayed; one the reset
+        // overtakes after this check sits before `out_reset_at`.
+        if s.generation.load(Ordering::Acquire) != generation {
+            continue;
         }
         // A full outbox means an audio thread that stopped reading.
         s.outbox.push(&frames_out);
