@@ -76,7 +76,7 @@ only appended, so existing indices stay valid.
 | Startup mute (ms) | 1000 | Output muted while the model state settles. Set 0 for file processing. |
 | Silence floor 60 Hz … 16 kHz (dB) | -200 | Optional per-band floor the output must exceed to leave silence; -200 disables it. |
 | Voice gate depth (dB) | 40 | Attenuation while the detector hears no speech ([voice gate](#voice-gate)); 0 is off, 60 or more mutes. On, it raises the latency to 66 ms. Read when the plugin starts running; switching it on or off takes effect at the next activation. |
-| latency (output) | | The current input-to-output delay in samples: 1919 or 959 without the voice gate, 3168 with it. |
+| latency (output) | | The current input-to-output delay in samples: 1919 without the voice gate, 3168 with it. |
 | Voice detector (0 Silero, 1 FireRedVAD) | 0 | The voice gate's detector. Read when the plugin starts running, like the gate. |
 | Voice sensitivity (1 sensitive, 3 normal, 5 strict) | 3 | The speech probability that opens the voice gate ([voice gate](#voice-gate)): 1 opens on the faintest voice and lets more noise through, 5 only on a clear voice. Follows live changes. |
 
