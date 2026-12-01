@@ -16,12 +16,12 @@
 //! The `latency` output control, when the inner plugin has one, adds the
 //! slack.
 //!
-//! The worker runs one real-time priority step below the host's audio
-//! thread where the process may set it, else at priority 1 through RTKit,
-//! as PipeWire's own threads get theirs on an account without realtime
-//! limits. Under RTKit a real-time thread that computes 200 ms without
-//! blocking gets its whole process killed, so a worker that is behind
-//! blocks a moment every [`BLOCK_AT_LEAST`].
+//! The worker runs at real-time priority 1, above every ordinary thread,
+//! set by itself where the process may, else through RTKit, as PipeWire's
+//! own threads get theirs on an account without realtime limits. Under
+//! RTKit a real-time thread that computes 200 ms without blocking gets its
+//! whole process killed, so a worker that is behind blocks a moment every
+//! [`BLOCK_AT_LEAST`].
 
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
@@ -297,7 +297,7 @@ struct Instance {
     w: &'static Deferred,
     host: Vec<*mut f32>,
     shared: Arc<Shared>,
-    worker: Option<Spawned>,
+    worker: Option<JoinHandle<()>>,
     inner_handle: usize,
     /// The generation the last `activate` started.
     generation: u32,
@@ -306,7 +306,6 @@ struct Instance {
     slack: usize,
     lead_in: usize,
     started: bool,
-    prioritized: bool,
     frames_in: Vec<f32>,
     frames_out: Vec<f32>,
 }
@@ -398,13 +397,15 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     });
     let thread = {
         let shared = shared.clone();
-        spawn(move || {
-            let _ = shared.thread.set(std::thread::current());
-            realtime_self();
-            work(&shared, worker);
-        })
+        std::thread::Builder::new()
+            .name("deferred".into())
+            .spawn(move || {
+                let _ = shared.thread.set(std::thread::current());
+                realtime_self();
+                work(&shared, worker);
+            })
     };
-    let Some(thread) = thread else {
+    let Ok(thread) = thread else {
         if let Some(inner_cleanup) = w.inner.cleanup {
             // SAFETY: the worker never started, so the instance is unused.
             unsafe { inner_cleanup(handle) };
@@ -423,7 +424,6 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         slack: 0,
         lead_in: 0,
         started: false,
-        prioritized: false,
         frames_in: vec![0.0; MAX_BLOCK * w.audio_in.len().max(1)],
         frames_out: vec![0.0; MAX_BLOCK * channels_out.max(1)],
     });
@@ -478,15 +478,12 @@ impl Instance {
     unsafe fn block(&mut self, start: usize, n: usize) {
         let w = self.w;
         let s = &*self.shared;
-        if !self.prioritized {
-            if let Some(worker) = &self.worker {
-                raise(worker);
-            }
-            self.prioritized = true;
-        }
+        // The outbox must hold a whole host block of output before the worker
+        // can have seen its input, so a larger block widens the slack at once.
+        let slack = n + SLACK_BLOCKS * WORK_BLOCK;
         if !self.started {
-            self.slack = n + SLACK_BLOCKS * WORK_BLOCK;
-            self.lead_in = self.slack;
+            self.slack = slack;
+            self.lead_in = slack;
             self.started = true;
         }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
@@ -705,99 +702,12 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     instance.shared.stop.store(true, Ordering::Release);
     instance.shared.wake();
     if let Some(worker) = instance.worker.take() {
-        join(worker);
+        let _ = worker.join();
     }
     if let Some(inner_cleanup) = instance.w.inner.cleanup {
         // SAFETY: the worker that used the inner instance has ended.
         unsafe { inner_cleanup(instance.inner_handle as *mut c_void) };
     }
-}
-
-/// The worker's thread: made by the audio server's own thread utils when
-/// the host is PipeWire, a plain thread elsewhere.
-enum Spawned {
-    Server(*mut c_void),
-    Plain(JoinHandle<()>),
-}
-
-type Start = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-type Create = unsafe extern "C" fn(*const c_void, Start, *mut c_void) -> *mut c_void;
-type JoinThread = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int;
-
-/// A function of the host process, `None` outside PipeWire.
-fn server_fn(name: &CStr) -> Option<*mut c_void> {
-    // SAFETY: a terminated name, looked up in what the process loaded.
-    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-    (!symbol.is_null()).then_some(symbol)
-}
-
-unsafe extern "C" fn start_boxed(arg: *mut c_void) -> *mut c_void {
-    // SAFETY: `spawn` passes a boxed closure and nobody else holds it.
-    let body = unsafe { Box::from_raw(arg.cast::<Box<dyn FnOnce() + Send>>()) };
-    body();
-    std::ptr::null_mut()
-}
-
-fn spawn(body: impl FnOnce() + Send + 'static) -> Option<Spawned> {
-    if let Some(create) = server_fn(c"pw_thread_utils_create") {
-        // SAFETY: PipeWire's `pw_thread_utils_create` has this signature.
-        let create = unsafe { std::mem::transmute::<*mut c_void, Create>(create) };
-        let arg: *mut Box<dyn FnOnce() + Send> = Box::into_raw(Box::new(Box::new(body)));
-        // SAFETY: no properties, and `start_boxed` takes `arg` once.
-        let thread = unsafe { create(std::ptr::null(), start_boxed, arg.cast()) };
-        if thread.is_null() {
-            // SAFETY: the thread never started, so `arg` is still ours.
-            drop(unsafe { Box::from_raw(arg) });
-            return None;
-        }
-        return Some(Spawned::Server(thread));
-    }
-    std::thread::Builder::new()
-        .name("deferred".into())
-        .spawn(body)
-        .ok()
-        .map(Spawned::Plain)
-}
-
-fn join(spawned: Spawned) {
-    match spawned {
-        Spawned::Server(thread) => {
-            if let Some(join) = server_fn(c"pw_thread_utils_join") {
-                // SAFETY: PipeWire's `pw_thread_utils_join` has this signature.
-                let join = unsafe { std::mem::transmute::<*mut c_void, JoinThread>(join) };
-                let mut result = std::ptr::null_mut();
-                // SAFETY: a thread `pw_thread_utils_create` made, joined once.
-                unsafe { join(thread, &raw mut result) };
-            }
-        }
-        Spawned::Plain(handle) => {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Lift the worker one step below the calling audio thread's real-time
-/// priority, where the process may set it.
-fn raise(worker: &Spawned) {
-    use std::os::unix::thread::JoinHandleExt;
-    let Spawned::Plain(handle) = worker else {
-        // A PipeWire thread keeps what `realtime_self` got: RTKit lifts
-        // only the thread asking.
-        return;
-    };
-    let mut policy = 0;
-    // SAFETY: plain value types; zero is a valid `sched_param`.
-    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
-    // SAFETY: `pthread_self` is the live calling thread, the out-parameters
-    // are valid.
-    let caller =
-        unsafe { libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) };
-    if caller != 0 || policy & !libc::SCHED_RESET_ON_FORK == libc::SCHED_OTHER {
-        return;
-    }
-    param.sched_priority = (param.sched_priority - 1).max(1);
-    // SAFETY: the worker's handle is live while `JoinHandle` exists.
-    unsafe { libc::pthread_setschedparam(handle.as_pthread_t(), policy, &param) };
 }
 
 /// The calling thread at real-time priority 1, above every ordinary thread:
