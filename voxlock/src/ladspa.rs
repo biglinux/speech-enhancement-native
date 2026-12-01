@@ -794,15 +794,17 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     });
 }
 
-/// LADSPA host entry point: the plugin as `plugin_deferred` runs it, on a
-/// worker thread behind elastic queues, its input's delayed copy appended.
+/// LADSPA host entry point: the capture plugins as `plugin_deferred` runs
+/// them, on a worker thread behind elastic queues, their inputs' delayed copies
+/// appended. The media plugin runs on the host's thread: ffmpeg and mpv run it
+/// faster than real time, where a worker that keeps time would play silence.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 3] = [const { OnceLock::new() }; 3];
+    static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 2] = [const { OnceLock::new() }; 2];
     let inner: &'static Descriptor = match index {
         0 => &DESC,
         1 => &RAW_DESC,
-        2 => &MEDIA_DESC,
+        2 => return &raw const MEDIA_DESC,
         _ => return std::ptr::null(),
     };
     // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
@@ -822,6 +824,25 @@ mod tests {
     use crate::tests::{private_dir, skipped, synthetic_model, synthetic_speech};
     use crate::voice_source::{read_voice, save_voice};
     use std::path::Path;
+
+    /// Capture hosts get the deferred plugins, each audio input's delayed copy
+    /// appended; ffmpeg and mpv get the media plugin's own ports.
+    #[test]
+    fn media_plugin_stays_on_host_thread() {
+        let ports = |index| {
+            // SAFETY: the entry point hands out static descriptors.
+            let desc = unsafe { &*ladspa_descriptor(index) };
+            // SAFETY: as above, `port_count` names.
+            let last =
+                unsafe { CStr::from_ptr(*desc.port_names.add(desc.port_count as usize - 1)) };
+            (desc.port_count as usize, last.to_owned())
+        };
+        assert_eq!(ports(0), (MONO_PORTS + 1, c"Input (delayed)".to_owned()));
+        assert_eq!(ports(1), (PORT_COUNT + 2, c"Raw (delayed)".to_owned()));
+        assert_eq!(ports(2).0, MONO_PORTS);
+        assert!(std::ptr::eq(ladspa_descriptor(2), &raw const MEDIA_DESC));
+        assert!(ladspa_descriptor(3).is_null());
+    }
 
     const LATENCY_PORT: usize = 2;
     const FAULT_PORT: usize = 3;

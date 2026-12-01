@@ -37,8 +37,8 @@ turns it on ([controls](docs/dpdfnet.md#voice-gate)).
 Each LADSPA plugin reports its current delay, in samples, on an output control
 port named `latency`, which PipeWire's filter-chain adds to the node latency.
 
-DPDFNet, DeepFilterNet3 and VoxLock run their model on a worker thread of
-their own ([plugin-deferred](plugin-deferred/src/lib.rs)): the host's audio
+DPDFNet, DeepFilterNet3 and VoxLock's capture plugins run their model on a
+worker thread of their own ([plugin-deferred](plugin-deferred/src/lib.rs)): the host's audio
 thread only copies samples, so a model late under load delays the voice
 instead of making the audio server's cycle late. The delay starts one host
 block and 20 ms over the model's own, grows while the worker is behind, and
