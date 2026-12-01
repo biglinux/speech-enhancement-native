@@ -281,7 +281,7 @@ the speaker, raw f32 little-endian 16 kHz mono, the format `voxlock-isolate
 `instantiate`. Without the default file, the plugin enrolls the first 6 s of
 speech it hears, the chunks Silero VAD scores at 0.5 or more; a worker thread
 keeps the loudest 3 s, enrolls them and saves them as the default file, readable
-by its owner only, and run() only hands it the samples. The next stream starts
+by its owner only, unless another instance saved one first, and run() only hands it the samples. The next stream starts
 with that voice; deleting the file makes the plugin learn the voice again.
 `voxlock_native_media` reads and writes no voice file: it learns the first
 speaker of the audio in the same way and keeps that voice for the instances the

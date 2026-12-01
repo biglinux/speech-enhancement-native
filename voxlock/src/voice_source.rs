@@ -55,7 +55,8 @@ impl Enrollment {
                     self.state.store(DONE, Ordering::Release);
                     match &self.keep {
                         Keep::Nowhere => {}
-                        // A failed save only leaves the next stream to enroll again.
+                        // A failed save leaves the next stream the voice another
+                        // instance saved, or none to enroll again.
                         Keep::File(path) => {
                             let _ = save_voice(path, sample);
                         }
@@ -120,8 +121,9 @@ pub(crate) fn voice_source(
     }
 }
 
-/// Replaces `path` with `sample`, readable by its owner only: a recording of a
-/// voice.
+/// Publishes `sample` at `path`, readable by its owner only (a recording of a
+/// voice), unless a file is already there: two instances that enroll at once
+/// leave the first voice saved for the next stream.
 pub(crate) fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     static SAVES: AtomicU32 = AtomicU32::new(0);
@@ -137,10 +139,8 @@ pub(crate) fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
         .mode(0o600)
         .open(&tmp)
         .and_then(|mut f| f.write_all(&bytes))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+        .and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
     written
 }
 
@@ -191,6 +191,23 @@ mod tests {
         ));
         std::fs::write(&saved, [0; 7]).unwrap();
         assert!(voice_source(None, set(&dir), None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Two instances that enroll at once: the first voice saved stays.
+    #[test]
+    fn saved_voice_never_replaced() {
+        let dir = private_dir("voice-first");
+        let path = dir.join("voice.f32");
+        save_voice(&path, &[0.5; 4]).unwrap();
+        let second = save_voice(&path, &[0.25; 4]).unwrap_err();
+        assert_eq!(second.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(read_voice(&path).unwrap(), [0.5; 4]);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "a temporary file stayed"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
