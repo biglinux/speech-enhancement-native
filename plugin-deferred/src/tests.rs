@@ -284,10 +284,10 @@ fn late_worker_delays_then_catches_up() {
     let mut host = Host::new(1.0);
     let loud = vec![0.5f32; 24_000];
     host.play(&loud, block, Pace::Drain);
-    // 40 ms of work for every 10 ms of sound: 150 ms behind after five
-    // blocks, under `MAX_DELAY`, and behind the slack even when a loaded
-    // machine sleeps the host twice as long.
-    STALL_MS.store(40, Ordering::Relaxed);
+    // A block that takes 200 ms while the host plays five, 50 ms: behind
+    // the 30 ms slack unless a loaded machine sleeps the host four times as
+    // long, and under `MAX_DELAY`, as the host then waits for the worker.
+    STALL_MS.store(200, Ordering::Relaxed);
     let (stalled, _) = host.play(&loud[..5 * block], block, Pace::RealTime);
     STALL_MS.store(0, Ordering::Relaxed);
     assert!(stalled.contains(&0.0), "the stall played silence");
