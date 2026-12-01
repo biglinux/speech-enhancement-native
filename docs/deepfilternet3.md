@@ -168,7 +168,7 @@ the same recording, without the gate, its residual is a constant floor near
 
 ## PipeWire example
 
-A virtual microphone with DeepFilterNet3, in
+A virtual microphone with DeepFilterNet3 on a worker thread (README), in
 `~/.config/pipewire/pipewire.conf.d/99-deepfilternet.conf`:
 
 ```ini
@@ -179,7 +179,7 @@ context.modules = [
         filter.graph = {
             nodes = [
                 { type = ladspa name = dfn plugin = "libdfn3_ladspa"
-                  label = "deep_filter_net3_rs_mono"
+                  label = "deep_filter_net3_rs_mono_deferred"
                   control = { "Attenuation Limit (dB)" = 100.0 } }
             ]
         }
@@ -196,7 +196,9 @@ context.modules = [
 ]
 ```
 
-For DPDFNet use `libdpdfnet_native` / `dpdfnet_native_48hr`.
+For DPDFNet use `libdpdfnet_native` / `dpdfnet_native_48hr_deferred`. The
+plain labels run on the host's thread, for hosts that process files faster
+than real time, such as ffmpeg.
 
 ## Tools
 

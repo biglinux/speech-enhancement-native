@@ -291,7 +291,7 @@ voice after 30–35 s; until then the audio passes through.
 ```text
 filter.graph = {
     nodes = [ { type = ladspa name = voxlock
-                plugin = /usr/lib/ladspa/libvoxlock.so label = voxlock_native } ]
+                plugin = /usr/lib/ladspa/libvoxlock.so label = voxlock_native_deferred } ]
 }
 ```
 
