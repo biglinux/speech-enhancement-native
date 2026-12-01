@@ -9,12 +9,12 @@
 //! copy (VoxLock's `Raw` against a denoiser's output) takes it from there
 //! and stays aligned however the delay floats.
 //!
-//! The outputs start `slack` frames behind: one host block and
+//! The outputs start `slack` frames behind: the largest host block yet and
 //! [`SLACK_BLOCKS`] worker blocks. A worker late past that plays silence
 //! and the delay grows; while every processed output is quiet, frames are
-//! skipped until it is back to the slack, and past [`MAX_DELAY`] at once.
-//! The `latency` output control, when the inner plugin has one, adds the
-//! slack.
+//! skipped until it is back within one worker block of the slack, and past
+//! [`MAX_DELAY`] at once. The `latency` output control, when the inner
+//! plugin has one, adds the slack.
 //!
 //! The worker runs at real-time priority 1, above every ordinary thread,
 //! set by itself where the process may, else through RTKit, as PipeWire's
@@ -485,6 +485,9 @@ impl Instance {
             self.slack = slack;
             self.lead_in = slack;
             self.started = true;
+        } else if slack > self.slack {
+            self.lead_in += slack - self.slack;
+            self.slack = slack;
         }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];

@@ -113,7 +113,20 @@ fn wrapped() -> &'static Deferred {
     WRAPPED.get_or_init(|| wrap(&INNER.0))
 }
 
-/// One host and one deferred instance, `block` frames a run.
+/// The longest block a test plays.
+const MAX_TEST_BLOCK: usize = 2048;
+
+/// How a test hands the worker time between runs.
+#[derive(Clone, Copy)]
+enum Pace {
+    /// Each run waits until the worker has processed every whole worker
+    /// block of input: a worker that keeps up however loaded the machine is.
+    Drain,
+    /// Each run comes one block of real time after the last.
+    RealTime,
+}
+
+/// One host and one deferred instance.
 struct Host {
     h: *mut c_void,
     input: Vec<f32>,
@@ -121,21 +134,24 @@ struct Host {
     delayed: Vec<f32>,
     gain: f32,
     latency: f32,
+    /// Frames fed.
+    fed: usize,
 }
 
 impl Host {
-    fn new(block: usize, gain: f32) -> Box<Self> {
+    fn new(gain: f32) -> Box<Self> {
         let w = wrapped();
         // SAFETY: the descriptor `wrap` made, as a host passes it.
         let h = unsafe { instantiate(w.descriptor(), 48_000) };
         assert!(!h.is_null());
         let mut host = Box::new(Host {
             h,
-            input: vec![0.0; block],
-            output: vec![0.0; block],
-            delayed: vec![0.0; block],
+            input: vec![0.0; MAX_TEST_BLOCK],
+            output: vec![0.0; MAX_TEST_BLOCK],
+            delayed: vec![0.0; MAX_TEST_BLOCK],
             gain,
             latency: -1.0,
+            fed: 0,
         });
         // SAFETY: the buffers live in the box as long as the instance.
         unsafe {
@@ -149,18 +165,37 @@ impl Host {
         host
     }
 
-    /// Run `input` in blocks, giving the worker `pause` after each.
-    fn play(&mut self, input: &[f32], pause: Duration) -> (Vec<f32>, Vec<f32>) {
+    /// Run `input` in blocks of `block` frames, paced by `pace`.
+    fn play(&mut self, input: &[f32], block: usize, pace: Pace) -> (Vec<f32>, Vec<f32>) {
         let (mut out, mut delayed) = (Vec::new(), Vec::new());
-        for piece in input.chunks(self.input.len()) {
+        for piece in input.chunks(block) {
+            if let Pace::Drain = pace {
+                self.drain();
+            }
             self.input[..piece.len()].copy_from_slice(piece);
             // SAFETY: a live instance, every port connected.
             unsafe { run(self.h, piece.len() as c_ulong) };
+            self.fed += piece.len();
             out.extend_from_slice(&self.output[..piece.len()]);
             delayed.extend_from_slice(&self.delayed[..piece.len()]);
-            std::thread::sleep(pause);
+            if let Pace::RealTime = pace {
+                std::thread::sleep(Duration::from_secs_f64(piece.len() as f64 / 48_000.0));
+            }
         }
         (out, delayed)
+    }
+
+    /// Wait until the worker has pushed the output of every whole worker
+    /// block fed: the stand-in has one input, the outbox two channels.
+    fn drain(&self) {
+        // SAFETY: a live instance.
+        let shared = unsafe { &(*self.h.cast::<Instance>()).shared };
+        let want = self.fed / WORK_BLOCK * WORK_BLOCK * 2;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while shared.outbox.written.load(Ordering::Acquire) < want {
+            assert!(Instant::now() < deadline, "the worker stopped");
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 }
 
@@ -204,9 +239,9 @@ fn output_is_inner_one_slack_late() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let block = 256;
     let slack = block + SLACK_BLOCKS * WORK_BLOCK;
-    let mut host = Host::new(block, 2.0);
+    let mut host = Host::new(2.0);
     let input = ramp(48_000);
-    let (out, delayed) = host.play(&input, Duration::from_millis(2));
+    let (out, delayed) = host.play(&input, block, Pace::Drain);
     for (k, &x) in input[..input.len() - slack].iter().enumerate() {
         assert_eq!(out[k + slack], 2.0 * x, "frame {k}");
         assert_eq!(delayed[k + slack], x, "frame {k}");
@@ -221,12 +256,12 @@ fn run_never_allocates() {
     let _turn = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut host = Host::new(512, 1.0);
+    let mut host = Host::new(1.0);
     let input = ramp(48_000);
-    host.play(&input[..4096], Duration::from_millis(1));
+    host.play(&input[..4096], 512, Pace::Drain);
     let mut calls = 0;
     for piece in input.as_chunks::<512>().0 {
-        host.input.copy_from_slice(piece);
+        host.input[..512].copy_from_slice(piece);
         // SAFETY: a live instance, every port connected.
         calls += heap_calls::heap_calls(|| unsafe { run(host.h, 512) });
     }
@@ -234,8 +269,7 @@ fn run_never_allocates() {
 }
 
 /// A worker that falls behind costs silence, never a lost frame, and the
-/// delay grows; a quiet stretch takes it back to the slack. Played in real
-/// time: 480 frames every 10 ms.
+/// delay grows; a quiet stretch takes it back to the slack.
 #[test]
 fn late_worker_delays_then_catches_up() {
     let _turn = SERIAL
@@ -243,28 +277,50 @@ fn late_worker_delays_then_catches_up() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let block = 480;
     let slack = block + SLACK_BLOCKS * WORK_BLOCK;
-    let period = Duration::from_millis(10);
-    let mut host = Host::new(block, 1.0);
+    let mut host = Host::new(1.0);
     let loud = vec![0.5f32; 24_000];
-    host.play(&loud, period);
+    host.play(&loud, block, Pace::Drain);
     // 12 ms of work for every 10 ms of sound: 100 ms behind after half a
     // second, under `MAX_DELAY`.
     STALL_MS.store(12, Ordering::Relaxed);
-    let (stalled, _) = host.play(&loud, period);
+    let (stalled, _) = host.play(&loud, block, Pace::RealTime);
     STALL_MS.store(0, Ordering::Relaxed);
     assert!(stalled.contains(&0.0), "the stall played silence");
-    let (rest, _) = host.play(&vec![0.5; 48_000], period);
+    let (rest, _) = host.play(&vec![0.5; 48_000], block, Pace::Drain);
     assert!(
         rest.iter().all(|&v| v == 0.5),
         "a loud frame was lost or late again"
     );
     // Quiet: the delay goes back to the slack, then loud shows up a slack late.
-    host.play(&vec![0.0; 48_000], period);
-    let (back, _) = host.play(&vec![0.5; 9_600], period);
+    host.play(&vec![0.0; 48_000], block, Pace::Drain);
+    let (back, _) = host.play(&vec![0.5; 9_600], block, Pace::Drain);
     let first = back.iter().position(|&v| v == 0.5).expect("the loud part");
     assert!(
         first <= slack + WORK_BLOCK,
         "{first} frames late, slack {slack}"
+    );
+}
+
+/// A host block larger than the first widens the slack for good: speech
+/// after a quiet stretch never starts with a gap.
+#[test]
+fn larger_block_widens_slack() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(1.0);
+    host.play(&vec![0.5; 24_000], 256, Pace::Drain);
+    host.play(&vec![0.5; 48_000], 2048, Pace::Drain);
+    host.play(&vec![0.0; 48_000], 2048, Pace::Drain);
+    let (back, _) = host.play(&vec![0.5; 48_000], 2048, Pace::Drain);
+    let first = back.iter().position(|&v| v == 0.5).expect("the loud part");
+    assert!(
+        back[first..].iter().all(|&v| v == 0.5),
+        "a gap after the onset"
+    );
+    assert_eq!(
+        host.latency,
+        7.0 + (2048 + SLACK_BLOCKS * WORK_BLOCK) as f32
     );
 }
 
@@ -276,15 +332,14 @@ fn reactivation_drops_old_stream() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let block = 480;
-    let period = Duration::from_millis(10);
-    let mut host = Host::new(block, 1.0);
-    host.play(&vec![0.5; 9_600], period);
+    let mut host = Host::new(1.0);
+    host.play(&vec![0.5; 9_600], block, Pace::Drain);
     STALL_MS.store(40, Ordering::Relaxed);
-    host.play(&vec![0.5; 4_800], period);
+    host.play(&vec![0.5; 4_800], block, Pace::RealTime);
     // SAFETY: a live instance, between runs.
     unsafe { activate(host.h) };
     STALL_MS.store(0, Ordering::Relaxed);
-    let (out, delayed) = host.play(&vec![0.25; 24_000], period);
+    let (out, delayed) = host.play(&vec![0.25; 24_000], block, Pace::RealTime);
     assert!(
         !out.contains(&0.5) && !delayed.contains(&0.5),
         "the old stream played after activate"
