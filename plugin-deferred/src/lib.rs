@@ -835,6 +835,8 @@ fn rtkit_realtime(priority: u32) -> bool {
     const BUS_SYSTEM: c_int = 1;
     const TYPE_UINT64: c_int = b't' as c_int;
     const TYPE_UINT32: c_int = b'u' as c_int;
+    // The worker processes nothing until RTKit answers.
+    const RTKIT_TIMEOUT_MS: c_int = 1000;
     // SAFETY: a terminated name; the library stays loaded for the process.
     let lib = unsafe {
         libc::dlopen(
@@ -927,7 +929,12 @@ fn rtkit_realtime(priority: u32) -> bool {
         {
             std::ptr::null_mut()
         } else {
-            send(connection, call, -1, error.as_mut_ptr().cast())
+            send(
+                connection,
+                call,
+                RTKIT_TIMEOUT_MS,
+                error.as_mut_ptr().cast(),
+            )
         };
         if !call.is_null() {
             unref_message(call);
