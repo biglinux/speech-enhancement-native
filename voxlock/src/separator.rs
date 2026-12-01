@@ -15,7 +15,7 @@ use plugin_guard::no_unwind;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -467,6 +467,8 @@ unsafe impl Sync for Job<'_> {}
 struct Mailbox {
     job: AtomicPtr<Job<'static>>,
     stop: AtomicBool,
+    /// The worker's thread id, 0 until it runs.
+    tid: AtomicI32,
 }
 
 struct Worker {
@@ -532,6 +534,7 @@ impl Separator {
                 let mailbox = Arc::new(Mailbox {
                     job: AtomicPtr::new(std::ptr::null_mut()),
                     stop: AtomicBool::new(false),
+                    tid: AtomicI32::new(0),
                 });
                 let mut scratch = Scratch::new(model, capacity);
                 let mb = Arc::clone(&mailbox);
@@ -539,6 +542,8 @@ impl Separator {
                 let thread = std::thread::Builder::new()
                     .name("voxlock".into())
                     .spawn(move || {
+                        // SAFETY: no preconditions.
+                        mb.tid.store(unsafe { libc::gettid() }, Ordering::Release);
                         if let Some(cpu) = pin {
                             ops::cpus::pin(cpu);
                         }
@@ -591,10 +596,17 @@ impl Separator {
         // made later on this thread does not spawn its workers onto this CPU.
         let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
         if !self.prioritized {
-            for w in &self.workers {
-                share_priority(&w.thread);
+            let tids = self
+                .workers
+                .iter()
+                .map(|w| w.mailbox.tid.load(Ordering::Acquire));
+            // A worker that has not run yet gets its priority on a later call.
+            if tids.clone().all(|tid| tid != 0) {
+                for (w, tid) in self.workers.iter().zip(tids) {
+                    share_priority(&w.thread, tid);
+                }
+                self.prioritized = true;
             }
-            self.prioritized = true;
         }
         let job = Job {
             model,

@@ -729,13 +729,15 @@ fn realtime_self() {
         )
     };
     if own != 0 {
-        rtkit_realtime(1);
+        // SAFETY: no preconditions.
+        rtkit_realtime(unsafe { libc::gettid() }, 1);
     }
 }
 
-/// Ask RTKit for real-time `priority` for the calling thread, over the
-/// libdbus PipeWire's real-time module loads; whether it was granted.
-fn rtkit_realtime(priority: u32) -> bool {
+/// Ask RTKit for real-time `priority` for thread `tid` of this process, over
+/// the libdbus PipeWire's real-time module loads; whether it was granted.
+/// Blocks until RTKit answers, a second at most.
+pub fn rtkit_realtime(tid: libc::pid_t, priority: u32) -> bool {
     type BusGet = unsafe extern "C" fn(c_int, *mut c_void) -> *mut c_void;
     type NewCall = unsafe extern "C" fn(
         *const c_char,
@@ -834,8 +836,7 @@ fn rtkit_realtime(priority: u32) -> bool {
     // Room for a DBusError: a few pointers and flags.
     let mut error = [0u64; 8];
     let pid = u64::from(std::process::id());
-    // SAFETY: no preconditions.
-    let tid = unsafe { libc::gettid() } as u64;
+    let tid = tid as u64;
     // SAFETY: every pointer comes from libdbus and goes back to it once; the
     // argument list ends with DBUS_TYPE_INVALID.
     unsafe {

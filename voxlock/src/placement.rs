@@ -91,10 +91,10 @@ fn siblings(cpu: usize) -> Vec<usize> {
     out
 }
 
-/// Runs the worker at the calling thread's real-time policy and priority, which
-/// the audio thread of a host has, where the process may set it: the caller
-/// waits for any task the worker has taken.
-pub(crate) fn share_priority(worker: &JoinHandle<()>) {
+/// Runs the worker, thread `tid`, at the calling thread's real-time policy and
+/// priority, which the plugin's worker thread has: the caller waits for any
+/// task the worker has taken. Where the process may not set it, RTKit is asked.
+pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t) {
     use std::os::unix::thread::JoinHandleExt;
     let mut policy = 0;
     // SAFETY: plain value types; zero is a valid `sched_param`.
@@ -103,9 +103,10 @@ pub(crate) fn share_priority(worker: &JoinHandle<()>) {
     // are valid; the worker's handle is live while `JoinHandle` exists.
     unsafe {
         if libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) == 0
-            && policy != libc::SCHED_OTHER
+            && policy & !libc::SCHED_RESET_ON_FORK != libc::SCHED_OTHER
+            && libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param) != 0
         {
-            libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param);
+            plugin_deferred::rtkit_realtime(tid, param.sched_priority.unsigned_abs());
         }
     }
 }
