@@ -53,6 +53,7 @@ version = "0.1.0"
 dependencies = [
  "dfn3-plugin",
  "ops",
+ "plugin-deferred",
  "silero-vad",
 ]
 
@@ -92,6 +93,7 @@ dependencies = [
  "firered-vad",
  "libc",
  "ops",
+ "plugin-deferred",
  "plugin-guard",
  "realfft",
  "serde_json",
@@ -178,6 +180,13 @@ dependencies = [
 
 [[package]]
 name = "ops"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "plugin-deferred"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -359,6 +368,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ops",
+ "plugin-deferred",
  "plugin-guard",
  "pyannote-segmentation",
  "realfft",

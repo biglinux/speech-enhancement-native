@@ -794,14 +794,24 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     });
 }
 
+/// LADSPA host entry point: the plugin as `plugin_deferred` runs it, on a
+/// worker thread behind elastic queues, its input's delayed copy appended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    match index {
+    static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 3] = [const { OnceLock::new() }; 3];
+    let inner: &'static Descriptor = match index {
         0 => &DESC,
         1 => &RAW_DESC,
         2 => &MEDIA_DESC,
-        _ => std::ptr::null(),
-    }
+        _ => return std::ptr::null(),
+    };
+    // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
+    // and `inner` is static.
+    let inner = unsafe { &*std::ptr::from_ref(inner).cast::<plugin_deferred::Descriptor>() };
+    DEFERRED[index as usize]
+        .get_or_init(|| plugin_deferred::wrap(inner))
+        .descriptor()
+        .cast()
 }
 
 #[cfg(test)]

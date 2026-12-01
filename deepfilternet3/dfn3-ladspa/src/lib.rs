@@ -44,14 +44,21 @@ pub static DESCRIPTOR: Descriptor = descriptor::<Dfn3Network>(
     c"DeepFilterNet3 (Rust) mono noise reducer",
 );
 
-/// LADSPA host entry point.
+/// LADSPA host entry point: the plugin as `plugin_deferred` runs it, on a
+/// worker thread behind elastic queues, its input's delayed copy appended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    if index == 0 {
-        &DESCRIPTOR
-    } else {
-        std::ptr::null()
+    static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();
+    if index != 0 {
+        return std::ptr::null();
     }
+    // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
+    // and `DESCRIPTOR` is static.
+    let inner = unsafe { &*(&raw const DESCRIPTOR).cast::<plugin_deferred::Descriptor>() };
+    DEFERRED
+        .get_or_init(|| plugin_deferred::wrap(inner))
+        .descriptor()
+        .cast()
 }
 
 /// The DeepFilterNet3 encoder, ERB decoder and deep-filter decoder.

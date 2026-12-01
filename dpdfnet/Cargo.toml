@@ -11,6 +11,7 @@ publish.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+plugin-deferred = { path = "../plugin-deferred" }
 ops = { path = "../ops" }
 plugin-guard = { path = "../plugin-guard" }
 firered-vad = { path = "../firered-vad" }

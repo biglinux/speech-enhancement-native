@@ -1,0 +1,269 @@
+use super::*;
+use std::sync::atomic::AtomicU64;
+
+#[path = "../../testdata/heap_calls.rs"]
+mod heap_calls;
+
+/// The inner stand-in: `Output = Input × gain`, a `latency` of 7, and a
+/// sleep of `STALL_MS` per run while it is set.
+const INNER_PORTS: usize = 4;
+static STALL_MS: AtomicU64 = AtomicU64::new(0);
+/// The stall is every instance's: the tests that run one take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct Inner {
+    ports: [*mut f32; INNER_PORTS],
+}
+
+unsafe extern "C" fn inner_instantiate(_: *const Descriptor, _: c_ulong) -> *mut c_void {
+    Box::into_raw(Box::new(Inner {
+        ports: [std::ptr::null_mut(); INNER_PORTS],
+    }))
+    .cast()
+}
+unsafe extern "C" fn inner_connect(h: *mut c_void, port: c_ulong, data: *mut f32) {
+    // SAFETY: a handle `inner_instantiate` made.
+    unsafe { (*h.cast::<Inner>()).ports[port as usize] = data };
+}
+unsafe extern "C" fn inner_run(h: *mut c_void, n: c_ulong) {
+    let stall = STALL_MS.load(Ordering::Relaxed);
+    if stall > 0 {
+        std::thread::sleep(Duration::from_millis(stall));
+    }
+    // SAFETY: a handle `inner_instantiate` made, its audio ports connected to
+    // `n` samples and its controls to one float or null.
+    unsafe {
+        let [input, output, gain, latency] = (*h.cast::<Inner>()).ports;
+        let gain = if gain.is_null() { 1.0 } else { *gain };
+        for k in 0..n as usize {
+            *output.add(k) = *input.add(k) * gain;
+        }
+        *latency = 7.0;
+    }
+}
+unsafe extern "C" fn inner_cleanup(h: *mut c_void) {
+    // SAFETY: a handle `inner_instantiate` made, cleaned up once.
+    drop(unsafe { Box::from_raw(h.cast::<Inner>()) });
+}
+
+struct Statics([*const c_char; INNER_PORTS]);
+// SAFETY: pointers to string literals.
+unsafe impl Sync for Statics {}
+static KINDS: [c_int; INNER_PORTS] = [
+    PORT_INPUT | PORT_AUDIO,
+    PORT_OUTPUT | PORT_AUDIO,
+    PORT_INPUT | 0x4,
+    PORT_OUTPUT | 0x4,
+];
+static NAMES: Statics = Statics([
+    c"Input".as_ptr(),
+    c"Output".as_ptr(),
+    c"gain".as_ptr(),
+    c"latency".as_ptr(),
+]);
+static HINTS: [Hint; INNER_PORTS] = [
+    Hint {
+        descriptor: 0,
+        lower: 0.0,
+        upper: 0.0,
+    },
+    Hint {
+        descriptor: 0,
+        lower: 0.0,
+        upper: 0.0,
+    },
+    Hint {
+        descriptor: 0,
+        lower: 0.0,
+        upper: 0.0,
+    },
+    Hint {
+        descriptor: 0,
+        lower: 0.0,
+        upper: 0.0,
+    },
+];
+struct InnerDescriptor(Descriptor);
+// SAFETY: immutable statics.
+unsafe impl Sync for InnerDescriptor {}
+static INNER: InnerDescriptor = InnerDescriptor(Descriptor {
+    unique_id: 1,
+    label: c"stand_in".as_ptr(),
+    properties: 0,
+    name: c"stand-in".as_ptr(),
+    maker: c"".as_ptr(),
+    copyright: c"".as_ptr(),
+    port_count: INNER_PORTS as c_ulong,
+    port_descriptors: KINDS.as_ptr(),
+    port_names: NAMES.0.as_ptr(),
+    port_range_hints: HINTS.as_ptr(),
+    implementation_data: std::ptr::null_mut(),
+    instantiate: Some(inner_instantiate),
+    connect_port: Some(inner_connect),
+    activate: None,
+    run: Some(inner_run),
+    run_adding: None,
+    set_run_adding_gain: None,
+    deactivate: None,
+    cleanup: Some(inner_cleanup),
+});
+
+fn wrapped() -> &'static Deferred {
+    static WRAPPED: OnceLock<Deferred> = OnceLock::new();
+    WRAPPED.get_or_init(|| wrap(&INNER.0))
+}
+
+/// One host and one deferred instance, `block` frames a run.
+struct Host {
+    h: *mut c_void,
+    input: Vec<f32>,
+    output: Vec<f32>,
+    delayed: Vec<f32>,
+    gain: f32,
+    latency: f32,
+}
+
+impl Host {
+    fn new(block: usize, gain: f32) -> Box<Self> {
+        let w = wrapped();
+        // SAFETY: the descriptor `wrap` made, as a host passes it.
+        let h = unsafe { instantiate(w.descriptor(), 48_000) };
+        assert!(!h.is_null());
+        let mut host = Box::new(Host {
+            h,
+            input: vec![0.0; block],
+            output: vec![0.0; block],
+            delayed: vec![0.0; block],
+            gain,
+            latency: -1.0,
+        });
+        // SAFETY: the buffers live in the box as long as the instance.
+        unsafe {
+            connect(h, 0, host.input.as_mut_ptr());
+            connect(h, 1, host.output.as_mut_ptr());
+            connect(h, 2, &raw mut host.gain);
+            connect(h, 3, &raw mut host.latency);
+            connect(h, 4, host.delayed.as_mut_ptr());
+            activate(h);
+        }
+        host
+    }
+
+    /// Run `input` in blocks, giving the worker `pause` after each.
+    fn play(&mut self, input: &[f32], pause: Duration) -> (Vec<f32>, Vec<f32>) {
+        let (mut out, mut delayed) = (Vec::new(), Vec::new());
+        for piece in input.chunks(self.input.len()) {
+            self.input[..piece.len()].copy_from_slice(piece);
+            // SAFETY: a live instance, every port connected.
+            unsafe { run(self.h, piece.len() as c_ulong) };
+            out.extend_from_slice(&self.output[..piece.len()]);
+            delayed.extend_from_slice(&self.delayed[..piece.len()]);
+            std::thread::sleep(pause);
+        }
+        (out, delayed)
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // SAFETY: the instance, cleaned up once.
+        unsafe { cleanup(self.h) };
+    }
+}
+
+fn ramp(len: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| ((i % 1000) as f32 + 1.0) / 1000.0)
+        .collect()
+}
+
+/// The published descriptor: the inner label and ports, then the delayed
+/// copy of the input.
+#[test]
+fn delayed_input_port_appended() {
+    let w = wrapped();
+    // SAFETY: the descriptor `wrap` made.
+    let desc = unsafe { &*w.descriptor() };
+    assert_eq!(desc.port_count, 5);
+    // SAFETY: as above.
+    let (label, last) = unsafe {
+        (
+            CStr::from_ptr(desc.label),
+            CStr::from_ptr(*desc.port_names.add(4)),
+        )
+    };
+    assert_eq!((label, last), (c"stand_in", c"Input (delayed)"));
+}
+
+/// A worker that keeps up: the output is the inner plugin's, the slack
+/// later, the delayed port the input as late, and `latency` says both.
+#[test]
+fn output_is_inner_one_slack_late() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let block = 256;
+    let slack = block + SLACK_BLOCKS * WORK_BLOCK;
+    let mut host = Host::new(block, 2.0);
+    let input = ramp(48_000);
+    let (out, delayed) = host.play(&input, Duration::from_millis(2));
+    for (k, &x) in input[..input.len() - slack].iter().enumerate() {
+        assert_eq!(out[k + slack], 2.0 * x, "frame {k}");
+        assert_eq!(delayed[k + slack], x, "frame {k}");
+    }
+    assert!(out[..slack].iter().all(|&v| v == 0.0));
+    assert_eq!(host.latency, 7.0 + slack as f32);
+}
+
+/// The audio thread's run allocates nothing.
+#[test]
+fn run_never_allocates() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(512, 1.0);
+    let input = ramp(48_000);
+    host.play(&input[..4096], Duration::from_millis(1));
+    let mut calls = 0;
+    for piece in input.as_chunks::<512>().0 {
+        host.input.copy_from_slice(piece);
+        // SAFETY: a live instance, every port connected.
+        calls += heap_calls::heap_calls(|| unsafe { run(host.h, 512) });
+    }
+    assert_eq!(calls, 0);
+}
+
+/// A worker that falls behind costs silence, never a lost frame, and the
+/// delay grows; a quiet stretch takes it back to the slack. Played in real
+/// time: 480 frames every 10 ms.
+#[test]
+fn late_worker_delays_then_catches_up() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let block = 480;
+    let slack = block + SLACK_BLOCKS * WORK_BLOCK;
+    let period = Duration::from_millis(10);
+    let mut host = Host::new(block, 1.0);
+    let loud = vec![0.5f32; 24_000];
+    host.play(&loud, period);
+    // 12 ms of work for every 10 ms of sound: 100 ms behind after half a
+    // second, under `MAX_DELAY`.
+    STALL_MS.store(12, Ordering::Relaxed);
+    let (stalled, _) = host.play(&loud, period);
+    STALL_MS.store(0, Ordering::Relaxed);
+    assert!(stalled.contains(&0.0), "the stall played silence");
+    let (rest, _) = host.play(&vec![0.5; 48_000], period);
+    assert!(
+        rest.iter().all(|&v| v == 0.5),
+        "a loud frame was lost or late again"
+    );
+    // Quiet: the delay goes back to the slack, then loud shows up a slack late.
+    host.play(&vec![0.0; 48_000], period);
+    let (back, _) = host.play(&vec![0.5; 9_600], period);
+    let first = back.iter().position(|&v| v == 0.5).expect("the loud part");
+    assert!(
+        first <= slack + WORK_BLOCK,
+        "{first} frames late, slack {slack}"
+    );
+}

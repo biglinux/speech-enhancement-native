@@ -6,7 +6,7 @@ use plugin_guard::{Guarded, input_sample, no_unwind};
 use silero_vad::VoiceGate;
 use std::{
     ffi::{c_char, c_int, c_ulong, c_void},
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
 };
 
 const PORT_INPUT: c_int = 0x1;
@@ -354,9 +354,21 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
         }
     });
 }
+/// LADSPA host entry point: the plugin as `plugin_deferred` runs it, on a
+/// worker thread behind elastic queues, its input's delayed copy appended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    if index == 0 { &DESC } else { std::ptr::null() }
+    static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();
+    if index != 0 {
+        return std::ptr::null();
+    }
+    // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
+    // and `DESC` is static.
+    let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
+    DEFERRED
+        .get_or_init(|| plugin_deferred::wrap(inner))
+        .descriptor()
+        .cast()
 }
 #[cfg(test)]
 mod tests {
@@ -521,6 +533,24 @@ mod tests {
                 cleanup(h);
             }
         }
+    }
+
+    /// Hosts get the deferred plugin: the same label, the same ports, then
+    /// the input's delayed copy.
+    #[test]
+    fn published_deferred_with_delayed_input() {
+        // SAFETY: the entry point hands out a static descriptor.
+        let desc = unsafe { &*ladspa_descriptor(0) };
+        assert_eq!(desc.port_count as usize, PORT_COUNT + 1);
+        // SAFETY: as above, `port_count` names.
+        let (label, last) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(desc.label),
+                std::ffi::CStr::from_ptr(*desc.port_names.add(PORT_COUNT)),
+            )
+        };
+        assert_eq!((label, last), (c"dpdfnet_native_48hr", c"Input (delayed)"));
+        assert!(ladspa_descriptor(1).is_null());
     }
 
     fn plugin() -> Plugin {
