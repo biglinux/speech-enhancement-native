@@ -93,20 +93,26 @@ fn siblings(cpu: usize) -> Vec<usize> {
 
 /// Runs the worker, thread `tid`, at the calling thread's real-time policy and
 /// priority, which the plugin's worker thread has: the caller waits for any
-/// task the worker has taken. Where the process may not set it, RTKit is asked.
+/// task the worker has taken. Where the process may not set it, RTKit is asked,
+/// only from a deferred plugin's worker, as the reply can take a while.
 pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t) {
     use std::os::unix::thread::JoinHandleExt;
-    let mut policy = 0;
     // SAFETY: plain value types; zero is a valid `sched_param`.
     let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
-    // SAFETY: `pthread_self` is the live calling thread and the out-parameters
-    // are valid; the worker's handle is live while `JoinHandle` exists.
-    unsafe {
-        if libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) == 0
-            && policy & !libc::SCHED_RESET_ON_FORK != libc::SCHED_OTHER
-            && libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param) != 0
-        {
-            plugin_deferred::rtkit_realtime(tid, param.sched_priority.unsigned_abs());
-        }
+    // The kernel's view: RTKit raises a thread behind glibc's cached policy.
+    // SAFETY: 0 is the calling thread and the out-parameter is valid.
+    let (policy, read) = unsafe {
+        (
+            libc::sched_getscheduler(0),
+            libc::sched_getparam(0, &mut param),
+        )
+    };
+    if policy < 0 || read != 0 || policy & !libc::SCHED_RESET_ON_FORK == libc::SCHED_OTHER {
+        return;
+    }
+    // SAFETY: the worker's handle is live while `JoinHandle` exists.
+    let set = unsafe { libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param) };
+    if set != 0 && plugin_deferred::on_worker() {
+        plugin_deferred::rtkit_realtime(tid, param.sched_priority.unsigned_abs());
     }
 }

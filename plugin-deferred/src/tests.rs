@@ -8,6 +8,8 @@ mod heap_calls;
 /// sleep of `STALL_MS` per run while it is set.
 const INNER_PORTS: usize = 4;
 static STALL_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether the inner plugin last ran where [`on_worker`] said so.
+static RAN_ON_WORKER: AtomicBool = AtomicBool::new(false);
 /// The stall is every instance's: the tests that run one take turns.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -26,6 +28,7 @@ unsafe extern "C" fn inner_connect(h: *mut c_void, port: c_ulong, data: *mut f32
     unsafe { (*h.cast::<Inner>()).ports[port as usize] = data };
 }
 unsafe extern "C" fn inner_run(h: *mut c_void, n: c_ulong) {
+    RAN_ON_WORKER.store(on_worker(), Ordering::Relaxed);
     let stall = STALL_MS.load(Ordering::Relaxed);
     if stall > 0 {
         std::thread::sleep(Duration::from_millis(stall));
@@ -347,4 +350,18 @@ fn reactivation_drops_old_stream() {
         "the old stream played after activate"
     );
     assert!(out.contains(&0.25), "the new stream never played");
+}
+
+/// The inner plugin runs where `on_worker` holds, and the host's thread is
+/// not one: VoxLock asks RTKit only there.
+#[test]
+fn inner_runs_on_worker() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(!on_worker());
+    let mut host = Host::new(1.0);
+    host.play(&ramp(4_800), 480, Pace::Drain);
+    host.drain();
+    assert!(RAN_ON_WORKER.load(Ordering::Relaxed));
 }

@@ -410,6 +410,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
             .name("deferred".into())
             .spawn(move || {
                 let _ = shared.thread.set(std::thread::current());
+                ON_WORKER.set(true);
                 realtime_self();
                 work(&shared, worker);
             })
@@ -722,6 +723,16 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
         // SAFETY: the worker that used the inner instance has ended.
         unsafe { inner_cleanup(instance.inner_handle as *mut c_void) };
     }
+}
+
+thread_local! {
+    static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is a deferred plugin's worker, where an inner
+/// plugin may block (to ask RTKit, say) without making the host's cycle late.
+pub fn on_worker() -> bool {
+    ON_WORKER.get()
 }
 
 /// The calling thread at real-time priority 1, above every ordinary thread:
