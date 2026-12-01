@@ -265,8 +265,9 @@ read at the first run.
 
 `voxlock_native_deferred` and `voxlock_native_raw_deferred` run the capture
 plugins on a worker thread (README) and end with one audio output per audio
-input, `Input (delayed)` and `Raw (delayed)`: that input as late as `Output`.
-Their `latency` adds the worker's starting delay.
+input, `Input (delayed)` and `Raw (delayed)`: that input delayed by the
+worker's queue as `Output` is, without VoxLock's own latency. Their `latency`
+adds the worker's starting delay.
 
 PipeWire 1.6 shows a filter-chain's input controls in the node's `Props` and
 not its output controls, so an application cannot read `Isolating`; the saved

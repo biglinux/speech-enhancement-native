@@ -7,9 +7,13 @@
 //! hosts: a host that runs plugins faster than real time (ffmpeg, mpv) keeps
 //! the inner one, as the worker keeps time. The ports are the inner plugin's,
 //! then one audio output `<name> (delayed)` per audio input: that input,
-//! delayed exactly as the outputs are. A later plugin that compares a signal with its processed
-//! copy (VoxLock's `Raw` against a denoiser's output) takes it from there
-//! and stays aligned however the delay floats.
+//! delayed by the worker's queue as the outputs are, without the inner
+//! plugin's own latency. A later plugin that compares a signal with its
+//! processed copy (VoxLock's `Raw` against a denoiser's output) takes it from
+//! there: the copy leads the processed output by the inner latency. A change
+//! of the delay (silence while the worker is late, frames skipped in a quiet
+//! stretch) moves both at once, so for one inner latency after it the lead
+//! reaches across the change.
 //!
 //! The outputs start `slack` frames behind: the largest host block yet and
 //! [`SLACK_BLOCKS`] worker blocks. A worker late past that plays silence
