@@ -2,11 +2,14 @@
 """C ABI and LADSPA smoke tests after native compilation; use --bundle for weights."""
 
 from __future__ import annotations
+
 import argparse
 import ctypes as C
 import json
 import os
+import time
 from pathlib import Path
+
 import numpy as np
 from native_api import Native, P
 
@@ -71,46 +74,68 @@ def main() -> None:
     assert not lib.ladspa_descriptor(1)
     desc = lib.ladspa_descriptor(0)
     d = desc.contents
-    assert d.port_count == 5 and d.label == b"dpdfnet_native_48hr"
+    delayed_port = d.port_count - 1
+    assert d.label == b"dpdfnet_native_48hr"
+    assert d.names[delayed_port] == b"Input (delayed)"
     assert not d.instantiate(desc, 44100)
     h = d.instantiate(desc, 48000)
     assert h, "LADSPA instantiate failed"
+    # The worker thread starts the output one host block and two of its own
+    # 480-frame blocks late; blocks come in real time so it keeps up.
+    block = 480
+    slack = 3 * block
+    db = C.c_float(100)
+    latency = C.c_float()
+    fault = C.c_float()
+
+    def play(inplace: bool) -> tuple[np.ndarray, np.ndarray]:
+        total = -(-(x.size + slack) // block) * block
+        source = np.zeros(total, np.float32)
+        source[: x.size] = x
+        out = np.zeros(total, np.float32)
+        delayed = np.zeros(total, np.float32)
+        buf = np.zeros(block, np.float32)
+        out_buf = buf if inplace else np.zeros(block, np.float32)
+        delayed_buf = np.zeros(block, np.float32)
+        d.connect(h, 0, buf.ctypes.data_as(P))
+        d.connect(h, 1, out_buf.ctypes.data_as(P))
+        d.connect(h, delayed_port, delayed_buf.ctypes.data_as(P))
+        d.activate(h)
+        for k in range(0, total, block):
+            buf[:] = source[k : k + block]
+            d.run(h, block)
+            out[k : k + block] = out_buf
+            delayed[k : k + block] = delayed_buf
+            time.sleep(block / 48000)
+        return out[slack : slack + x.size], delayed[slack : slack + x.size]
+
     try:
-        y = np.zeros_like(x)
-        db = C.c_float(100)
-        latency = C.c_float()
-        fault = C.c_float()
-        d.connect(h, 0, x.ctypes.data_as(P))
-        d.connect(h, 1, y.ctypes.data_as(P))
         for index, control in [(2, db), (3, latency), (4, fault)]:
             d.connect(h, index, C.pointer(control))
-        d.activate(h)
-        d.run(h, x.size)
+        y, delayed = play(inplace=False)
         np.testing.assert_array_equal(y, normal)
-        assert latency.value == 2880 and fault.value == 0
+        np.testing.assert_array_equal(delayed, x)
+        assert latency.value == 2880 + slack and fault.value == 0
         # Exact aliasing through the actual LADSPA callbacks, not just the auxiliary C API.
-        z = x.copy()
-        d.connect(h, 0, z.ctypes.data_as(P))
-        d.connect(h, 1, z.ctypes.data_as(P))
-        d.activate(h)
-        d.run(h, z.size)
+        z, _ = play(inplace=True)
         np.testing.assert_array_equal(z, normal)
     finally:
         d.cleanup(h)
-    report = dict(
-        passed=True,
-        tests=[
+    report = {
+        "passed": True,
+        "tests": [
             "C ABI in-place",
             "descriptor layout",
             "unsupported rate rejection",
-            "LADSPA vs C API output",
+            "LADSPA vs C API output, one worker slack late",
+            "delayed input port",
             "latency port",
             "LADSPA in-place",
             "activate resets stream",
         ],
-        descriptor_size=C.sizeof(Descriptor),
-        unsigned_long_size=C.sizeof(C.c_ulong),
-    )
+        "descriptor_size": C.sizeof(Descriptor),
+        "unsigned_long_size": C.sizeof(C.c_ulong),
+    }
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
