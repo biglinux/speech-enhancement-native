@@ -662,6 +662,11 @@ fn work(s: &Shared, mut worker: Worker) {
             busy_since = Instant::now();
         }
         s.inbox.peek(&mut frames_in);
+        // An `activate` since the loop's top: these may be the new stream's
+        // first frames, which the reset keeps.
+        if s.generation.load(Ordering::Acquire) != generation {
+            continue;
+        }
         s.inbox.skip(frames_in.len());
         for (c, buffer) in worker.audio_in.iter_mut().enumerate() {
             for (k, v) in buffer.iter_mut().enumerate() {
