@@ -214,9 +214,10 @@ impl AudioProcessor {
     pub(crate) fn into_parts(self) -> (Analysis, Model, Synthesis, f32) {
         (self.analysis, self.model, self.synthesis, self.dry_mix)
     }
-    /// Noise attenuation in dB: 0 keeps the input, 100 or a non-finite value is
-    /// full enhancement. A change ramps over at most five hops, except the first
-    /// control after `new` or `reset`, which applies at once.
+    /// Noise attenuation in dB: 0 keeps the input (silenced, as at any value,
+    /// once the model rests), 100 or a non-finite value is full enhancement. A
+    /// change ramps over at most five hops, except the first control after
+    /// `new` or `reset`, which applies at once.
     pub fn set_attenuation_db(&mut self, db: f32) {
         let db = if db.is_finite() {
             db.clamp(0.0, 100.0)
@@ -390,7 +391,8 @@ mod tests {
                 .map(|(x, y)| (x - y) * (x - y))
                 .sum()
         };
-        // The click's output, on time, is the replay a frozen delay line holds.
+        // The click comes out on time, as from the model that never rests, and
+        // after the wake the outputs match: no delay line kept the click.
         let (quiet, wake) = (0..3 * 48_000, 3 * 48_000..input.len());
         let click = energy(&b[quiet.clone()]);
         let (late, replay) = (diff(quiet), diff(wake));

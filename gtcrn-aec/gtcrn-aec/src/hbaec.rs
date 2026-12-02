@@ -177,9 +177,8 @@ impl HbAec {
             &self.twc_h,
             &self.tws_h,
         );
-        // A silent microphone block passes through whatever the prediction:
-        // the guard below would hand back the microphone. Without adaptation
-        // the prediction then serves nothing.
+        // The guard below hands back a silent microphone block whatever the
+        // prediction, so without adaptation the prediction is not computed.
         if !adapt && mic.iter().all(|&v| v == 0.0) {
             out.copy_from_slice(mic);
             if self.track_render_power().is_none() {
