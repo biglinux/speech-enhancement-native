@@ -406,8 +406,10 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     let Some(w) = (unsafe { deferred_of(desc) }) else {
         return std::ptr::null_mut();
     };
-    let (Some(inner_instantiate), Some(inner_connect)) =
-        (w.inner.instantiate, w.inner.connect_port)
+    // The worker runs the inner plugin: one without `run` is refused here,
+    // not left to a worker that could only stop.
+    let (Some(inner_instantiate), Some(inner_connect), Some(_)) =
+        (w.inner.instantiate, w.inner.connect_port, w.inner.run)
     else {
         return std::ptr::null_mut();
     };
@@ -432,8 +434,9 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         control_in: vec![0.0; w.control_in.len()].into(),
         control_out: vec![0.0; w.control_out.len()].into(),
     };
-    // SAFETY: every buffer is owned by `worker`, keeps its address, and
-    // outlives the inner instance, which is cleaned up before the worker drops.
+    // SAFETY: every buffer is owned by `worker` and keeps its address while
+    // the worker runs the inner instance. They drop before the inner
+    // `cleanup`, and no plugin this crate wraps reads a port there.
     unsafe {
         for (buffer, &port) in worker.audio_in.iter_mut().zip(&w.audio_in) {
             inner_connect(handle, port as c_ulong, buffer.as_mut_ptr());
@@ -588,9 +591,9 @@ impl Instance {
         let processed = w.audio_out.len();
         let channels_out = processed + channels_in;
         if !self.synced && s.out_generation.load(Ordering::Acquire) == self.generation {
-            let start = s.out_reset_at.load(Ordering::Relaxed);
+            let reset_at = s.out_reset_at.load(Ordering::Relaxed);
             s.outbox
-                .skip(start.saturating_sub(s.outbox.read.load(Ordering::Relaxed)));
+                .skip(reset_at.saturating_sub(s.outbox.read.load(Ordering::Relaxed)));
             self.synced = true;
         }
         // Until the worker has started this stream, the outbox holds the old one's.
