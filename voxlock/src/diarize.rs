@@ -236,11 +236,11 @@ fn cos(a: &[f32], b: &[f32]) -> f32 {
 
 /// Names each embedding by the known voice it is nearest to, or `None` where it
 /// is nearer someone unknown, or, with no big cluster to stand for anyone
-/// unknown (a recording too short), less like the voice than [`CLAIM`]. The embeddings are clustered first; each known
-/// voice claims the big cluster most like it, and every other big cluster stands
-/// for an unknown speaker, however close to a known voice: with each window
-/// taking its nearest known voice, an AMI speaker not enrolled passed in a track
-/// at 0 dB.
+/// unknown (a recording too short), less like the voice than [`CLAIM`]. The
+/// embeddings are clustered first; each known voice claims the big cluster
+/// most like it, and every other big cluster stands for an unknown speaker,
+/// however close to a known voice: with each window taking its nearest known
+/// voice, an AMI speaker not enrolled passed in a track at 0 dB.
 fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usize>> {
     let present: Vec<&Embedding> = embeddings.iter().flatten().collect();
     let clusters = cluster(&present);
@@ -349,6 +349,7 @@ fn smooth(g: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{skipped, synthetic_embedder, synthetic_speech};
 
     /// A recording too short for any big cluster names a window only as like
     /// the enrolled voice as a claimed cluster must be: another speaker's stays
@@ -362,7 +363,6 @@ mod tests {
         let named = name(&[voice], &[Some(voice), Some(other), None]);
         assert_eq!(named, [Some(0), None, None]);
     }
-    use crate::tests::{skipped, synthetic_embedder, synthetic_speech};
 
     /// `n` unit vectors scattered around axis `axis`, deterministically.
     fn around(axis: usize, n: usize, seed: u32) -> Vec<Embedding> {

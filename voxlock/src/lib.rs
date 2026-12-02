@@ -364,7 +364,7 @@ mod tests {
             .collect()
     }
 
-    // `isolate` gives the inverse of the centred STFT: each frame of the call
+    // `isolate` gives the inverse of the centered STFT: each frame of the call
     // behind its reflected edges, overlap-added and divided by the windows' sum,
     // whatever the batches and the threads the frames ran in.
     #[test]

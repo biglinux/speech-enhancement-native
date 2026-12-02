@@ -201,7 +201,7 @@ AEC_GTCRN_FIXTURES=<dir> cargo test -p gtcrn-aec \
   `gtcrn-aec/eval/dump_gtcrn.cpp` computes from those inputs with the
   reference network: `dump <gguf> <dir> <dir>`. It includes LocalVQE's
   `gtcrn.h` and `common.h` and builds only against the LocalVQE sources, which
-  are not in this repository; the build line was not recorded.
+  are not in this repository.
 
 The comparison therefore cannot be repeated from this repository alone: it
 takes a LocalVQE checkout to build the dump tool, and input spectra of the
