@@ -34,8 +34,9 @@ for DeepFilterNet3 and 60 ms for DPDFNet
 ([details](docs/deepfilternet3.md#voice-gate)). It is on by default in the
 DeepFilterNet3 plugin and off in DPDFNet, where it costs nothing until a host
 turns it on ([controls](docs/dpdfnet.md#voice-gate)).
-Each LADSPA plugin reports its current delay, in samples, on an output control
-port named `latency`, which PipeWire's filter-chain adds to the node latency.
+Each LADSPA plugin reports its delay, in samples, on an output control port
+named `latency`, which PipeWire's filter-chain adds to the node latency; a
+deferred plugin below reports the delay it starts with.
 
 DPDFNet, DeepFilterNet3 and VoxLock's capture plugins also come as
 `<label>_deferred` for live hosts such as PipeWire's filter-chain: the model
