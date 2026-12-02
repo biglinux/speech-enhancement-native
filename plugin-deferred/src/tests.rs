@@ -13,6 +13,8 @@ static LONGEST_RUN: AtomicUsize = AtomicUsize::new(0);
 static SHORTEST_RUN: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The most frames of input overdue that a run was told of.
 static MOST_OVERDUE: AtomicUsize = AtomicUsize::new(0);
+/// Whether a run found its input port unconnected.
+static INPUT_UNCONNECTED: AtomicBool = AtomicBool::new(false);
 
 /// The stand-in's `before_run`.
 unsafe fn note_overdue(_: *mut c_void, overdue: usize) {
@@ -47,8 +49,12 @@ unsafe extern "C" fn inner_run(h: *mut c_void, n: c_ulong) {
     unsafe {
         let [input, output, gain, latency] = (*h.cast::<Inner>()).ports;
         let gain = if gain.is_null() { 1.0 } else { *gain };
+        if input.is_null() {
+            INPUT_UNCONNECTED.store(true, Ordering::Relaxed);
+        }
         for k in 0..n as usize {
-            *output.add(k) = *input.add(k) * gain;
+            let x = if input.is_null() { 0.0 } else { *input.add(k) };
+            *output.add(k) = x * gain;
         }
         *latency = 7.0;
     }
@@ -153,6 +159,8 @@ struct Host {
     delayed: Vec<f32>,
     gain: f32,
     latency: f32,
+    /// Whether the host connects the audio input.
+    input_connected: bool,
 }
 
 impl Host {
@@ -171,6 +179,7 @@ impl Host {
             delayed: vec![0.0; MAX_TEST_BLOCK],
             gain,
             latency: -1.0,
+            input_connected: true,
         });
         host.connect_ports();
         // SAFETY: a live instance, every port connected.
@@ -183,7 +192,12 @@ impl Host {
     fn connect_ports(&mut self) {
         // SAFETY: the buffers live in the box as long as the instance.
         unsafe {
-            connect(self.h, 0, self.input.as_mut_ptr());
+            let input = if self.input_connected {
+                self.input.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            connect(self.h, 0, input);
             connect(self.h, 1, self.output.as_mut_ptr());
             connect(self.h, 2, &raw mut self.gain);
             connect(self.h, 3, &raw mut self.latency);
@@ -282,6 +296,39 @@ fn output_is_inner_one_slack_late() {
     }
     assert!(out[..slack].iter().all(|&v| v == 0.0));
     assert_eq!(host.latency, 7.0 + slack as f32);
+}
+
+/// The delayed copy carries the input as the inner plugin hears it: what
+/// is not finite as silence, and beyond ±8 clamped.
+#[test]
+fn delayed_input_is_sanitized() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let block = 256;
+    let slack = block + 2 * WORK_BLOCK;
+    let mut host = Host::new(1.0);
+    let mut input = ramp(9_600);
+    input[100] = f32::NAN;
+    input[101] = 1e9;
+    let (_, delayed) = host.play(&input, block, Pace::Drain);
+    assert_eq!(delayed[100 + slack], 0.0);
+    assert_eq!(delayed[101 + slack], 8.0);
+}
+
+/// An input the host leaves unconnected reaches the inner plugin
+/// unconnected, not as a silent buffer it would take for a signal.
+#[test]
+fn unconnected_input_stays_unconnected() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(1.0);
+    host.play(&ramp(2_400), 480, Pace::Drain);
+    assert!(!INPUT_UNCONNECTED.load(Ordering::Relaxed));
+    host.input_connected = false;
+    host.play(&ramp(4_800), 480, Pace::Drain);
+    assert!(INPUT_UNCONNECTED.load(Ordering::Relaxed));
 }
 
 /// The audio thread's run allocates nothing.
