@@ -407,6 +407,12 @@ impl Listener {
             }
             return 0.0;
         }
+        // FireRedVAD's context still holds the sound before the silence it
+        // skipped, which would make what follows sound like it; it holds no
+        // other state, so a reset hears the silence as gone.
+        if self.silent > 0 {
+            self.firered.reset();
+        }
         self.silent = 0;
         if self.use_firered {
             // The surest of the frames completed in this chunk; the first chunk
@@ -671,6 +677,33 @@ mod tests {
             assert_eq!(gate.decided, chunks as u64);
             assert_eq!(gate.listener.detector.chunks, 0, "FireRedVAD {firered}");
             assert!(firered_is_fresh(&mut gate), "FireRedVAD {firered}");
+        }
+    }
+
+    /// After a digital silence too short to restart it, FireRedVAD hears
+    /// what follows as fresh: near-silence does not reopen the gate on the
+    /// speech heard before.
+    #[test]
+    fn near_silence_after_silence_stays_closed() {
+        let speech = speech_48k();
+        let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+        gate.use_firered(true);
+        gate.feed(&speech[..CHUNK_48K * 20]);
+        gate.feed(&vec![0.0; CHUNK_48K * 20]);
+        assert!(
+            !gate.hysteresis.is_open,
+            "640 ms of silence closes the gate"
+        );
+        let mut seed = 3u32;
+        let hush: Vec<f32> = (0..CHUNK_48K * 20)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                2e-5 * ((seed >> 8) as f32 / 8_388_608.0 - 1.0)
+            })
+            .collect();
+        for chunk in hush.chunks(CHUNK_48K) {
+            gate.feed(chunk);
+            assert!(!gate.hysteresis.is_open, "near-silence reopened the gate");
         }
     }
 
