@@ -41,10 +41,6 @@ const LSNR_MIN: f32 = -15.0;
 /// Silent hops still processed before the rest are skipped (2 s), so the
 /// recurrent state settles before it freezes.
 pub const SILENCE_SKIP_MAX: u32 = 200;
-/// Hops then processed on zero input, so the analysis window, the spectrum
-/// buffers and the synthesis overlap let out the quiet sound they hold on time
-/// instead of freezing it until the next sound.
-pub const SILENCE_DRAIN: u32 = 8;
 /// With the deep filter on, the ERB mask only covers the bands above its bins.
 const ERB_DF_SKIP_BAND: usize = 21;
 const ERB_DF_SKIP_OFFSET: usize = 93;
@@ -140,6 +136,11 @@ impl<N: Network> Default for Denoiser<N> {
 impl<N: Network> Denoiser<N> {
     const SPEC_Y: usize = DF_ORDER + N::LOOKAHEAD;
     const SPEC_X: usize = DF_ORDER;
+    /// Hops processed on zero input after [`SILENCE_SKIP_MAX`], so the
+    /// analysis window, the spectrum buffers and the synthesis overlap let out
+    /// the quiet sound they hold on time instead of freezing it until the next
+    /// sound: eight for DeepFilterNet3.
+    pub const SILENCE_DRAIN: u32 = Self::SPEC_Y as u32 + 1;
 
     pub fn new() -> Self {
         let mut planner = RealFftPlanner::<f32>::new();
@@ -377,13 +378,12 @@ impl<N: Network> Denoiser<N> {
         } else {
             self.silence = 0;
         }
-        if self.silence > SILENCE_SKIP_MAX + SILENCE_DRAIN {
+        if self.silence > SILENCE_SKIP_MAX + Self::SILENCE_DRAIN {
             out.fill(0.0);
             self.lsnr = LSNR_MIN;
             self.band_db = [BAND_DB_FLOOR; NB_ERB];
             return;
         }
-        const { assert!(Self::SPEC_Y < SILENCE_DRAIN as usize) };
         let input = if self.silence > SILENCE_SKIP_MAX {
             &[0.0; HOP]
         } else {

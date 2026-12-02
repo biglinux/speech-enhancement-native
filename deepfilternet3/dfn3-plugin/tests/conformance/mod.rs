@@ -9,7 +9,7 @@ use super::{DESCRIPTOR, ENGINE_DELAY, Net};
 #[path = "../../../../testdata/heap_calls.rs"]
 mod heap_calls;
 use dfn3_plugin::ladspa::{Descriptor, Handle};
-use dfn3_plugin::{Denoiser, HOP, SILENCE_DRAIN, SILENCE_SKIP_MAX};
+use dfn3_plugin::{Denoiser, HOP, SILENCE_SKIP_MAX};
 use heap_calls::heap_calls;
 use silero_vad::VoiceGate;
 
@@ -480,11 +480,13 @@ fn digital_silence_skips_the_network() {
     for frame in &hops[..100] {
         e.process(frame, &mut out);
     }
-    for k in 0..SILENCE_SKIP_MAX + SILENCE_DRAIN + 100 {
+    let drain = Denoiser::<Net>::SILENCE_DRAIN;
+    assert_eq!(drain, 8);
+    for k in 0..SILENCE_SKIP_MAX + drain + 100 {
         e.process(&[0.0; HOP], &mut out);
         // Past the skip threshold and the drain the network does not run: its
         // LSNR is the floor.
-        if k >= SILENCE_SKIP_MAX + SILENCE_DRAIN {
+        if k >= SILENCE_SKIP_MAX + drain {
             assert_eq!(e.lsnr, -15.0, "hop {k} ran the network");
             assert!(out.iter().all(|&v| v == 0.0));
         }
