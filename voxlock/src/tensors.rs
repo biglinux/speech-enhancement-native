@@ -47,7 +47,7 @@ impl Tensors {
         let mut head = [0u8; 8];
         file.read_exact_at(&mut head, 0)
             .map_err(|_| failed("not a safetensors file".into()))?;
-        let n = header_len(head, len)?;
+        let n = header_len(head, len).map_err(failed)?;
         let mut header = vec![0u8; n];
         file.read_exact_at(&mut header, 8)
             .map_err(|e| failed(e.to_string()))?;
