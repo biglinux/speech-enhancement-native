@@ -14,8 +14,9 @@ void dpdfnet_native_destroy(void *handle);
 void dpdfnet_native_reset(void *handle);
 /* Returns 0 on success, -1 for null argument, -2 for latched processing fault.
  * Input/output each cover samples floats; disjoint or the same address.
- * No partial overlap. 0 dB = aligned dry; 100 dB = fully enhanced. After 2 s
- * below about -70 dBFS the model rests and the output is silence at any value.
+ * No partial overlap. 0 dB = aligned dry; 100 dB = fully enhanced. Once the
+ * input has stayed below about -70 dBFS for 2 s the model drains and rests, and
+ * the output turns to silence at any value within its latency.
  */
 int32_t dpdfnet_native_process(void *handle, const float *input, float *output,
                               size_t samples, float attenuation_db);
