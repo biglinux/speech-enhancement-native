@@ -123,8 +123,12 @@ is the same for both, and so is the latency.
   ago takes steady room noise for speech: restarting every 4.1 s let 64 noise
   bursts through on the recording below, where 32.8 s lets the same 3 as a
   single model.
-- Digital silence skips inference; after about 1 s of it the detector state
-  is reset.
+- Digital silence is never speech. Silero still hears its first second, so
+  after a mute that short the room noise does not reopen the gate on the
+  speech before it; FireRedVAD skips the silence and restarts when sound
+  returns, which opens the gate at once on the next words. After a second
+  of silence both detectors restart and run no inference until sound
+  returns.
 - Cost, measured as in [performance](performance.md) on one minute of noisy
   speech through FFmpeg, on the i5-13400: Silero +0.33 s of CPU
   per minute (2.5 G instructions), FireRedVAD +0.55 s (1.6 G instructions; it

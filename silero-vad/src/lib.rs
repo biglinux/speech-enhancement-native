@@ -281,7 +281,8 @@ const HOLD_CHUNKS: u32 = 10;
 /// Decisions remembered for outputs that lag the input (1.09 s at 32 ms each): the
 /// voxlock plugin's output follows its raw input by up to a second and a latency.
 const HISTORY: usize = 34;
-/// A chunk this quiet is digital silence: no inference, and after ~1 s a fresh state.
+/// A chunk this quiet is digital silence: never speech, and after ~1 s a fresh
+/// state that runs no inference until sound returns.
 const SILENT_PEAK: f32 = 1e-6;
 const SILENT_RESET_CHUNKS: u32 = 32;
 /// Chunks between restarts of each of the gate detector's two models (32.8 s): a model
@@ -399,18 +400,26 @@ impl Listener {
 
     fn probability(&mut self) -> f32 {
         let peak = self.chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        if peak < SILENT_PEAK {
+        let silent = peak < SILENT_PEAK;
+        if silent {
             self.silent = self.silent.saturating_add(1);
             if self.silent == SILENT_RESET_CHUNKS {
                 self.detector.reset();
                 self.firered.reset();
             }
+            // Silero hears a short silence, so what follows is heard after
+            // silence and not after the speech before; past the restart, or
+            // for FireRedVAD at once, the detectors rest.
+            if self.use_firered || self.silent >= SILENT_RESET_CHUNKS {
+                return 0.0;
+            }
+            self.detector.process(&self.chunk);
             return 0.0;
         }
         // FireRedVAD's context still holds the sound before the silence it
-        // skipped, which would make what follows sound like it; it holds no
-        // other state, so a reset hears the silence as gone.
-        if self.silent > 0 {
+        // skipped; it holds no other state, so a reset hears the silence as
+        // gone, and the first words after it open the gate at once.
+        if self.silent > 0 && self.use_firered {
             self.firered.reset();
         }
         self.silent = 0;
@@ -639,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn silence_skips_network_and_stays_closed() {
+    fn silence_keeps_the_gate_closed() {
         let mut gate = VoiceGate::new(40.0, 4096);
         gate.feed(&vec![0.0; CHUNK_48K * 40]);
         assert_eq!(gate.decided, 40);
@@ -666,13 +675,15 @@ mod tests {
         heard == fresh
     }
 
+    /// Past the restart a digital silence costs no inference, and FireRedVAD
+    /// runs none on it at all: a muted microphone pays for Silero's first
+    /// second only.
     #[test]
-    fn silence_runs_no_detector() {
+    fn silence_past_restart_runs_no_detector() {
         for firered in [false, true] {
             let mut gate = VoiceGate::new(40.0, CHUNK_48K);
             gate.use_firered(firered);
-            // One chunk short of the restart, which would hide a detector that ran.
-            let chunks = SILENT_RESET_CHUNKS as usize - 1;
+            let chunks = SILENT_RESET_CHUNKS as usize + 50;
             gate.feed(&vec![0.0; CHUNK_48K * chunks]);
             assert_eq!(gate.decided, chunks as u64);
             assert_eq!(gate.listener.detector.chunks, 0, "FireRedVAD {firered}");
@@ -680,20 +691,12 @@ mod tests {
         }
     }
 
-    /// After a digital silence too short to restart it, FireRedVAD hears
-    /// what follows as fresh: near-silence does not reopen the gate on the
-    /// speech heard before.
+    /// After a digital silence too short to restart them, the detectors hear
+    /// what follows after silence: near-silence does not reopen the gate on
+    /// the speech heard before.
     #[test]
     fn near_silence_after_silence_stays_closed() {
         let speech = speech_48k();
-        let mut gate = VoiceGate::new(40.0, CHUNK_48K);
-        gate.use_firered(true);
-        gate.feed(&speech[..CHUNK_48K * 20]);
-        gate.feed(&vec![0.0; CHUNK_48K * 20]);
-        assert!(
-            !gate.hysteresis.is_open,
-            "640 ms of silence closes the gate"
-        );
         let mut seed = 3u32;
         let hush: Vec<f32> = (0..CHUNK_48K * 20)
             .map(|_| {
@@ -701,9 +704,16 @@ mod tests {
                 2e-5 * ((seed >> 8) as f32 / 8_388_608.0 - 1.0)
             })
             .collect();
-        for chunk in hush.chunks(CHUNK_48K) {
-            gate.feed(chunk);
-            assert!(!gate.hysteresis.is_open, "near-silence reopened the gate");
+        for firered in [false, true] {
+            let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+            gate.use_firered(firered);
+            gate.feed(&speech[..CHUNK_48K * 20]);
+            gate.feed(&vec![0.0; CHUNK_48K * 20]);
+            assert!(!gate.hysteresis.is_open, "FireRedVAD {firered}: still open");
+            for chunk in hush.chunks(CHUNK_48K) {
+                gate.feed(chunk);
+                assert!(!gate.hysteresis.is_open, "FireRedVAD {firered}: reopened");
+            }
         }
     }
 
