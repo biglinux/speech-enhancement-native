@@ -71,7 +71,17 @@ pub struct Streamer {
     pow_init: bool,
     fft: stft::RealFft,
     win2: [f32; 512],
+    /// Consecutive microphone hops below [`SILENCE_MEAN_SQUARE`].
+    silent_hops: u32,
 }
+
+/// Mean square of microphone input below which it is silence, about -70 dBFS
+/// RMS: a muted microphone.
+const SILENCE_MEAN_SQUARE: f32 = 1e-7;
+/// Silent microphone hops (2 s) after which the network rests and the output
+/// is silence: a muted microphone has no voice to keep, whatever the far end
+/// plays.
+const SILENCE_SKIP_AFTER: u32 = 125;
 
 impl Streamer {
     pub const HOP: usize = 256;
@@ -92,6 +102,7 @@ impl Streamer {
             win2: win2
                 .try_into()
                 .map_err(|_| "stft.win2 is not 512 samples")?,
+            silent_hops: 0,
         })
     }
 
@@ -105,6 +116,7 @@ impl Streamer {
         self.wenv.fill(0.0);
         self.pow = 0.0;
         self.pow_init = false;
+        self.silent_hops = 0;
     }
 
     /// Process one hop of mic + far-end reference. A non-finite intermediate
@@ -134,6 +146,52 @@ impl Streamer {
         self.buf_y.copy_within(H.., 0);
         self.buf_e[H..].copy_from_slice(&e);
         self.buf_y[H..].copy_from_slice(&yh);
+        let energy = mic.iter().map(|v| v * v).sum::<f32>() / H as f32;
+        self.silent_hops = if energy < SILENCE_MEAN_SQUARE {
+            self.silent_hops.saturating_add(1)
+        } else {
+            0
+        };
+        // The overlap-add still takes the resting hop's window, so the hops
+        // around it are scaled as before.
+        let ft = if self.silent_hops > SILENCE_SKIP_AFTER {
+            [0.0; 512]
+        } else {
+            self.enhance_frame(m, gain)
+        };
+        for ((acc, wenv), (&v, &w2)) in self
+            .acc
+            .iter_mut()
+            .zip(&mut self.wenv)
+            .zip(ft.iter().zip(&self.win2))
+        {
+            *acc += v;
+            *wenv += w2;
+        }
+        let mut out = [0.0f32; H];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = if self.wenv[i] > 1e-11 {
+                self.acc[i] / self.wenv[i]
+            } else {
+                0.0
+            };
+        }
+        self.acc.copy_within(H.., 0);
+        self.acc[H..].fill(0.0);
+        self.wenv.copy_within(H.., 0);
+        self.wenv[H..].fill(0.0);
+        // Every stage feeds the overlap-add, so checking its output and
+        // carried tail catches a non-finite value anywhere in this hop.
+        if out.iter().chain(&self.acc).any(|v| !v.is_finite()) {
+            self.reset();
+            return [0.0; H];
+        }
+        out
+    }
+
+    /// Runs the network on the current windows and returns its iSTFT frame at
+    /// the input's level.
+    fn enhance_frame(&mut self, m: &Model, gain: f32) -> [f32; 512] {
         let mut win_e = [0.0f32; 512];
         let mut win_y = [0.0f32; 512];
         for n in 0..512 {
@@ -164,34 +222,7 @@ impl Streamer {
         for v in &mut ft {
             *v *= inv;
         }
-        for ((acc, wenv), (&v, &w2)) in self
-            .acc
-            .iter_mut()
-            .zip(&mut self.wenv)
-            .zip(ft.iter().zip(&self.win2))
-        {
-            *acc += v;
-            *wenv += w2;
-        }
-        let mut out = [0.0f32; H];
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = if self.wenv[i] > 1e-11 {
-                self.acc[i] / self.wenv[i]
-            } else {
-                0.0
-            };
-        }
-        self.acc.copy_within(H.., 0);
-        self.acc[H..].fill(0.0);
-        self.wenv.copy_within(H.., 0);
-        self.wenv[H..].fill(0.0);
-        // Every stage feeds the overlap-add, so checking its output and
-        // carried tail catches a non-finite value anywhere in this hop.
-        if out.iter().chain(&self.acc).any(|v| !v.is_finite()) {
-            self.reset();
-            return [0.0; H];
-        }
-        out
+        ft
     }
 }
 
@@ -565,6 +596,66 @@ mod tests {
             erle > 25.0,
             "streaming echo not cancelled, ERLE {erle:.1} dB"
         );
+    }
+
+    /// After 2 s of a muted microphone the network rests and the output is
+    /// silence; a second after the voice returns the output is within 30 dB
+    /// of a streamer that never rested, the far end playing throughout.
+    #[test]
+    fn network_rests_while_muted() {
+        let m = test_model::model();
+        // 3 s in whole hops, so no hop mixes the muted part with the voice.
+        let n = Streamer::HOP * 188;
+        let (echo, reference) = echo_only(2 * n, 0x3131);
+        let mut mic = vec![0.0f32; n];
+        mic.extend((n..2 * n).map(|i| echo[i] + 0.1 * (i as f32 * 0.05).sin()));
+        let run = |rest: bool| -> Vec<f32> {
+            let mut s = Streamer::new(&m).unwrap();
+            let mut out = Vec::new();
+            for (mic, reference) in mic.as_chunks().0.iter().zip(reference.as_chunks().0) {
+                if !rest {
+                    s.silent_hops = 0;
+                }
+                out.extend(s.process_hop(&m, mic, reference));
+            }
+            out
+        };
+        let (rested, awake) = (run(true), run(false));
+        // 2 s, then the two hops the last inferred frame overlaps.
+        let resting = 16000 * 2 + 2 * Streamer::HOP;
+        assert!(rested[resting..n].iter().all(|&v| v == 0.0));
+        let tail = 2 * n - 16000 * 2..;
+        let error: f32 = rested[tail.clone()]
+            .iter()
+            .zip(&awake[tail.clone()])
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum();
+        let power: f32 = awake[tail].iter().map(|y| y * y).sum();
+        assert!(
+            power > 0.0 && error < 1e-3 * power,
+            "error {error} power {power}"
+        );
+    }
+
+    /// A microphone muted for 5 s while the far end plays keeps the echo
+    /// path it learned: the first second after unmuting is cancelled.
+    #[test]
+    fn unmute_keeps_the_echo_path() {
+        let m = test_model::model();
+        let k = 16000;
+        // The delay locks after 3.5 s; the mute starts after it.
+        let (echo, reference) = echo_only(k * 12, 9);
+        let mut mic = echo.clone();
+        mic[6 * k..11 * k].fill(0.0);
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let after = 11 * k..12 * k;
+        let me: f64 = echo[after.clone()]
+            .iter()
+            .map(|&v| f64::from(v).powi(2))
+            .sum();
+        let oe: f64 = out[after].iter().map(|&v| f64::from(v).powi(2)).sum();
+        let erle = 10.0 * (me / (oe + 1e-12)).log10();
+        assert!(erle > 30.0, "echo after unmuting, ERLE {erle:.1} dB");
     }
 
     #[test]

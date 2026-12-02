@@ -9,7 +9,7 @@
 mod block;
 mod gcc;
 
-use crate::gguf::Gguf;
+use crate::{SILENCE_MEAN_SQUARE, gguf::Gguf};
 use block::Scratch;
 use gcc::GccEstimator;
 
@@ -216,7 +216,11 @@ impl Daf {
                 };
             }
             self.ref_dpos = (self.ref_dpos + M) % dl;
-            self.block(&mic[o..o + M], &xs, &mut e_out[o..o + M]);
+            // A muted microphone holds no echo to learn from: adapting on it
+            // would unlearn the echo path the voice needs when it returns.
+            let d = &mic[o..o + M];
+            let adapt = d.iter().map(|v| v * v).sum::<f32>() / M as f32 >= SILENCE_MEAN_SQUARE;
+            self.block(d, &xs, &mut e_out[o..o + M], adapt);
             o += M;
         }
         for i in 0..hop {

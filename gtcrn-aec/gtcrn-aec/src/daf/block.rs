@@ -127,14 +127,17 @@ impl Scratch {
 }
 
 impl Daf {
-    pub(super) fn block(&mut self, d_cur: &[f32], x_cur: &[f32], e_out: &mut [f32]) {
+    /// Filters one block into `e_out` and adapts the filter and its
+    /// controllers. Without `adapt` the block only enters the reference
+    /// history: `d_cur` passes through and the filter keeps its state.
+    pub(super) fn block(&mut self, d_cur: &[f32], x_cur: &[f32], e_out: &mut [f32], adapt: bool) {
         #[cfg(target_arch = "x86_64")]
         if ops::simd_tier() >= 2 {
             // SAFETY: AVX was detected at run time.
-            unsafe { self.block_avx(d_cur, x_cur, e_out) };
+            unsafe { self.block_avx(d_cur, x_cur, e_out, adapt) };
             return;
         }
-        self.block_body(d_cur, x_cur, e_out);
+        self.block_body(d_cur, x_cur, e_out, adapt);
     }
 
     /// The same body compiled for AVX, so its loops vectorize 256 bits wide
@@ -142,12 +145,12 @@ impl Daf {
     /// multiplies and adds, and the output is bit-identical to the SSE2 build.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx")]
-    unsafe fn block_avx(&mut self, d_cur: &[f32], x_cur: &[f32], e_out: &mut [f32]) {
-        self.block_body(d_cur, x_cur, e_out);
+    unsafe fn block_avx(&mut self, d_cur: &[f32], x_cur: &[f32], e_out: &mut [f32], adapt: bool) {
+        self.block_body(d_cur, x_cur, e_out, adapt);
     }
 
     #[inline(always)]
-    fn block_body(&mut self, d_cur: &[f32], x_cur: &[f32], e_out: &mut [f32]) {
+    fn block_body(&mut self, d_cur: &[f32], x_cur: &[f32], e_out: &mut [f32], adapt: bool) {
         let nf = NFFT;
         let mut sc = std::mem::take(&mut self.sc);
 
@@ -172,6 +175,11 @@ impl Daf {
         self.xr_i.copy_within(0..(N - 1) * NB, NB);
         self.xr_r[..NB].copy_from_slice(&sc.xr_);
         self.xr_i[..NB].copy_from_slice(&sc.xi_);
+        if !adapt {
+            e_out[..M].copy_from_slice(&d_cur[..M]);
+            self.sc = sc;
+            return;
+        }
 
         // predict echo
         predict(

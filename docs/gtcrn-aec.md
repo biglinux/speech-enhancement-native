@@ -48,6 +48,11 @@ near-end quality matters.
   estimated again, as in LocalVQE: if the echo path's bulk delay later changes
   (another output device, for instance), the Kalman filter's 1 s span absorbs
   what it can until a numeric fault makes the DAF re-acquire the delay.
+- Muted microphone: a 128-sample block below about -70 dBFS passes through
+  the DAF unfiltered, and the Kalman filter and its controllers keep their
+  state, so the echo path learned before a mute still cancels the first
+  second after it. After 2 s of such input the network rests too and the
+  output is silence until the microphone hears sound again.
 
 One GCC-PHAT observation costs three 32768-point FFTs, about 1 ms. In the
 streaming path it runs as 73 steps of similar size, four per 128-sample DAF
