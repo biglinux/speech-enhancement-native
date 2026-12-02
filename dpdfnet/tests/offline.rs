@@ -55,11 +55,13 @@ fn speech() -> Vec<f32> {
 }
 #[test]
 fn matches_ladspa_chain_on_any_threads() {
-    // Not a whole number of hops, long enough for every stage to be busy.
-    let channels = [
-        signal(25 * 48_000 + 123, 0.0),
-        signal(25 * 48_000 + 123, 1.3),
-    ];
+    // Not a whole number of hops, long enough for every stage to be busy. The
+    // first channel goes quiet for 3 s, so the model drains, rests and wakes.
+    let mut resting = signal(25 * 48_000 + 123, 0.0);
+    for v in &mut resting[8 * 48_000..11 * 48_000] {
+        *v *= 1e-4;
+    }
+    let channels = [resting, signal(25 * 48_000 + 123, 1.3)];
     let expected: Vec<Vec<f32>> = channels.iter().map(|x| ladspa_chain(x)).collect();
     let expected = bytes(&interleave(&expected));
     let input = bytes(&interleave(&channels));

@@ -465,6 +465,36 @@ mod split_band_tests {
         (acc / (e - s) as f32).sqrt()
     }
 
+    /// The high band is the sample minus the direct 193-tap low-pass sum,
+    /// for windows that wrap the ring and windows that do not.
+    #[test]
+    fn hi_band_matches_direct_convolution() {
+        let eng = test_engine();
+        let lpf = ops::resample::lpf_prototype_48k();
+        let d = ops::resample::LPF_DELAY;
+        let mut state = 5u32;
+        let x: Vec<f32> = (0..2 * super::MIC_RING)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / 16_777_216.0 - 0.5
+            })
+            .collect();
+        // The ring holds absolute samples MIC_RING / 2 .. 3 * MIC_RING / 2.
+        let span = super::MIC_RING / 2..3 * super::MIC_RING / 2;
+        let mut hist = vec![0.0f32; super::MIC_RING];
+        for i in span.clone() {
+            hist[i % super::MIC_RING] = x[i];
+        }
+        for bi in span.start + lpf.len()..span.end - d {
+            let low: f64 = (0..lpf.len())
+                .map(|k| f64::from(lpf[k]) * f64::from(x[bi + d - k]))
+                .sum();
+            let want = f64::from(x[bi]) - low;
+            let got = f64::from(eng.band_hi(&hist, bi as i64));
+            assert!((got - want).abs() < 1e-5, "sample {bi}: {got} vs {want}");
+        }
+    }
+
     #[test]
     fn hi_band_is_the_complement() {
         let inrms = 0.2 / 2f32.sqrt();
