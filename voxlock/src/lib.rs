@@ -61,18 +61,19 @@ pub(crate) struct Fft {
 
 pub struct Model {
     sep: separator::Weights,
-    enroll: Enrollment,
+    enroll: EnrollWeights,
     fft: Fft,
     /// Periodic Hann window of the STFT and the inverse STFT.
     hann: Vec<f32>,
 }
 
 /// The voice enrollment's weights, about 21 MB the separator never reads.
-enum Enrollment {
+enum EnrollWeights {
     /// Kept for [`Model::embed`], which runs them on every call.
     Resident(Box<enroll::Weights>),
-    /// Read at each enrollment from the file the model loaded, open still: a
-    /// model replaced on disk enrolls from the same file as its separator.
+    /// Read at each enrollment from the file the model loaded, which stays
+    /// open: a model replaced on disk enrolls from the same file as its
+    /// separator.
     OnDemand(tensors::Tensors),
 }
 
@@ -100,11 +101,11 @@ impl Model {
         // Loaded once either way, so a file that cannot enroll is refused here.
         let weights = enroll::Weights::load(&t, head)?;
         let enroll = if head {
-            Enrollment::Resident(Box::new(weights))
+            EnrollWeights::Resident(Box::new(weights))
         } else {
             drop(weights);
             release_freed();
-            Enrollment::OnDemand(t)
+            EnrollWeights::OnDemand(t)
         };
         let mut planner = RealFftPlanner::new();
         Ok(Self {
@@ -138,8 +139,8 @@ impl Model {
             &loud_sample(sample, 30)[..VOICE_LEN]
         };
         match &self.enroll {
-            Enrollment::Resident(w) => Voice::enroll(w, &self.fft, &self.hann, sample),
-            Enrollment::OnDemand(t) => {
+            EnrollWeights::Resident(w) => Voice::enroll(w, &self.fft, &self.hann, sample),
+            EnrollWeights::OnDemand(t) => {
                 let w = enroll::Weights::load(t, false)?;
                 let voice = Voice::enroll(&w, &self.fft, &self.hann, sample);
                 drop(w);
@@ -154,8 +155,8 @@ impl Model {
     /// Needs a model from [`Model::load_with_embeddings`].
     pub fn embed(&self, audio: &[f32]) -> Result<[f32; EMBEDDING], String> {
         match &self.enroll {
-            Enrollment::Resident(w) => enroll::embed(w, &self.fft, audio),
-            Enrollment::OnDemand(_) => {
+            EnrollWeights::Resident(w) => enroll::embed(w, &self.fft, audio),
+            EnrollWeights::OnDemand(_) => {
                 Err("the model was loaded without the speaker embedding head".into())
             }
         }
