@@ -121,7 +121,7 @@ enrollment and released after it, so a model holds only the separator while it
 runs; `Model::load_with_embeddings` keeps them for `Model::embed`.
 `Separator::frames` runs up to
 `MAX_FRAMES` (6) consecutive 512-sample frames for live audio, and `isolate` a
-whole call with the reflected centre padding, overlap-add and gain of the Python
+whole call with the reflected center padding, overlap-add and gain of the Python
 package. `voxlock-isolate` wraps `isolate` for raw f32 16 kHz mono; `--threads`
 sets its threads, by default one per core of the fastest kind, at most 8:
 
@@ -277,7 +277,8 @@ on 10 ms (on the 5600H, 35 s of CPU per minute against 45), and a worker behind
 runs every 10 ms block waiting, up to 80 ms, at once. A worker that falls more
 than 60 ms behind rests the separator, passing the input as it does in pauses,
 until it has caught up, and a separating run slower than its audio rests it
-for 2 s, then 4, 8 and at most 16 while each next try is as slow: under a load
+for 2 s, then 4, 8 and at most 16 while each next try is as slow, a pause
+between tries leaving the backoff as it was: under a load
 that leaves too little CPU, other voices come through instead of the voice
 breaking up, and each try costs at most one short gap.
 

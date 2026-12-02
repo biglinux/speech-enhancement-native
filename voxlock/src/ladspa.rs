@@ -483,12 +483,13 @@ impl Instance {
         self.behind = self.overdue_rest || self.slow_until.is_some_and(|until| now < until);
     }
 
-    /// A run of `n` samples that separated in `took`: slower than its audio,
-    /// the CPU cannot keep up, and the separator rests from `now` for the
-    /// backoff, which doubles up to [`MAX_BACKOFF`] while each next try is as
-    /// slow; a run that keeps up starts it over.
-    fn note_run(&mut self, took: Duration, n: usize, now: Instant) {
-        if self.behind {
+    /// A run of `n` samples in `took`, `separated` when it ran the
+    /// separator: slower than its audio, the CPU cannot keep up, and the
+    /// separator rests from `now` for the backoff, which doubles up to
+    /// [`MAX_BACKOFF`] while each next try is as slow; a separating run that
+    /// keeps up starts it over. A run in a pause says nothing about the CPU.
+    fn note_run(&mut self, took: Duration, n: usize, separated: bool, now: Instant) {
+        if self.behind || !separated {
             return;
         }
         if took > Duration::from_secs_f64(n as f64 / 48_000.0) {
@@ -541,7 +542,9 @@ impl Instance {
     unsafe fn run(&mut self, n: usize) {
         // Timed on a deferred plugin's worker only: the host's audio thread
         // has no time to spare for a rest.
-        let started = self.on_worker.then(Instant::now);
+        let started = self
+            .on_worker
+            .then(|| (Instant::now(), self.stream.frames_separated()));
         let [input, output, latency, fault, isolating, gate, ..] = self.ports;
         let raw = self.ports[RAW_PORT];
         // A control's value; unconnected and non-finite both read as `None`.
@@ -582,8 +585,9 @@ impl Instance {
             };
             self.slice(x, r, y, SLICE.min(n - start));
         }
-        if let Some(started) = started {
-            self.note_run(started.elapsed(), n, Instant::now());
+        if let Some((started, frames)) = started {
+            let separated = self.stream.frames_separated() > frames;
+            self.note_run(started.elapsed(), n, separated, Instant::now());
         }
         let isolating_now = f32::from(u8::from(
             self.enrollment.voice.get().is_some() && !self.behind,
@@ -1447,20 +1451,28 @@ mod tests {
             i.behind
         };
         assert!(!rests_at(&mut instance, t));
-        instance.note_run(slow, n, t);
+        instance.note_run(slow, n, true, t);
         assert!(rests_at(&mut instance, t + s(1)));
         assert!(!rests_at(&mut instance, t + s(2)), "tried again after 2 s");
-        instance.note_run(slow, n, t + s(2));
+        instance.note_run(slow, n, true, t + s(2));
         assert!(
             rests_at(&mut instance, t + s(5)),
             "the second rest lasts 4 s"
         );
         assert!(!rests_at(&mut instance, t + s(6)));
-        instance.note_run(fast, n, t + s(6));
-        instance.note_run(slow, n, t + s(7));
+        // A pause in the speech: the run separates nothing and keeps up.
+        instance.note_run(fast, n, false, t + s(6));
+        instance.note_run(slow, n, true, t + s(7));
         assert!(
-            !rests_at(&mut instance, t + s(9)),
-            "a fast run started the backoff over"
+            rests_at(&mut instance, t + s(14)),
+            "the third rest lasts 8 s, a pause between"
+        );
+        assert!(!rests_at(&mut instance, t + s(15)));
+        instance.note_run(fast, n, true, t + s(15));
+        instance.note_run(slow, n, true, t + s(16));
+        assert!(
+            !rests_at(&mut instance, t + s(18)),
+            "a fast separating run started the backoff over"
         );
     }
 

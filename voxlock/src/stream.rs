@@ -49,6 +49,7 @@ pub struct Stream {
     /// stream started.
     separating: bool,
     fresh: bool,
+    frames_separated: u64,
 }
 
 impl Stream {
@@ -80,6 +81,7 @@ impl Stream {
             len: 0,
             separating: false,
             fresh: true,
+            frames_separated: 0,
         };
         s.reset();
         s
@@ -137,6 +139,11 @@ impl Stream {
             }
             done += take;
         }
+    }
+
+    /// Frames run through the separator since the stream was made.
+    pub fn frames_separated(&self) -> u64 {
+        self.frames_separated
     }
 
     /// Whether the last hop ran through the separator.
@@ -202,6 +209,7 @@ impl Stream {
             }
             self.separating = true;
         }
+        self.frames_separated += (b - a) as u64;
         let at = (WARMUP + a) * HOP;
         let wav = &self.input[at..at + (b - a - 1) * HOP + N_FFT];
         self.sep
