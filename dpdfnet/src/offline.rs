@@ -14,7 +14,7 @@
 //! gives), for finding pauses.
 use crate::{
     AudioProcessor, Bundle, HOP, Result,
-    audio::{Analysis, LATENCY, Silence, Step, Synthesis},
+    audio::{Analysis, DRAIN_HOP, LATENCY, Silence, Step, Synthesis},
     model::{Frame, Stage},
 };
 use firered_vad::SpeechOnly;
@@ -241,12 +241,17 @@ fn source(
                 return Ok(false);
             };
             let hop = &pending[used..used + HOP];
-            let spec = analysis.run(hop).ok_or("the FFT failed")?;
             let step = silence.step(hop);
+            let heard: &[f32] = match step {
+                Step::Drain => &DRAIN_HOP,
+                Step::Run | Step::Rest => hop,
+            };
+            let spec = analysis.run(heard).ok_or("the FFT failed")?;
             frame.rest = matches!(step, Step::Rest);
-            match step {
-                Step::Run => frame.spec.copy_from_slice(spec),
-                Step::Drain | Step::Rest => frame.spec.fill(0.0),
+            if frame.rest {
+                frame.spec.fill(0.0);
+            } else {
+                frame.spec.copy_from_slice(spec);
             }
             frame.dry_mix = dry_mix;
             if first.send(Hop::Frame(frame)).is_err() {

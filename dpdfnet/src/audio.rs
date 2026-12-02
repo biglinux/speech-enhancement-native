@@ -139,23 +139,24 @@ pub struct AudioProcessor {
     snap: bool,
     fault: bool,
     silence: Silence,
-    /// All zeros: the spectrum the model drains on, and synthesis gets while
-    /// it rests.
+    /// All zeros: the spectrum synthesis gets while the model rests.
     rest: Vec<f32>,
 }
 
 /// Silent hops the model still runs before it rests (2 s): its recurrent state
 /// has settled on silence by then, and freezes there until sound returns.
 const SILENCE_SKIP_AFTER: u32 = 200;
-/// Hops the model then runs on a zero spectrum, so its delay lines (the deep
-/// filter keeps five frames) let out the quiet sound they hold on time instead
-/// of freezing it until the next sound.
+/// Hops the model then runs on silence, so the analysis window and its delay
+/// lines (the deep filter keeps five frames) let out the quiet sound they hold
+/// on time instead of freezing it until the next sound.
 const SILENCE_DRAIN: u32 = 5;
+/// The input hop the model drains on.
+pub(crate) const DRAIN_HOP: [f32; HOP] = [0.0; HOP];
 
 /// What the model does with one input hop.
 pub(crate) enum Step {
     Run,
-    /// Runs on a zero spectrum.
+    /// Runs on [`DRAIN_HOP`] in place of the input.
     Drain,
     /// Skipped; the output is silence.
     Rest,
@@ -299,17 +300,20 @@ impl AudioProcessor {
         }
     }
     fn enhance_hop(&mut self) -> bool {
-        let Some(spectrum) = self.analysis.run(&self.pending_in) else {
+        let step = self.silence.step(&self.pending_in);
+        let heard: &[f32] = match step {
+            Step::Drain => &DRAIN_HOP,
+            Step::Run | Step::Rest => &self.pending_in,
+        };
+        // Analysis and synthesis keep their history while the model rests, so
+        // sound resumes in step.
+        let Some(spectrum) = self.analysis.run(heard) else {
             return false;
         };
         self.dry_mix += (self.target_mix - self.dry_mix).clamp(-self.mix_step, self.mix_step);
-        // Analysis and synthesis keep their history while the model rests, so
-        // sound resumes in step.
-        let spectrum = match self.silence.step(&self.pending_in) {
-            Step::Run => spectrum,
-            Step::Drain => &self.rest,
-            Step::Rest => return self.synthesis.run(&self.rest, &mut self.pending_out),
-        };
+        if matches!(step, Step::Rest) {
+            return self.synthesis.run(&self.rest, &mut self.pending_out);
+        }
         let spec = self.model.process_spectrum(spectrum, self.dry_mix);
         self.synthesis.run(spec, &mut self.pending_out)
     }
@@ -368,10 +372,10 @@ mod tests {
             p
         };
         let (mut rested, mut awake) = (open(), open());
-        // A click in the last hop the model runs before resting, below the
-        // silence threshold, then a loud click 1 s into the rest.
+        // A click at the end of the last hop the model runs before resting,
+        // below the silence threshold, then a loud click 1 s into the rest.
         let mut input = vec![0.0f32; 4 * 48_000];
-        input[(SILENCE_SKIP_AFTER as usize - 1) * HOP + 100] = 0.005;
+        input[SILENCE_SKIP_AFTER as usize * HOP - 1] = 0.005;
         input[3 * 48_000] = 0.5;
         let (mut a, mut b) = (vec![0.0f32; input.len()], vec![0.0f32; input.len()]);
         for ((chunk, a), b) in input
