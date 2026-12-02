@@ -579,13 +579,13 @@ impl Separator {
         self.capacity
     }
 
-    /// Forgets the stream: the time LSTMs start again from zero.
     /// Lets [`Self::frames`] wait for RTKit to raise the workers, on a caller
     /// that is no host's audio thread.
-    pub fn may_block(&mut self) {
+    pub fn allow_blocking(&mut self) {
         self.may_block = true;
     }
 
+    /// Forgets the stream: the time LSTMs start again from zero.
     pub fn reset(&mut self) {
         self.h.fill(0.0);
         self.c.fill(0.0);

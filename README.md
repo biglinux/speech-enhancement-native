@@ -39,18 +39,20 @@ port named `latency`, which PipeWire's filter-chain adds to the node latency.
 
 DPDFNet, DeepFilterNet3 and VoxLock's capture plugins also come as
 `<label>_deferred` for live hosts such as PipeWire's filter-chain: the model
-runs on a worker thread of its own ([plugin-deferred](plugin-deferred/src/lib.rs))
-and the host's audio thread only copies samples, so a model late under load
-delays the voice instead of making the audio server's cycle late. The delay
-starts the largest host block and 20 ms over the model's own (VoxLock, which
-runs on 40 ms at a time, 50 ms), grows while the worker is behind, and returns
-in quiet stretches once the worker has kept up for 5 s; `latency` adds that
-starting delay. A worker behind runs the model on every 10 ms block waiting,
-up to 80 ms at once, which costs VoxLock a quarter less per second. One more audio output per audio input, `Input (delayed)`, carries that
-input as late as the output, for a plugin after it that compares the two
-(VoxLock's `Raw`). The worker takes real-time priority 1, by itself or through
-RTKit. Hosts that run a plugin faster than real time, ffmpeg and mpv, keep the
-plain labels.
+runs on a worker thread of its own
+([plugin-deferred](plugin-deferred/src/lib.rs)) and the host's audio thread
+only copies samples, so a model late under load delays the voice instead of
+making the audio server's cycle late. The delay starts the largest host block
+and 20 ms over the model's own (50 ms for VoxLock, which runs on 40 ms at a
+time), grows while the worker is behind, and returns in quiet stretches once
+the worker has kept up through 5 s of sound; `latency` adds that starting
+delay. A VoxLock worker behind runs every 10 ms block waiting, up to 80 ms, at
+once, which costs it less per second, and past 60 ms behind VoxLock rests its
+separator until it catches up. One more audio output per audio input,
+`Input (delayed)`, carries that input as late as the output, for a plugin
+after it that compares the two (VoxLock's `Raw`). The worker takes real-time
+priority 1, by itself or through RTKit. Hosts that run a plugin faster than
+real time, ffmpeg and mpv, keep the plain labels.
 
 ## CPU cost
 

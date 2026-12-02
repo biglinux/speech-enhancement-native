@@ -354,13 +354,6 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
         }
     });
 }
-/// 10 ms at a time, the hop: output and cost do not depend on the run, and a
-/// longer one would only count whole against RTKit's limit.
-const DENOISER_PACING: plugin_deferred::Pacing = plugin_deferred::Pacing {
-    least_blocks: 1,
-    most_blocks: 1,
-    before_run: None,
-};
 
 /// LADSPA host entry point: the plugin on the host's thread, then as
 /// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
@@ -380,7 +373,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
                         inner,
                         c"dpdfnet_native_48hr_deferred",
                         0xE256,
-                        DENOISER_PACING,
+                        plugin_deferred::Pacing::PER_BLOCK,
                     )
                 })
                 .descriptor()

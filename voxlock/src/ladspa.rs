@@ -317,6 +317,8 @@ struct Instance {
     wet: f32,
     /// Whether the separator rests because the worker thread fell behind.
     behind: bool,
+    /// Whether a deferred plugin's worker runs this instance.
+    on_worker: bool,
     ports: [*mut f32; PORT_COUNT],
 }
 
@@ -384,11 +386,13 @@ impl Instance {
             dry_at: 0,
             wet: 0.0,
             behind: false,
+            on_worker: false,
             ports: [std::ptr::null_mut(); PORT_COUNT],
         }
     }
 
     fn reset(&mut self) {
+        self.behind = false;
         self.stream.reset();
         self.down.reset();
         self.up.reset();
@@ -810,13 +814,12 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     });
 }
 
-/// Frames of input a worker thread may leave waiting before the separator
-/// rests, 60 ms: past the worker's slack the output already breaks up, and a
-/// worker that far behind empties its queue in batches before it gets further.
+/// Frames of input a worker thread may leave overdue before the separator
+/// rests, 60 ms: by then the worker's slack is spent and the output breaks up.
 const BEHIND: usize = 2880;
 
-/// The deferred plugins' word before each run: the worker may wait for RTKit,
-/// and how far behind it is.
+/// Called by a deferred plugin's worker before each run: the separator may
+/// wait for RTKit there, and rests while `overdue` frames of input wait.
 ///
 /// # Safety
 /// `h` is a live handle from `instantiate`, used by the calling worker alone.
@@ -824,14 +827,17 @@ unsafe fn before_run(h: *mut c_void, overdue: usize) {
     // SAFETY: the caller's contract.
     if let Some(guarded) = unsafe { instance(h) } {
         let instance = guarded.plugin();
-        instance.stream.may_block();
+        if !instance.on_worker {
+            instance.on_worker = true;
+            instance.stream.allow_blocking();
+        }
         instance.follow_backlog(overdue);
     }
 }
 
 /// Worker blocks of 10 ms in each run on the worker thread: the separator
-/// batches the frames of a run and costs a fifth less per second in runs of
-/// 40 ms than of 10, for 30 ms more delay.
+/// batches a run's frames and costs less per second in runs of 40 ms
+/// (docs/voxlock.md), for 30 ms more delay.
 const LEAST_BLOCKS: usize = 4;
 
 /// LADSPA host entry point: the three plugins on the host's thread, then the

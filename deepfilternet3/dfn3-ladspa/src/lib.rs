@@ -44,14 +44,6 @@ pub static DESCRIPTOR: Descriptor = descriptor::<Dfn3Network>(
     c"DeepFilterNet3 (Rust) mono noise reducer",
 );
 
-/// 10 ms at a time, the hop: output and cost do not depend on the run, and a
-/// longer one would only count whole against RTKit's limit.
-const DENOISER_PACING: plugin_deferred::Pacing = plugin_deferred::Pacing {
-    least_blocks: 1,
-    most_blocks: 1,
-    before_run: None,
-};
-
 /// LADSPA host entry point: the plugin on the host's thread, then as
 /// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
 /// input's delayed copy appended.
@@ -70,7 +62,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
                         inner,
                         c"deep_filter_net3_rs_mono_deferred",
                         0x00DF_3144,
-                        DENOISER_PACING,
+                        plugin_deferred::Pacing::PER_BLOCK,
                     )
                 })
                 .descriptor()

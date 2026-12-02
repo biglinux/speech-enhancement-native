@@ -47,9 +47,7 @@ const PORT_AUDIO: c_int = 0x8;
 
 /// Frames the worker hands the inner plugin at once: 10 ms.
 pub const WORK_BLOCK: usize = 480;
-/// The most worker blocks one inner run takes when that many wait, 80 ms: a
-/// model that batches its frames (VoxLock) costs a quarter less per second
-/// in one run of 80 ms than in eight of 10, so a worker behind catches up.
+/// The most worker blocks one inner run may take, 80 ms.
 pub const BATCH_BLOCKS: usize = 8;
 /// Past this many frames of delay beyond the slack the output skips ahead
 /// even through sound: 200 ms.
@@ -145,14 +143,24 @@ pub struct Pacing {
     /// much more delay.
     pub least_blocks: usize,
     /// The most worker blocks one run takes when that many wait, from
-    /// `least_blocks` to [`BATCH_BLOCKS`]: more only for a model whose runs
-    /// block between their parts, as one inner run counts whole against
-    /// RTKit's limit.
+    /// `least_blocks` to [`BATCH_BLOCKS`]: more for a model that costs less
+    /// per second in longer runs, whose longest run stays far within RTKit's
+    /// 200 ms, as nothing makes a run block.
     pub most_blocks: usize,
     /// Called on the worker before each inner run with the inner instance and
-    /// the frames of input overdue: waiting past the least run and the
-    /// largest host block.
+    /// the frames of input overdue: waiting past the least run and the current
+    /// host block.
     pub before_run: Option<unsafe fn(*mut c_void, usize)>,
+}
+
+impl Pacing {
+    /// One worker block a run: for a model whose output and cost do not
+    /// depend on the run's length.
+    pub const PER_BLOCK: Pacing = Pacing {
+        least_blocks: 1,
+        most_blocks: 1,
+        before_run: None,
+    };
 }
 
 /// `inner`, published as `label` with `unique_id`, its name marked as run on a
@@ -212,6 +220,7 @@ pub fn wrap(
         });
     }
     let names: Vec<*const c_char> = strings.iter().map(|name| name.as_ptr()).collect();
+    let least_blocks = pacing.least_blocks.clamp(1, BATCH_BLOCKS);
     // SAFETY: the inner descriptor's name is a terminated string.
     let mut name = unsafe { CStr::from_ptr(inner.name) }.to_bytes().to_vec();
     name.extend_from_slice(b", on a worker thread");
@@ -245,11 +254,8 @@ pub fn wrap(
         control_in,
         control_out,
         latency,
-        least: pacing.least_blocks.clamp(1, BATCH_BLOCKS) * WORK_BLOCK,
-        most: pacing
-            .most_blocks
-            .clamp(pacing.least_blocks.max(1), BATCH_BLOCKS)
-            * WORK_BLOCK,
+        least: least_blocks * WORK_BLOCK,
+        most: pacing.most_blocks.clamp(least_blocks, BATCH_BLOCKS) * WORK_BLOCK,
         before_run: pacing.before_run,
         _name: name,
         _strings: strings,
@@ -337,7 +343,7 @@ struct Shared {
     /// The host's input controls, NaN while unconnected.
     control_in: Vec<AtomicU32>,
     control_out: Vec<AtomicU32>,
-    /// The largest host block yet.
+    /// The current host block.
     host_block: AtomicUsize,
     /// The worker, to wake, once it runs.
     thread: OnceLock<Thread>,
@@ -363,7 +369,7 @@ struct Instance {
     synced: bool,
     slack: usize,
     lead_in: usize,
-    /// Frames played since the worker was last late.
+    /// Frames of sound played since the worker was last late.
     steady: usize,
     started: bool,
     frames_in: Vec<f32>,
@@ -551,7 +557,7 @@ impl Instance {
             self.lead_in += slack - self.slack;
             self.slack = slack;
         }
-        if n > s.host_block.load(Ordering::Relaxed) {
+        if n != s.host_block.load(Ordering::Relaxed) {
             s.host_block.store(n, Ordering::Relaxed);
         }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
@@ -598,11 +604,7 @@ impl Instance {
             .peek(&mut out[silent * channels_out..(silent + got) * channels_out]);
         s.outbox.skip(got * channels_out);
         out[(silent + got) * channels_out..].fill(0.0);
-        self.steady = if silent + got < n {
-            0
-        } else {
-            self.steady.saturating_add(n)
-        };
+        let late = silent + got < n;
         let inner_ports = w.inner.port_count as usize;
         let ports = w
             .audio_out
@@ -620,6 +622,13 @@ impl Instance {
             }
         }
         let quiet = mean_square_of(out, channels_out, processed) < QUIET;
+        // Only sound tells the worker keeps up: a model may cost next to
+        // nothing in pauses.
+        if late {
+            self.steady = 0;
+        } else if !quiet {
+            self.steady = self.steady.saturating_add(n);
+        }
 
         for (k, (slot, &port)) in s.control_out.iter().zip(&w.control_out).enumerate() {
             let p = self.host[port];

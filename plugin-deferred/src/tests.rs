@@ -330,8 +330,14 @@ fn late_worker_delays_then_catches_up() {
         kept[first..].iter().all(|&v| v == 0.5),
         "the next phrase was cut"
     );
-    // A pause after `SETTLE` without a late worker takes it back to the slack.
+    // A long pause alone keeps it: the worker has to keep up through sound.
     host.play(&vec![0.0; SETTLE + 48_000], block, Pace::Drain);
+    let (still, _) = host.play(&vec![0.5; 9_600], block, Pace::Drain);
+    let first = still.iter().position(|&v| v == 0.5).expect("the loud part");
+    assert!(first > slack + WORK_BLOCK, "{first} frames late, slack {slack}");
+    // `SETTLE` of sound without a late worker, then a pause: back to the slack.
+    host.play(&vec![0.5; SETTLE], block, Pace::Drain);
+    host.play(&vec![0.0; 48_000], block, Pace::Drain);
     let (back, _) = host.play(&vec![0.5; 9_600], block, Pace::Drain);
     let first = back.iter().position(|&v| v == 0.5).expect("the loud part");
     assert!(
@@ -400,7 +406,7 @@ fn before_run_tells_overdue() {
     host.play(&vec![0.5; 5 * block], block, Pace::RealTime);
     STALL_MS.store(0, Ordering::Relaxed);
     host.play(&vec![0.5; 9_600], block, Pace::Drain);
-    // The four blocks the stall left waiting, past the least run and a host block.
+    // At least two blocks overdue, past the least run and the host block.
     assert!(MOST_OVERDUE.load(Ordering::Relaxed) >= 2 * WORK_BLOCK);
 }
 
