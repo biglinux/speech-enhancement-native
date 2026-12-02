@@ -19,7 +19,11 @@ thread_local! {
 /// Repacks a row-major `rows × cols` matrix, `rows` a multiple of 8 and `cols`
 /// of 4.
 pub fn pack_quads(w: &[i8], rows: usize, cols: usize) -> Vec<i8> {
-    assert!(rows.is_multiple_of(8) && cols.is_multiple_of(4) && w.len() == rows * cols);
+    assert!(
+        rows.is_multiple_of(8)
+            && cols.is_multiple_of(4)
+            && w.len() == crate::matrix_len(rows, cols)
+    );
     let mut out = vec![0; w.len()];
     for r in 0..rows {
         for j in 0..cols {
@@ -147,11 +151,11 @@ pub fn matmul_w8a8(
         rows > 0 && rows.is_multiple_of(8) && cols > 0 && cols.is_multiple_of(4) && cols <= 4096
     );
     assert!(ys >= rows && qs >= cols && zero.len() == n);
-    assert!(sums.len() >= rows && s.len() >= rows && w.len() >= rows * cols);
+    assert!(sums.len() >= rows && s.len() >= rows && w.len() >= crate::matrix_len(rows, cols));
     if n == 0 {
         return;
     }
-    assert!(y.len() >= (n - 1) * ys + rows && q.len() >= (n - 1) * qs + cols);
+    assert!(y.len() >= crate::batch_span(n, ys, rows) && q.len() >= crate::batch_span(n, qs, cols));
     #[cfg(target_arch = "x86_64")]
     if crate::simd_levels().avx_vnni {
         #[cfg(test)]

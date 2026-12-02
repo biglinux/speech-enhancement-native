@@ -11,7 +11,12 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
     assert!(
         rows > 0 && rows.is_multiple_of(8) && cols > 0 && cols.is_multiple_of(2) && cols <= 1024
     );
-    assert!(y.len() >= rows && s.len() >= rows && q.len() >= cols && w.len() >= rows * cols);
+    assert!(
+        y.len() >= rows
+            && s.len() >= rows
+            && q.len() >= cols
+            && w.len() >= crate::matrix_len(rows, cols)
+    );
     // The SIMD kernels accumulate in i32: exact for any i16 input up to 511 columns,
     // beyond that only for small enough activations. The quantizer emits ±16383.
     #[cfg(target_arch = "x86_64")]
@@ -62,11 +67,13 @@ pub fn matmul(
     assert!(
         rows > 0 && rows.is_multiple_of(8) && cols > 0 && cols.is_multiple_of(2) && cols <= 1024
     );
-    assert!(ys >= rows && qs >= cols && s.len() >= rows && w.len() >= rows * cols);
+    assert!(
+        ys >= rows && qs >= cols && s.len() >= rows && w.len() >= crate::matrix_len(rows, cols)
+    );
     if n == 0 {
         return;
     }
-    assert!(y.len() >= (n - 1) * ys + rows && q.len() >= (n - 1) * qs + cols);
+    assert!(y.len() >= crate::batch_span(n, ys, rows) && q.len() >= crate::batch_span(n, qs, cols));
     #[cfg(target_arch = "x86_64")]
     if simd_levels().avx2
         && (cols <= 511
@@ -727,6 +734,27 @@ unsafe fn vnni_many(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stride whose batch span wraps a `usize` is refused before any
+    /// kernel reads: two vectors `usize::MAX` apart once wrapped to one.
+    #[test]
+    #[should_panic(expected = "batch extents overflow")]
+    fn wrapping_stride_refused() {
+        let (rows, cols) = (8, 2);
+        let w = vec![0i8; rows * cols];
+        let (mut y, s, q) = (vec![0.0f32; 2 * rows], vec![1.0f32; rows], vec![0i16; cols]);
+        matmul(
+            &mut y,
+            rows,
+            &w,
+            &s,
+            &q,
+            usize::MAX,
+            &[1.0, 1.0],
+            rows,
+            cols,
+        );
+    }
 
     // Products through the packed layout equal the plain row-major product,
     // including activations past the exact-i32 bound that take the scalar path.

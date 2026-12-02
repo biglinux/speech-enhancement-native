@@ -217,6 +217,26 @@ impl SimdLevels {
     }
 }
 
+/// Elements a batch of `count` vectors of `len` spaced `stride` apart spans,
+/// `(count - 1) · stride + len`; at least 1 vector.
+///
+/// # Panics
+/// When the span does not fit a `usize`: no slice can hold it.
+pub(crate) fn batch_span(count: usize, stride: usize, len: usize) -> usize {
+    (count - 1)
+        .checked_mul(stride)
+        .and_then(|before| before.checked_add(len))
+        .expect("batch extents overflow")
+}
+
+/// Elements a `rows × cols` matrix holds.
+///
+/// # Panics
+/// When the product does not fit a `usize`.
+pub(crate) fn matrix_len(rows: usize, cols: usize) -> usize {
+    rows.checked_mul(cols).expect("matrix extents overflow")
+}
+
 /// The [`SimdLevels`] of this CPU, resolved once. The `force-sse41` and
 /// `force-avx1` diagnostic features cap them at tier 1 and tier 2 of
 /// [`simd_tier`], to compare tiers on one machine: a dispatch that detects a CPU
