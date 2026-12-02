@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const PORT_INPUT: c_int = 0x1;
 const PORT_OUTPUT: c_int = 0x2;
@@ -318,6 +319,12 @@ struct Instance {
     wet: f32,
     /// Whether the separator rests because the worker thread fell behind.
     behind: bool,
+    /// Whether it rests for input overdue, from past [`BEHIND`] until caught up.
+    overdue_rest: bool,
+    /// Until when it rests because a separating run took longer than its audio,
+    /// and how long the next such rest lasts.
+    slow_until: Option<Instant>,
+    backoff: Duration,
     /// Whether a deferred plugin's worker runs this instance.
     on_worker: bool,
     ports: [*mut f32; PORT_COUNT],
@@ -390,6 +397,9 @@ impl Instance {
             dry_at: 0,
             wet: 0.0,
             behind: false,
+            overdue_rest: false,
+            slow_until: None,
+            backoff: FIRST_BACKOFF,
             on_worker: false,
             ports: [std::ptr::null_mut(); PORT_COUNT],
         }
@@ -397,6 +407,9 @@ impl Instance {
 
     fn reset(&mut self) {
         self.behind = false;
+        self.overdue_rest = false;
+        self.slow_until = None;
+        self.backoff = FIRST_BACKOFF;
         self.stream.reset();
         self.down.reset();
         self.up.reset();
@@ -460,11 +473,30 @@ impl Instance {
 
     /// Rests the separator while `overdue` frames of input wait, from past
     /// [`BEHIND`] until the worker has caught up within one block.
-    fn follow_backlog(&mut self, overdue: usize) {
+    /// And while a rest for a slow run lasts at `now` (see [`Self::note_run`]).
+    fn follow_backlog(&mut self, overdue: usize, now: Instant) {
         if overdue > BEHIND {
-            self.behind = true;
+            self.overdue_rest = true;
         } else if overdue < plugin_deferred::WORK_BLOCK {
-            self.behind = false;
+            self.overdue_rest = false;
+        }
+        self.behind = self.overdue_rest || self.slow_until.is_some_and(|until| now < until);
+    }
+
+    /// A run of `n` samples that separated in `took`: slower than its audio,
+    /// the CPU cannot keep up, and the separator rests from `now` for the
+    /// backoff, which doubles up to [`MAX_BACKOFF`] while each next try is as
+    /// slow; a run that keeps up starts it over.
+    fn note_run(&mut self, took: Duration, n: usize, now: Instant) {
+        if self.behind {
+            return;
+        }
+        if took > Duration::from_secs_f64(n as f64 / 48_000.0) {
+            self.slow_until = Some(now + self.backoff);
+            self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+            self.behind = true;
+        } else {
+            self.backoff = FIRST_BACKOFF;
         }
     }
 
@@ -507,6 +539,9 @@ impl Instance {
     /// The audio ports are connected to at least `n` samples, each connected
     /// control port to one.
     unsafe fn run(&mut self, n: usize) {
+        // Timed on a deferred plugin's worker only: the host's audio thread
+        // has no time to spare for a rest.
+        let started = self.on_worker.then(Instant::now);
         let [input, output, latency, fault, isolating, gate, ..] = self.ports;
         let raw = self.ports[RAW_PORT];
         // A control's value; unconnected and non-finite both read as `None`.
@@ -546,6 +581,9 @@ impl Instance {
                 unsafe { raw.add(start) }
             };
             self.slice(x, r, y, SLICE.min(n - start));
+        }
+        if let Some(started) = started {
+            self.note_run(started.elapsed(), n, Instant::now());
         }
         let isolating_now = f32::from(u8::from(
             self.enrollment.voice.get().is_some() && !self.behind,
@@ -818,6 +856,10 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     });
 }
 
+/// The first rest after a separating run slower than its audio, and the longest.
+const FIRST_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(16);
+
 /// Frames of input a worker thread may leave overdue before the separator
 /// rests, 60 ms: by then the worker's slack is spent and the output breaks up.
 const BEHIND: usize = 2880;
@@ -835,7 +877,7 @@ unsafe fn before_run(h: *mut c_void, overdue: usize) {
             instance.on_worker = true;
             instance.stream.allow_blocking();
         }
-        instance.follow_backlog(overdue);
+        instance.follow_backlog(overdue, Instant::now());
     }
 }
 
@@ -1383,10 +1425,43 @@ mod tests {
             (block, true),
             (block - 1, false),
         ] {
-            instance.follow_backlog(backlog);
+            instance.follow_backlog(backlog, Instant::now());
             let never = instance.decide(0, 1) == Separate::Never;
             assert_eq!(never, rests, "backlog {backlog}");
         }
+    }
+
+    /// A separating run slower than its audio rests the separator for 2 s, a
+    /// next try as slow for 4, and a run that keeps up starts the backoff over.
+    #[test]
+    fn slow_run_rests_with_backoff() {
+        if skipped() {
+            return;
+        }
+        let mut instance = with_voice();
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let (slow, fast, n) = (Duration::from_millis(100), Duration::from_millis(10), 1920);
+        let rests_at = |i: &mut Instance, at: Instant| {
+            i.follow_backlog(0, at);
+            i.behind
+        };
+        assert!(!rests_at(&mut instance, t));
+        instance.note_run(slow, n, t);
+        assert!(rests_at(&mut instance, t + s(1)));
+        assert!(!rests_at(&mut instance, t + s(2)), "tried again after 2 s");
+        instance.note_run(slow, n, t + s(2));
+        assert!(
+            rests_at(&mut instance, t + s(5)),
+            "the second rest lasts 4 s"
+        );
+        assert!(!rests_at(&mut instance, t + s(6)));
+        instance.note_run(fast, n, t + s(6));
+        instance.note_run(slow, n, t + s(7));
+        assert!(
+            !rests_at(&mut instance, t + s(9)),
+            "a fast run started the backoff over"
+        );
     }
 
     /// Runs `main` through `instance` with `raw` on `Raw`, both in blocks of
