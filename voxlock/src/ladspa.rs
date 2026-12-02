@@ -450,12 +450,12 @@ impl Instance {
         }
     }
 
-    /// Rests the separator while `backlog` frames wait behind this run, from
-    /// past [`BEHIND`] until the worker has caught up within one block.
-    fn follow_backlog(&mut self, backlog: usize) {
-        if backlog > BEHIND {
+    /// Rests the separator while `overdue` frames of input wait, from past
+    /// [`BEHIND`] until the worker has caught up within one block.
+    fn follow_backlog(&mut self, overdue: usize) {
+        if overdue > BEHIND {
             self.behind = true;
-        } else if backlog < plugin_deferred::WORK_BLOCK {
+        } else if overdue < plugin_deferred::WORK_BLOCK {
             self.behind = false;
         }
     }
@@ -509,10 +509,6 @@ impl Instance {
                 .filter(|v| v.is_finite())
         };
         self.gated = control(gate).is_none_or(|v| v >= 0.5);
-        // On a worker thread that fell behind, the separator rests until it
-        // has caught up: the input passes for a moment instead of the output
-        // breaking up.
-        self.follow_backlog(plugin_deferred::backlog());
         let depth = control(self.ports[DEPTH_PORT]).map_or(0.0, |v| v.max(0.0));
         // Read once, so a live control change never moves the gate against the output.
         if self.first_run && n > 0 {
@@ -543,7 +539,9 @@ impl Instance {
             };
             self.slice(x, r, y, SLICE.min(n - start));
         }
-        let isolating_now = f32::from(u8::from(self.enrollment.voice.get().is_some()));
+        let isolating_now = f32::from(u8::from(
+            self.enrollment.voice.get().is_some() && !self.behind,
+        ));
         for (port, value) in [
             (latency, LATENCY as f32),
             (fault, 0.0),
@@ -817,6 +815,20 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 /// worker that far behind empties its queue in batches before it gets further.
 const BEHIND: usize = 2880;
 
+/// The deferred plugins' word before each run: the worker may wait for RTKit,
+/// and how far behind it is.
+///
+/// # Safety
+/// `h` is a live handle from `instantiate`, used by the calling worker alone.
+unsafe fn before_run(h: *mut c_void, overdue: usize) {
+    // SAFETY: the caller's contract.
+    if let Some(guarded) = unsafe { instance(h) } {
+        let instance = guarded.plugin();
+        instance.stream.may_block();
+        instance.follow_backlog(overdue);
+    }
+}
+
 /// Worker blocks of 10 ms in each run on the worker thread: the separator
 /// batches the frames of a run and costs a fifth less per second in runs of
 /// 40 ms than of 10, for 30 ms more delay.
@@ -840,7 +852,14 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     // and `inner` is static.
     let inner = unsafe { &*std::ptr::from_ref(inner).cast::<plugin_deferred::Descriptor>() };
     DEFERRED[index as usize - 3]
-        .get_or_init(|| plugin_deferred::wrap(inner, label, id, LEAST_BLOCKS))
+        .get_or_init(|| {
+            let pacing = plugin_deferred::Pacing {
+                least_blocks: LEAST_BLOCKS,
+                most_blocks: plugin_deferred::BATCH_BLOCKS,
+                before_run: Some(before_run),
+            };
+            plugin_deferred::wrap(inner, label, id, pacing)
+        })
         .descriptor()
         .cast()
 }

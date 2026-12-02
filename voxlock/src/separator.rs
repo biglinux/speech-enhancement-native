@@ -494,6 +494,8 @@ pub struct Separator {
     capacity: usize,
     /// Whether the workers run at the caller's scheduling priority yet.
     prioritized: bool,
+    /// Whether the caller may wait for RTKit: a deferred plugin's worker.
+    may_block: bool,
     /// Live audio's one worker follows the caller; pinned workers stay put.
     placement: Option<Placement>,
     /// The CPU the caller takes during each call, beside the pinned workers.
@@ -566,6 +568,7 @@ impl Separator {
             workers,
             capacity,
             prioritized: false,
+            may_block: false,
             placement: None,
             caller_cpu: None,
         }
@@ -577,6 +580,12 @@ impl Separator {
     }
 
     /// Forgets the stream: the time LSTMs start again from zero.
+    /// Lets [`Self::frames`] wait for RTKit to raise the workers, on a caller
+    /// that is no host's audio thread.
+    pub fn may_block(&mut self) {
+        self.may_block = true;
+    }
+
     pub fn reset(&mut self) {
         self.h.fill(0.0);
         self.c.fill(0.0);
@@ -603,7 +612,7 @@ impl Separator {
             // A worker that has not run yet gets its priority on a later call.
             if tids.clone().all(|tid| tid != 0) {
                 for (w, tid) in self.workers.iter().zip(tids) {
-                    share_priority(&w.thread, tid);
+                    share_priority(&w.thread, tid, self.may_block);
                 }
                 self.prioritized = true;
             }

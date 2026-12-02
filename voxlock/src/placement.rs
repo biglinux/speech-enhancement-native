@@ -93,9 +93,9 @@ fn siblings(cpu: usize) -> Vec<usize> {
 
 /// Runs the worker, thread `tid`, at the calling thread's real-time policy and
 /// priority, which the plugin's worker thread has: the caller waits for any
-/// task the worker has taken. Where the process may not set it, RTKit is asked,
-/// only from a deferred plugin's worker, as the reply can take a while.
-pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t) {
+/// task the worker has taken. Where the process may not set it, RTKit is asked
+/// when `may_block`, as its reply can take a while.
+pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t, may_block: bool) {
     use std::os::unix::thread::JoinHandleExt;
     // SAFETY: plain value types; zero is a valid `sched_param`.
     let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
@@ -112,7 +112,7 @@ pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t) {
     }
     // SAFETY: the worker's handle is live while `JoinHandle` exists.
     let set = unsafe { libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param) };
-    if set != 0 && plugin_deferred::on_worker() {
+    if set != 0 && may_block {
         plugin_deferred::rtkit_realtime(tid, param.sched_priority.unsigned_abs());
     }
 }

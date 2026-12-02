@@ -85,6 +85,11 @@ impl Stream {
         s
     }
 
+    /// Lets the separator wait for RTKit (see [`Separator::may_block`]).
+    pub fn may_block(&mut self) {
+        self.sep.may_block();
+    }
+
     /// Starts a new stream: silent history, empty overlap-add, fresh LSTM state.
     pub fn reset(&mut self) {
         self.sep.reset();

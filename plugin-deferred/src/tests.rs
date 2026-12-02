@@ -11,8 +11,13 @@ static STALL_MS: AtomicU64 = AtomicU64::new(0);
 /// The longest and the shortest run the inner plugin was given.
 static LONGEST_RUN: AtomicUsize = AtomicUsize::new(0);
 static SHORTEST_RUN: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// Whether the inner plugin last ran where [`on_worker`] said so.
-static RAN_ON_WORKER: AtomicBool = AtomicBool::new(false);
+/// The most frames of input overdue that a run was told of.
+static MOST_OVERDUE: AtomicUsize = AtomicUsize::new(0);
+
+/// The stand-in's `before_run`.
+unsafe fn note_overdue(_: *mut c_void, overdue: usize) {
+    MOST_OVERDUE.fetch_max(overdue, Ordering::Relaxed);
+}
 /// The stall is every instance's: the tests that run one take turns.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -31,7 +36,6 @@ unsafe extern "C" fn inner_connect(h: *mut c_void, port: c_ulong, data: *mut f32
     unsafe { (*h.cast::<Inner>()).ports[port as usize] = data };
 }
 unsafe extern "C" fn inner_run(h: *mut c_void, n: c_ulong) {
-    RAN_ON_WORKER.store(on_worker(), Ordering::Relaxed);
     LONGEST_RUN.fetch_max(n as usize, Ordering::Relaxed);
     SHORTEST_RUN.fetch_min(n as usize, Ordering::Relaxed);
     let stall = STALL_MS.load(Ordering::Relaxed);
@@ -118,7 +122,14 @@ static INNER: InnerDescriptor = InnerDescriptor(Descriptor {
 
 fn wrapped() -> &'static Deferred {
     static WRAPPED: OnceLock<Deferred> = OnceLock::new();
-    WRAPPED.get_or_init(|| wrap(&INNER.0, c"stand_in_deferred", 2, 1))
+    WRAPPED.get_or_init(|| {
+        let pacing = Pacing {
+            least_blocks: 1,
+            most_blocks: BATCH_BLOCKS,
+            before_run: Some(note_overdue),
+        };
+        wrap(&INNER.0, c"stand_in_deferred", 2, pacing)
+    })
 }
 
 /// The longest block a test plays.
@@ -201,9 +212,10 @@ impl Host {
         let (shared, least) = (&instance.shared, instance.w.least);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let taken = shared.inbox.read.load(Ordering::Acquire);
             let pushed = shared.outbox.written.load(Ordering::Acquire) / 2;
-            if shared.inbox.len() < least && pushed == taken {
+            let taken = shared.inbox.read.load(Ordering::Acquire);
+            let fed = shared.inbox.written.load(Ordering::Acquire);
+            if fed - taken < least && pushed == taken {
                 break;
             }
             assert!(Instant::now() < deadline, "the worker stopped");
@@ -371,18 +383,25 @@ fn reactivation_drops_old_stream() {
     assert!(out.contains(&0.25), "the new stream never played");
 }
 
-/// The inner plugin runs where `on_worker` holds, and the host's thread is
-/// not one: VoxLock asks RTKit only there.
+/// A worker that keeps up tells the plugin of no overdue input; one stalled
+/// tells it how far behind it is before it claims the batch.
 #[test]
-fn inner_runs_on_worker() {
+fn before_run_tells_overdue() {
     let _turn = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(!on_worker());
+    let block = 480;
     let mut host = Host::new(1.0);
-    host.play(&ramp(4_800), 480, Pace::Drain);
-    host.drain();
-    assert!(RAN_ON_WORKER.load(Ordering::Relaxed));
+    host.play(&vec![0.5; 9_600], block, Pace::Drain);
+    MOST_OVERDUE.store(0, Ordering::Relaxed);
+    host.play(&vec![0.5; 9_600], block, Pace::Drain);
+    assert_eq!(MOST_OVERDUE.load(Ordering::Relaxed), 0);
+    STALL_MS.store(200, Ordering::Relaxed);
+    host.play(&vec![0.5; 5 * block], block, Pace::RealTime);
+    STALL_MS.store(0, Ordering::Relaxed);
+    host.play(&vec![0.5; 9_600], block, Pace::Drain);
+    // The four blocks the stall left waiting, past the least run and a host block.
+    assert!(MOST_OVERDUE.load(Ordering::Relaxed) >= 2 * WORK_BLOCK);
 }
 
 /// A worker behind takes the blocks waiting in one run, a batch at most, and
@@ -418,7 +437,14 @@ fn least_run_sets_slack() {
     let _turn = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let w = LONG.get_or_init(|| wrap(&INNER.0, c"stand_in_long_deferred", 3, 4));
+    let w = LONG.get_or_init(|| {
+        let pacing = Pacing {
+            least_blocks: 4,
+            most_blocks: 4,
+            before_run: None,
+        };
+        wrap(&INNER.0, c"stand_in_long_deferred", 3, pacing)
+    });
     let block = 256;
     let slack = block + 4 * WORK_BLOCK + WORK_BLOCK;
     let mut host = Host::of(w, 2.0);

@@ -114,8 +114,10 @@ pub struct Deferred {
     control_out: Vec<usize>,
     /// The inner `latency` output, by its index among `control_out`.
     latency: Option<usize>,
-    /// The fewest frames one inner run takes, whole worker blocks.
+    /// The fewest and the most frames one inner run takes, whole worker blocks.
     least: usize,
+    most: usize,
+    before_run: Option<unsafe fn(*mut c_void, usize)>,
     _name: CString,
     _strings: Vec<CString>,
     _names: Vec<*const c_char>,
@@ -136,11 +138,26 @@ impl Deferred {
     }
 }
 
+/// How a worker runs an inner plugin.
+pub struct Pacing {
+    /// The fewest worker blocks one inner run takes, 1 to [`BATCH_BLOCKS`]:
+    /// more for a model that costs less per second in longer runs, at that
+    /// much more delay.
+    pub least_blocks: usize,
+    /// The most worker blocks one run takes when that many wait, from
+    /// `least_blocks` to [`BATCH_BLOCKS`]: more only for a model whose runs
+    /// block between their parts, as one inner run counts whole against
+    /// RTKit's limit.
+    pub most_blocks: usize,
+    /// Called on the worker before each inner run with the inner instance and
+    /// the frames of input overdue: waiting past the least run and the
+    /// largest host block.
+    pub before_run: Option<unsafe fn(*mut c_void, usize)>,
+}
+
 /// `inner`, published as `label` with `unique_id`, its name marked as run on a
 /// worker thread, and the delayed copy of each audio input appended to its
-/// ports. Each inner run takes at least `least_blocks` worker blocks, 1 to
-/// [`BATCH_BLOCKS`]: more for a model that costs less per second in longer
-/// runs, at that much more delay.
+/// ports, run as `pacing` says.
 ///
 /// # Panics
 /// When a name holds a NUL byte, which no LADSPA name can.
@@ -148,7 +165,7 @@ pub fn wrap(
     inner: &'static Descriptor,
     label: &'static CStr,
     unique_id: c_ulong,
-    least_blocks: usize,
+    pacing: Pacing,
 ) -> Deferred {
     let count = usize::try_from(inner.port_count).unwrap_or(0);
     let (mut audio_in, mut audio_out, mut control_in, mut control_out) =
@@ -228,7 +245,12 @@ pub fn wrap(
         control_in,
         control_out,
         latency,
-        least: least_blocks.clamp(1, BATCH_BLOCKS) * WORK_BLOCK,
+        least: pacing.least_blocks.clamp(1, BATCH_BLOCKS) * WORK_BLOCK,
+        most: pacing
+            .most_blocks
+            .clamp(pacing.least_blocks.max(1), BATCH_BLOCKS)
+            * WORK_BLOCK,
+        before_run: pacing.before_run,
         _name: name,
         _strings: strings,
         _names: names,
@@ -315,6 +337,8 @@ struct Shared {
     /// The host's input controls, NaN while unconnected.
     control_in: Vec<AtomicU32>,
     control_out: Vec<AtomicU32>,
+    /// The largest host block yet.
+    host_block: AtomicUsize,
     /// The worker, to wake, once it runs.
     thread: OnceLock<Thread>,
 }
@@ -423,6 +447,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         reset_at: AtomicUsize::new(0),
         out_generation: AtomicU32::new(u32::MAX),
         out_reset_at: AtomicUsize::new(0),
+        host_block: AtomicUsize::new(0),
         control_in: w
             .control_in
             .iter()
@@ -437,7 +462,6 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
             .name("deferred".into())
             .spawn(move || {
                 let _ = shared.thread.set(std::thread::current());
-                ON_WORKER.set(true);
                 realtime_self();
                 work(&shared, worker);
             })
@@ -526,6 +550,9 @@ impl Instance {
         } else if slack > self.slack {
             self.lead_in += slack - self.slack;
             self.slack = slack;
+        }
+        if n > s.host_block.load(Ordering::Relaxed) {
+            s.host_block.store(n, Ordering::Relaxed);
         }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];
@@ -650,6 +677,8 @@ fn work(s: &Shared, mut worker: Worker) {
     let mut generation = u32::MAX;
     let mut active = false;
     let mut busy_since = Instant::now();
+    // Whether the worker blocked since its last run.
+    let mut rested = true;
     let (Some(inner_run), Some(inner_connect)) = (w.inner.run, w.inner.connect_port) else {
         return;
     };
@@ -676,28 +705,32 @@ fn work(s: &Shared, mut worker: Worker) {
         }
         // Hopelessly behind: the oldest goes unprocessed, so the delay
         // stays bounded.
-        let waiting = s.inbox.len() / channels_in.max(1);
+        let mut waiting = s.inbox.len() / channels_in.max(1);
         if waiting > MAX_DELAY {
             s.inbox.skip((waiting - MAX_DELAY / 2) * channels_in);
+            waiting = MAX_DELAY / 2;
         }
-        if s.inbox.len() < w.least * channels_in {
+        if waiting < w.least {
             // A wake-up token left by an earlier `unpark` returns at once
             // without blocking, which RTKit's limit does not count as a rest.
             let parked = Instant::now();
             std::thread::park();
             if parked.elapsed() >= RESTED {
                 busy_since = Instant::now();
+                rested = true;
             }
             continue;
         }
         // Whole worker blocks, all that wait up to a batch.
-        let n = (s.inbox.len() / (WORK_BLOCK * channels_in.max(1))).min(BATCH_BLOCKS) * WORK_BLOCK;
+        let n = (waiting / WORK_BLOCK * WORK_BLOCK).min(w.most);
+        let overdue = waiting.saturating_sub(w.least + s.host_block.load(Ordering::Relaxed));
         // A batch runs longer than a block: it starts after a rest, so its run
         // alone is all the computing between two.
-        if n > w.least || busy_since.elapsed() > BLOCK_AT_LEAST {
+        if (n > w.least && !rested) || busy_since.elapsed() > BLOCK_AT_LEAST {
             std::thread::sleep(Duration::from_micros(500));
             busy_since = Instant::now();
         }
+        rested = false;
         let frames_in = &mut frames_in[..n * channels_in];
         let frames_out = &mut frames_out[..n * channels_out];
         s.inbox.peek(frames_in);
@@ -724,7 +757,10 @@ fn work(s: &Shared, mut worker: Worker) {
             // lives in `worker`.
             unsafe { inner_connect(worker.handle, port as c_ulong, p) };
         }
-        BACKLOG.set(s.inbox.len() / channels_in.max(1));
+        if let Some(before_run) = w.before_run {
+            // SAFETY: the inner instance is this thread's alone.
+            unsafe { before_run(worker.handle, overdue) };
+        }
         // SAFETY: every port is connected to a buffer of `BATCH_BLOCKS *
         // WORK_BLOCK` samples or a value `worker` owns, and `n` is no more.
         unsafe { inner_run(worker.handle, n as c_ulong) };
@@ -768,24 +804,6 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
         // SAFETY: the worker that used the inner instance has ended.
         unsafe { inner_cleanup(instance.inner_handle as *mut c_void) };
     }
-}
-
-thread_local! {
-    static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static BACKLOG: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// On a deferred plugin's worker, the frames of input that wait behind the
-/// run in progress, which grow while the inner plugin computes slower than
-/// real time; 0 elsewhere.
-pub fn backlog() -> usize {
-    BACKLOG.get()
-}
-
-/// Whether the calling thread is a deferred plugin's worker, where an inner
-/// plugin may block (to ask RTKit, say) without making the host's cycle late.
-pub fn on_worker() -> bool {
-    ON_WORKER.get()
 }
 
 /// The calling thread at real-time priority 1, above every ordinary thread:
