@@ -25,7 +25,7 @@ pub(crate) struct Engine {
     fifo_mic: Vec<f32>, // 16 kHz, awaiting a full hop
     fifo_ref: Vec<f32>,
     fifo_out: Vec<f32>,     // 48 kHz, awaiting emit
-    lpf: Vec<f32>,          // 7.6 kHz low-pass prototype (complement gives the hi band)
+    lpf_reversed: Vec<f32>, // 7.6 kHz low-pass prototype, last tap first (complement gives the hi band)
     mic_hist: Box<[f32]>,   // raw 48 kHz mic ring, indexed by absolute sample count
     in_count: usize,        // total mic samples pushed
     out_count: usize,       // total samples emitted
@@ -74,7 +74,10 @@ impl Engine {
             fifo_mic: Vec::with_capacity(2 * Streamer::HOP),
             fifo_ref: Vec::with_capacity(2 * Streamer::HOP),
             fifo_out,
-            lpf: ops::resample::lpf_prototype_48k(),
+            lpf_reversed: ops::resample::lpf_prototype_48k()
+                .into_iter()
+                .rev()
+                .collect(),
             mic_hist: vec![0.0; MIC_RING].into_boxed_slice(),
             in_count: 0,
             out_count: 0,
@@ -107,7 +110,7 @@ impl Engine {
             fifo_mic,
             fifo_ref,
             fifo_out,
-            lpf: _,
+            lpf_reversed: _,
             mic_hist,
             in_count,
             out_count,
@@ -156,11 +159,16 @@ impl Engine {
         if bi < d {
             return 0.0; // startup: not enough history yet
         }
-        let taps = self.lpf.len();
-        let mut lp = 0.0;
-        for k in 0..taps {
-            lp += self.lpf[k] * hist[((bi + d - k as i64) as usize) % MIC_RING];
-        }
+        // The window ends at `bi + d`; oldest first, it meets the taps reversed.
+        let taps = self.lpf_reversed.len();
+        let start = (bi + d + 1) as usize - taps;
+        let s = start % MIC_RING;
+        let lp = if s + taps <= MIC_RING {
+            ops::vdot_f32(&self.lpf_reversed, &hist[s..s + taps])
+        } else {
+            let (old, new) = self.lpf_reversed.split_at(MIC_RING - s);
+            ops::vdot_f32(old, &hist[s..]) + ops::vdot_f32(new, &hist[..new.len()])
+        };
         hist[bi as usize % MIC_RING] - lp
     }
 
