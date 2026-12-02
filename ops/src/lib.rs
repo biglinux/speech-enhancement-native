@@ -159,11 +159,13 @@ pub fn atten_lim_from_db(db: f32) -> f32 {
 }
 
 /// Whether `samples` are silence: a mean square below 1e-7, about -70 dBFS
-/// RMS, as a muted microphone gives. The engines rest their models on it.
+/// RMS, as a muted microphone gives. The engines rest their models on it. A
+/// non-finite sample counts as silence too, so nothing adapts to it.
 #[inline]
 #[must_use]
 pub fn is_silent(samples: &[f32]) -> bool {
-    samples.iter().map(|v| v * v).sum::<f32>() / (samples.len() as f32) < 1e-7
+    let mean_square = samples.iter().map(|v| v * v).sum::<f32>() / (samples.len() as f32);
+    !mean_square.is_finite() || mean_square < 1e-7
 }
 
 #[inline]
@@ -497,6 +499,19 @@ pub fn log10_slice(out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// -70 dBFS RMS is the edge; a non-finite sample is never sound.
+    #[test]
+    fn silence_edge_and_non_finite() {
+        let level = |rms: f32| [rms, -rms].repeat(240);
+        assert!(is_silent(&level(3.0e-4)));
+        assert!(!is_silent(&level(3.5e-4)));
+        let mut loud = level(0.5);
+        loud[7] = f32::NAN;
+        assert!(is_silent(&loud));
+        loud[7] = f32::INFINITY;
+        assert!(is_silent(&loud));
+    }
 
     /// Values in `[-1, 1)` with up to 24 significant bits: their products round, so
     /// a fused multiply-add or another summation order changes a sum's bits.
