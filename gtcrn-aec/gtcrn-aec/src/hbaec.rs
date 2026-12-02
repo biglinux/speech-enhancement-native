@@ -51,6 +51,7 @@ pub struct HbAec {
     ei: Vec<f32>,
     hcr: Vec<f32>,
     hci: Vec<f32>,
+    step: Vec<f32>,
 }
 
 impl HbAec {
@@ -103,6 +104,7 @@ impl HbAec {
             ei: vec![0.0; bins],
             hcr: vec![0.0; bins],
             hci: vec![0.0; bins],
+            step: vec![0.0; bins],
         }
     }
 
@@ -251,16 +253,21 @@ impl HbAec {
         // 8 kHz carries little energy, and a fixed floor lets near-empty bins
         // take huge NLMS steps and diverge.
         let eps = (1e-2 * mean_pw).max(1e-6);
-        // H_p = LEAK*H_p + MU * conj(X_p) * E / power.
+        for (step, &power) in self.step.iter_mut().zip(&self.norm_pw) {
+            *step = MU / (power + eps);
+        }
+        // H_p = LEAK*H_p + MU * conj(X_p) * E / power. Every slice is cut to
+        // `bins` so the bin loop carries no bounds check and vectorizes.
+        let (er, ei, step) = (&self.er[..bins], &self.ei[..bins], &self.step[..bins]);
         for pi in 0..p {
-            let base = pi * bins;
+            let span = pi * bins..(pi + 1) * bins;
+            let (hr, hi) = (&mut self.hr[span.clone()], &mut self.hi[span.clone()]);
+            let (xr, xi) = (&self.xr[span.clone()], &self.xi[span]);
             for k in 0..bins {
-                let norm = MU / (self.norm_pw[k] + eps);
-                let (xr, xi) = (self.xr[base + k], self.xi[base + k]);
-                let gr = xr * self.er[k] + xi * self.ei[k];
-                let gi = xr * self.ei[k] - xi * self.er[k];
-                self.hr[base + k] = LEAK * self.hr[base + k] + norm * gr;
-                self.hi[base + k] = LEAK * self.hi[base + k] + norm * gi;
+                let gr = xr[k] * er[k] + xi[k] * ei[k];
+                let gi = xr[k] * ei[k] - xi[k] * er[k];
+                hr[k] = LEAK * hr[k] + step[k] * gr;
+                hi[k] = LEAK * hi[k] + step[k] * gi;
             }
         }
         // Overlap-save gradient constraint (first b taps only), one partition
