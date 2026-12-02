@@ -144,9 +144,6 @@ pub struct AudioProcessor {
     rest: Vec<f32>,
 }
 
-/// Mean square of a hop below which it is silence, about -70 dBFS RMS: a
-/// muted microphone.
-const SILENCE_MEAN_SQUARE: f32 = 1e-7;
 /// Silent hops the model still runs before it rests (2 s): its recurrent state
 /// has settled on silence by then, and freezes there until sound returns.
 const SILENCE_SKIP_AFTER: u32 = 200;
@@ -168,14 +165,13 @@ pub(crate) enum Step {
 /// the offline pipeline share it so their outputs stay identical.
 #[derive(Default)]
 pub(crate) struct Silence {
-    /// Consecutive input hops below [`SILENCE_MEAN_SQUARE`].
+    /// Consecutive silent input hops ([`ops::is_silent`]).
     hops: u32,
 }
 
 impl Silence {
     pub(crate) fn step(&mut self, hop: &[f32]) -> Step {
-        let energy = hop.iter().map(|v| v * v).sum::<f32>() / HOP as f32;
-        self.hops = if energy < SILENCE_MEAN_SQUARE {
+        self.hops = if ops::is_silent(hop) {
             self.hops.saturating_add(1)
         } else {
             0

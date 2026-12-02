@@ -158,6 +158,14 @@ pub fn atten_lim_from_db(db: f32) -> f32 {
     }
 }
 
+/// Whether `samples` are silence: a mean square below 1e-7, about -70 dBFS
+/// RMS, as a muted microphone gives. The engines rest their models on it.
+#[inline]
+#[must_use]
+pub fn is_silent(samples: &[f32]) -> bool {
+    samples.iter().map(|v| v * v).sum::<f32>() / (samples.len() as f32) < 1e-7
+}
+
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())

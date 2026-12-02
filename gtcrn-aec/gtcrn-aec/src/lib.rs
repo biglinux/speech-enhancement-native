@@ -21,6 +21,8 @@ use gguf::Gguf;
 /// Full offline AEC: mic + far-end reference -> echo-cancelled mic.
 /// Mirrors LocalVQE `localvqe_process_f32` file mode: prime the bulk delay,
 /// run the DAF adaptive front-end, AGC-normalize, GTCRN mask, iSTFT, un-gain.
+/// Unlike LocalVQE, the DAF neither filters nor adapts on a silent microphone
+/// block ([`ops::is_silent`]).
 pub fn run_aec(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f32>, String> {
     const MBLK: usize = 128; // DAF block
     let n = (mic.len().min(reference.len()) / MBLK) * MBLK;
@@ -71,13 +73,10 @@ pub struct Streamer {
     pow_init: bool,
     fft: stft::RealFft,
     win2: [f32; 512],
-    /// Consecutive microphone hops below [`SILENCE_MEAN_SQUARE`].
+    /// Consecutive silent microphone hops ([`ops::is_silent`]).
     silent_hops: u32,
 }
 
-/// Mean square of microphone input below which it is silence, about -70 dBFS
-/// RMS: a muted microphone.
-const SILENCE_MEAN_SQUARE: f32 = 1e-7;
 /// Silent microphone hops (2 s) after which the network rests and the output
 /// is silence: a muted microphone has no voice to keep, whatever the far end
 /// plays.
@@ -146,8 +145,7 @@ impl Streamer {
         self.buf_y.copy_within(H.., 0);
         self.buf_e[H..].copy_from_slice(&e);
         self.buf_y[H..].copy_from_slice(&yh);
-        let energy = mic.iter().map(|v| v * v).sum::<f32>() / H as f32;
-        self.silent_hops = if energy < SILENCE_MEAN_SQUARE {
+        self.silent_hops = if ops::is_silent(mic) {
             self.silent_hops.saturating_add(1)
         } else {
             0

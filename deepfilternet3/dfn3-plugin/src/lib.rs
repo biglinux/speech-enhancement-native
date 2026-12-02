@@ -38,8 +38,6 @@ pub const ERB_WIDTHS: [usize; NB_ERB] = [
 
 const LSNR_MAX: f32 = 35.0;
 const LSNR_MIN: f32 = -15.0;
-/// Mean-square level below which a hop is silence (about -70 dBFS RMS).
-const SILENCE_MEAN_SQUARE: f32 = 1e-7;
 /// Silent hops still processed before the rest are skipped (2 s), so the
 /// recurrent state settles before it freezes.
 pub const SILENCE_SKIP_MAX: u32 = 200;
@@ -374,8 +372,7 @@ impl<N: Network> Denoiser<N> {
     }
 
     fn enhance(&mut self, input: &[f32; HOP], out: &mut [f32; HOP]) {
-        let e: f32 = input.iter().map(|v| v * v).sum();
-        if e / (HOP as f32) < SILENCE_MEAN_SQUARE {
+        if ops::is_silent(input) {
             self.silence = self.silence.saturating_add(1);
         } else {
             self.silence = 0;
