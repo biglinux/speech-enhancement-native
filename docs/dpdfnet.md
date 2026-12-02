@@ -119,9 +119,10 @@ Splitting the same input into blocks of 1, 7, 64, 128, 256, 480, 512, 960, 1024
 or 8192 samples gives identical output. Attenuation 0 dB is the aligned dry
 signal, 100 dB full enhancement; changes are smoothed over up to five hops and
 every frame is still inferred. After 2 s of input below about -70 dBFS (a
-muted microphone) the model rests and the output is silence until sound
-returns; its state stays where the silence settled it, and the offline
-pipeline rests on the same hops. The first control after `activate` applies at
+muted microphone) the model runs five hops on a zero spectrum, so the quiet
+sound in its delay lines comes out on time, then rests and the output is
+silence until sound returns; its state stays where the silence settled it,
+and the offline pipeline rests on the same hops. The first control after `activate` applies at
 once, since the ports may be connected after `activate`. NaN/Inf and subnormal
 input is replaced by zero, and samples beyond ±8 are clamped. A hop whose
 result, or the state it carries to the next hop, is not finite restarts the
