@@ -43,10 +43,19 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
     let mut file = (head.len() as u64).to_le_bytes().to_vec();
     file.extend_from_slice(&head);
     file.extend_from_slice(&data);
-    let tmp = out.with_added_extension("tmp");
-    std::fs::write(&tmp, &file)
-        .and_then(|()| std::fs::rename(&tmp, out))
-        .map_err(|e| format!("{}: {e}", out.display()))
+    // Made new beside `out` for this process alone, so neither the checkpoint
+    // nor another conversion's file is overwritten or renamed away.
+    let tmp = out.with_added_extension(format!("{}.tmp", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &file))
+        .and_then(|()| std::fs::rename(&tmp, out));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(|e| format!("{}: {e}", out.display()))
 }
 
 /// The embedding head's matrices, read as int8 rows.
