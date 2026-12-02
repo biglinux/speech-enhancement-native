@@ -8,6 +8,9 @@ mod heap_calls;
 /// sleep of `STALL_MS` per run while it is set.
 const INNER_PORTS: usize = 4;
 static STALL_MS: AtomicU64 = AtomicU64::new(0);
+/// The longest and the shortest run the inner plugin was given.
+static LONGEST_RUN: AtomicUsize = AtomicUsize::new(0);
+static SHORTEST_RUN: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Whether the inner plugin last ran where [`on_worker`] said so.
 static RAN_ON_WORKER: AtomicBool = AtomicBool::new(false);
 /// The stall is every instance's: the tests that run one take turns.
@@ -29,6 +32,8 @@ unsafe extern "C" fn inner_connect(h: *mut c_void, port: c_ulong, data: *mut f32
 }
 unsafe extern "C" fn inner_run(h: *mut c_void, n: c_ulong) {
     RAN_ON_WORKER.store(on_worker(), Ordering::Relaxed);
+    LONGEST_RUN.fetch_max(n as usize, Ordering::Relaxed);
+    SHORTEST_RUN.fetch_min(n as usize, Ordering::Relaxed);
     let stall = STALL_MS.load(Ordering::Relaxed);
     if stall > 0 {
         std::thread::sleep(Duration::from_millis(stall));
@@ -113,7 +118,7 @@ static INNER: InnerDescriptor = InnerDescriptor(Descriptor {
 
 fn wrapped() -> &'static Deferred {
     static WRAPPED: OnceLock<Deferred> = OnceLock::new();
-    WRAPPED.get_or_init(|| wrap(&INNER.0, c"stand_in_deferred", 2))
+    WRAPPED.get_or_init(|| wrap(&INNER.0, c"stand_in_deferred", 2, 1))
 }
 
 /// The longest block a test plays.
@@ -137,13 +142,14 @@ struct Host {
     delayed: Vec<f32>,
     gain: f32,
     latency: f32,
-    /// Frames fed.
-    fed: usize,
 }
 
 impl Host {
     fn new(gain: f32) -> Box<Self> {
-        let w = wrapped();
+        Self::of(wrapped(), gain)
+    }
+
+    fn of(w: &'static Deferred, gain: f32) -> Box<Self> {
         // SAFETY: the descriptor `wrap` made, as a host passes it.
         let h = unsafe { instantiate(w.descriptor(), 48_000) };
         assert!(!h.is_null());
@@ -154,7 +160,6 @@ impl Host {
             delayed: vec![0.0; MAX_TEST_BLOCK],
             gain,
             latency: -1.0,
-            fed: 0,
         });
         // SAFETY: the buffers live in the box as long as the instance.
         unsafe {
@@ -178,7 +183,6 @@ impl Host {
             self.input[..piece.len()].copy_from_slice(piece);
             // SAFETY: a live instance, every port connected.
             unsafe { run(self.h, piece.len() as c_ulong) };
-            self.fed += piece.len();
             out.extend_from_slice(&self.output[..piece.len()]);
             delayed.extend_from_slice(&self.delayed[..piece.len()]);
             if let Pace::RealTime = pace {
@@ -188,14 +192,20 @@ impl Host {
         (out, delayed)
     }
 
-    /// Wait until the worker has pushed the output of every whole worker
-    /// block fed: the stand-in has one input, the outbox two channels.
+    /// Wait until the worker has taken all the input its least run allows
+    /// and pushed the output of all it took: the stand-in has one input, the
+    /// outbox two channels.
     fn drain(&self) {
         // SAFETY: a live instance.
-        let shared = unsafe { &(*self.h.cast::<Instance>()).shared };
-        let want = self.fed / WORK_BLOCK * WORK_BLOCK * 2;
+        let instance = unsafe { &*self.h.cast::<Instance>() };
+        let (shared, least) = (&instance.shared, instance.w.least);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while shared.outbox.written.load(Ordering::Acquire) < want {
+        loop {
+            let taken = shared.inbox.read.load(Ordering::Acquire);
+            let pushed = shared.outbox.written.load(Ordering::Acquire) / 2;
+            if shared.inbox.len() < least && pushed == taken {
+                break;
+            }
             assert!(Instant::now() < deadline, "the worker stopped");
             std::thread::sleep(Duration::from_micros(200));
         }
@@ -242,7 +252,7 @@ fn output_is_inner_one_slack_late() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let block = 256;
-    let slack = block + SLACK_BLOCKS * WORK_BLOCK;
+    let slack = block + 2 * WORK_BLOCK;
     let mut host = Host::new(2.0);
     let input = ramp(48_000);
     let (out, delayed) = host.play(&input, block, Pace::Drain);
@@ -280,7 +290,7 @@ fn late_worker_delays_then_catches_up() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let block = 480;
-    let slack = block + SLACK_BLOCKS * WORK_BLOCK;
+    let slack = block + 2 * WORK_BLOCK;
     let mut host = Host::new(1.0);
     let loud = vec![0.5f32; 24_000];
     host.play(&loud, block, Pace::Drain);
@@ -296,8 +306,20 @@ fn late_worker_delays_then_catches_up() {
         rest.iter().all(|&v| v == 0.5),
         "a loud frame was lost or late again"
     );
-    // Quiet: the delay goes back to the slack, then loud shows up a slack late.
+    // A pause soon after keeps the delay, so the next phrase is not cut again.
     host.play(&vec![0.0; 48_000], block, Pace::Drain);
+    let (kept, _) = host.play(&vec![0.5; 9_600], block, Pace::Drain);
+    let first = kept.iter().position(|&v| v == 0.5).expect("the loud part");
+    assert!(
+        first > slack + WORK_BLOCK,
+        "{first} frames late, slack {slack}"
+    );
+    assert!(
+        kept[first..].iter().all(|&v| v == 0.5),
+        "the next phrase was cut"
+    );
+    // A pause after `SETTLE` without a late worker takes it back to the slack.
+    host.play(&vec![0.0; SETTLE + 48_000], block, Pace::Drain);
     let (back, _) = host.play(&vec![0.5; 9_600], block, Pace::Drain);
     let first = back.iter().position(|&v| v == 0.5).expect("the loud part");
     assert!(
@@ -323,10 +345,7 @@ fn larger_block_widens_slack() {
         back[first..].iter().all(|&v| v == 0.5),
         "a gap after the onset"
     );
-    assert_eq!(
-        host.latency,
-        7.0 + (2048 + SLACK_BLOCKS * WORK_BLOCK) as f32
-    );
+    assert_eq!(host.latency, 7.0 + (2048 + 2 * WORK_BLOCK) as f32);
 }
 
 /// `activate` while the worker is inside a block of the old stream: that
@@ -364,4 +383,51 @@ fn inner_runs_on_worker() {
     host.play(&ramp(4_800), 480, Pace::Drain);
     host.drain();
     assert!(RAN_ON_WORKER.load(Ordering::Relaxed));
+}
+
+/// A worker behind takes the blocks waiting in one run, a batch at most, and
+/// loses no frame: a keeping-up worker runs one block at a time.
+#[test]
+fn behind_worker_batches_blocks() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let block = 480;
+    let mut host = Host::new(1.0);
+    host.play(&vec![0.5; 9_600], block, Pace::Drain);
+    LONGEST_RUN.store(0, Ordering::Relaxed);
+    host.play(&vec![0.5; 9_600], block, Pace::Drain);
+    assert_eq!(LONGEST_RUN.load(Ordering::Relaxed), WORK_BLOCK);
+    STALL_MS.store(200, Ordering::Relaxed);
+    host.play(&vec![0.5; 5 * block], block, Pace::RealTime);
+    STALL_MS.store(0, Ordering::Relaxed);
+    let (rest, _) = host.play(&vec![0.5; 48_000], block, Pace::Drain);
+    let longest = LONGEST_RUN.load(Ordering::Relaxed);
+    assert!(
+        (2 * WORK_BLOCK..=BATCH_BLOCKS * WORK_BLOCK).contains(&longest),
+        "longest run {longest}"
+    );
+    assert!(rest.iter().all(|&v| v == 0.5), "a frame was lost or late");
+}
+
+/// A plugin wrapped to run on at least four blocks never runs on fewer, and
+/// its output comes the larger slack late, exactly.
+#[test]
+fn least_run_sets_slack() {
+    static LONG: OnceLock<Deferred> = OnceLock::new();
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let w = LONG.get_or_init(|| wrap(&INNER.0, c"stand_in_long_deferred", 3, 4));
+    let block = 256;
+    let slack = block + 4 * WORK_BLOCK + WORK_BLOCK;
+    let mut host = Host::of(w, 2.0);
+    let input = ramp(48_000);
+    SHORTEST_RUN.store(usize::MAX, Ordering::Relaxed);
+    let (out, _) = host.play(&input, block, Pace::Drain);
+    assert!(SHORTEST_RUN.load(Ordering::Relaxed) >= 4 * WORK_BLOCK);
+    for (k, &x) in input[..input.len() - slack].iter().enumerate() {
+        assert_eq!(out[k + slack], 2.0 * x, "frame {k}");
+    }
+    assert_eq!(host.latency, 7.0 + slack as f32);
 }

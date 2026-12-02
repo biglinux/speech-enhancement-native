@@ -793,6 +793,11 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     });
 }
 
+/// Worker blocks of 10 ms in each run on the worker thread: the separator
+/// batches the frames of a run and costs a fifth less per second in runs of
+/// 40 ms than of 10, for 30 ms more delay.
+const LEAST_BLOCKS: usize = 4;
+
 /// LADSPA host entry point: the three plugins on the host's thread, then the
 /// two capture plugins as `plugin_deferred` runs them, on a worker thread
 /// behind elastic queues, their inputs' delayed copies appended.
@@ -811,7 +816,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     // and `inner` is static.
     let inner = unsafe { &*std::ptr::from_ref(inner).cast::<plugin_deferred::Descriptor>() };
     DEFERRED[index as usize - 3]
-        .get_or_init(|| plugin_deferred::wrap(inner, label, id))
+        .get_or_init(|| plugin_deferred::wrap(inner, label, id, LEAST_BLOCKS))
         .descriptor()
         .cast()
 }

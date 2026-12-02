@@ -15,19 +15,24 @@
 //! stretch) moves both at once, so for one inner latency after it the lead
 //! reaches across the change.
 //!
-//! The outputs start `slack` frames behind: the largest host block yet and
-//! [`SLACK_BLOCKS`] worker blocks. A worker late past that plays silence
-//! and the delay grows; while every processed output is quiet, frames are
-//! skipped until it is back within one worker block of the slack, and past
-//! [`MAX_DELAY`] at once. The `latency` output control, when the inner
-//! plugin has one, adds the slack.
+//! The outputs start `slack` frames behind: the largest host block yet, the
+//! least the inner plugin runs on, and one worker block for its computing. A
+//! worker late past that plays silence and the delay grows; once the worker
+//! has kept up for [`SETTLE`], frames are skipped while every processed
+//! output is quiet until it is back within one worker block of the slack,
+//! and past [`MAX_DELAY`] at once. The `latency` output control, when the
+//! inner plugin has one, adds the slack.
 //!
 //! The worker runs at real-time priority 1, above every ordinary thread,
 //! set by itself where the process may, else through RTKit, as PipeWire's
 //! own threads get theirs on an account without realtime limits. Under
 //! RTKit a real-time thread that computes 200 ms without blocking gets its
 //! whole process killed, so a worker that is behind blocks a moment every
-//! [`BLOCK_AT_LEAST`].
+//! [`BLOCK_AT_LEAST`], and before each batch.
+//!
+//! A worker that keeps up runs the inner plugin on its least run; one behind
+//! takes every whole [`WORK_BLOCK`] waiting, up to [`BATCH_BLOCKS`], in one
+//! run, which costs a model that batches its frames less per second.
 
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
@@ -42,11 +47,17 @@ const PORT_AUDIO: c_int = 0x8;
 
 /// Frames the worker hands the inner plugin at once: 10 ms.
 pub const WORK_BLOCK: usize = 480;
-/// Worker blocks of slack beyond one host block.
-pub const SLACK_BLOCKS: usize = 2;
+/// The most worker blocks one inner run takes when that many wait, 80 ms: a
+/// model that batches its frames (VoxLock) costs a quarter less per second
+/// in one run of 80 ms than in eight of 10, so a worker behind catches up.
+pub const BATCH_BLOCKS: usize = 8;
 /// Past this many frames of delay beyond the slack the output skips ahead
 /// even through sound: 200 ms.
 pub const MAX_DELAY: usize = 9_600;
+/// Frames without a late worker before quiet stretches take the delay back
+/// down: 5 s, so a load that keeps returning keeps the delay it needs instead
+/// of breaking the voice up again at each phrase.
+pub const SETTLE: usize = 240_000;
 /// Mean square of a quiet stretch, -60 dBFS.
 const QUIET: f32 = 1e-6;
 /// Samples each queue holds, all channels together.
@@ -103,6 +114,8 @@ pub struct Deferred {
     control_out: Vec<usize>,
     /// The inner `latency` output, by its index among `control_out`.
     latency: Option<usize>,
+    /// The fewest frames one inner run takes, whole worker blocks.
+    least: usize,
     _name: CString,
     _strings: Vec<CString>,
     _names: Vec<*const c_char>,
@@ -125,11 +138,18 @@ impl Deferred {
 
 /// `inner`, published as `label` with `unique_id`, its name marked as run on a
 /// worker thread, and the delayed copy of each audio input appended to its
-/// ports.
+/// ports. Each inner run takes at least `least_blocks` worker blocks, 1 to
+/// [`BATCH_BLOCKS`]: more for a model that costs less per second in longer
+/// runs, at that much more delay.
 ///
 /// # Panics
 /// When a name holds a NUL byte, which no LADSPA name can.
-pub fn wrap(inner: &'static Descriptor, label: &'static CStr, unique_id: c_ulong) -> Deferred {
+pub fn wrap(
+    inner: &'static Descriptor,
+    label: &'static CStr,
+    unique_id: c_ulong,
+    least_blocks: usize,
+) -> Deferred {
     let count = usize::try_from(inner.port_count).unwrap_or(0);
     let (mut audio_in, mut audio_out, mut control_in, mut control_out) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -208,6 +228,7 @@ pub fn wrap(inner: &'static Descriptor, label: &'static CStr, unique_id: c_ulong
         control_in,
         control_out,
         latency,
+        least: least_blocks.clamp(1, BATCH_BLOCKS) * WORK_BLOCK,
         _name: name,
         _strings: strings,
         _names: names,
@@ -318,6 +339,8 @@ struct Instance {
     synced: bool,
     slack: usize,
     lead_in: usize,
+    /// Frames played since the worker was last late.
+    steady: usize,
     started: bool,
     frames_in: Vec<f32>,
     frames_out: Vec<f32>,
@@ -369,12 +392,12 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         audio_in: w
             .audio_in
             .iter()
-            .map(|_| vec![0.0; WORK_BLOCK].into())
+            .map(|_| vec![0.0; BATCH_BLOCKS * WORK_BLOCK].into())
             .collect(),
         audio_out: w
             .audio_out
             .iter()
-            .map(|_| vec![0.0; WORK_BLOCK].into())
+            .map(|_| vec![0.0; BATCH_BLOCKS * WORK_BLOCK].into())
             .collect(),
         control_in: vec![0.0; w.control_in.len()].into(),
         control_out: vec![0.0; w.control_out.len()].into(),
@@ -437,6 +460,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         synced: false,
         slack: 0,
         lead_in: 0,
+        steady: 0,
         started: false,
         frames_in: vec![0.0; MAX_BLOCK * w.audio_in.len().max(1)],
         frames_out: vec![0.0; MAX_BLOCK * channels_out.max(1)],
@@ -494,7 +518,7 @@ impl Instance {
         let s = &*self.shared;
         // The outbox must hold a whole host block of output before the worker
         // can have seen its input, so a larger block widens the slack at once.
-        let slack = n + SLACK_BLOCKS * WORK_BLOCK;
+        let slack = n + w.least + WORK_BLOCK;
         if !self.started {
             self.slack = slack;
             self.lead_in = slack;
@@ -524,7 +548,7 @@ impl Instance {
         }
         // A full inbox means a worker seconds behind: what does not fit is lost.
         s.inbox.push(&self.frames_in[..n * channels_in]);
-        if s.inbox.len() >= WORK_BLOCK * channels_in {
+        if s.inbox.len() >= w.least * channels_in {
             s.wake();
         }
 
@@ -547,6 +571,11 @@ impl Instance {
             .peek(&mut out[silent * channels_out..(silent + got) * channels_out]);
         s.outbox.skip(got * channels_out);
         out[(silent + got) * channels_out..].fill(0.0);
+        self.steady = if silent + got < n {
+            0
+        } else {
+            self.steady.saturating_add(n)
+        };
         let inner_ports = w.inner.port_count as usize;
         let ports = w
             .audio_out
@@ -587,7 +616,7 @@ impl Instance {
         let over = behind.saturating_sub(self.slack + WORK_BLOCK);
         if over > MAX_DELAY {
             s.outbox.skip((over - MAX_DELAY / 2) * channels_out);
-        } else if over > 0 && quiet {
+        } else if over > 0 && quiet && self.steady > SETTLE {
             let k = over.min(256).min(s.outbox.len() / channels_out);
             let next = &mut self.frames_out[..k * channels_out];
             if s.outbox.peek(next) && mean_square_of(next, channels_out, processed) < QUIET {
@@ -616,8 +645,8 @@ fn work(s: &Shared, mut worker: Worker) {
     let channels_in = w.audio_in.len();
     let processed = w.audio_out.len();
     let channels_out = processed + channels_in;
-    let mut frames_in = vec![0.0f32; WORK_BLOCK * channels_in];
-    let mut frames_out = vec![0.0f32; WORK_BLOCK * channels_out];
+    let mut frames_in = vec![0.0f32; BATCH_BLOCKS * WORK_BLOCK * channels_in];
+    let mut frames_out = vec![0.0f32; BATCH_BLOCKS * WORK_BLOCK * channels_out];
     let mut generation = u32::MAX;
     let mut active = false;
     let mut busy_since = Instant::now();
@@ -651,7 +680,7 @@ fn work(s: &Shared, mut worker: Worker) {
         if waiting > MAX_DELAY {
             s.inbox.skip((waiting - MAX_DELAY / 2) * channels_in);
         }
-        if s.inbox.len() < WORK_BLOCK * channels_in {
+        if s.inbox.len() < w.least * channels_in {
             // A wake-up token left by an earlier `unpark` returns at once
             // without blocking, which RTKit's limit does not count as a rest.
             let parked = Instant::now();
@@ -661,11 +690,17 @@ fn work(s: &Shared, mut worker: Worker) {
             }
             continue;
         }
-        if busy_since.elapsed() > BLOCK_AT_LEAST {
+        // Whole worker blocks, all that wait up to a batch.
+        let n = (s.inbox.len() / (WORK_BLOCK * channels_in.max(1))).min(BATCH_BLOCKS) * WORK_BLOCK;
+        // A batch runs longer than a block: it starts after a rest, so its run
+        // alone is all the computing between two.
+        if n > w.least || busy_since.elapsed() > BLOCK_AT_LEAST {
             std::thread::sleep(Duration::from_micros(500));
             busy_since = Instant::now();
         }
-        s.inbox.peek(&mut frames_in);
+        let frames_in = &mut frames_in[..n * channels_in];
+        let frames_out = &mut frames_out[..n * channels_out];
+        s.inbox.peek(frames_in);
         // An `activate` since the loop's top: these may be the new stream's
         // first frames, which the reset keeps.
         if s.generation.load(Ordering::Acquire) != generation {
@@ -673,7 +708,7 @@ fn work(s: &Shared, mut worker: Worker) {
         }
         s.inbox.skip(frames_in.len());
         for (c, buffer) in worker.audio_in.iter_mut().enumerate() {
-            for (k, v) in buffer.iter_mut().enumerate() {
+            for (k, v) in buffer[..n].iter_mut().enumerate() {
                 *v = frames_in[k * channels_in + c];
             }
         }
@@ -689,13 +724,13 @@ fn work(s: &Shared, mut worker: Worker) {
             // lives in `worker`.
             unsafe { inner_connect(worker.handle, port as c_ulong, p) };
         }
-        // SAFETY: every port is connected to a buffer of `WORK_BLOCK` samples
-        // or a value `worker` owns.
-        unsafe { inner_run(worker.handle, WORK_BLOCK as c_ulong) };
+        // SAFETY: every port is connected to a buffer of `BATCH_BLOCKS *
+        // WORK_BLOCK` samples or a value `worker` owns, and `n` is no more.
+        unsafe { inner_run(worker.handle, n as c_ulong) };
         for (slot, &value) in s.control_out.iter().zip(worker.control_out.iter()) {
             slot.store(value.to_bits(), Ordering::Relaxed);
         }
-        for k in 0..WORK_BLOCK {
+        for k in 0..n {
             for (c, buffer) in worker.audio_out.iter().enumerate() {
                 frames_out[k * channels_out + c] = buffer[k];
             }
@@ -709,7 +744,7 @@ fn work(s: &Shared, mut worker: Worker) {
             continue;
         }
         // A full outbox means an audio thread that stopped reading.
-        s.outbox.push(&frames_out);
+        s.outbox.push(frames_out);
     }
     if active && let Some(deactivate) = w.inner.deactivate {
         // SAFETY: as above; the instance is cleaned up after this thread ends.

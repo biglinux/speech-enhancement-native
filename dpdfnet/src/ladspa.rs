@@ -368,7 +368,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
             let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
             DEFERRED
                 .get_or_init(|| {
-                    plugin_deferred::wrap(inner, c"dpdfnet_native_48hr_deferred", 0xE256)
+                    plugin_deferred::wrap(inner, c"dpdfnet_native_48hr_deferred", 0xE256, 1)
                 })
                 .descriptor()
                 .cast()
