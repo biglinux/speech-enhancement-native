@@ -8,6 +8,7 @@ description = "Native Silero VAD and the voice gate the denoiser plugins apply a
 publish.workspace = true
 
 [dependencies]
+realfft = "3.5"
 ops = { path = "../ops" }
 firered-vad = { path = "../firered-vad" }
 

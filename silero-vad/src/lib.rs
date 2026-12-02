@@ -9,7 +9,9 @@
 //! detector is the wrong place to take quantization risk. `vdot_f32` differs across SIMD
 //! tiers in the last bits, which can only move a decision that sits exactly on a threshold.
 
-use std::sync::OnceLock;
+use realfft::num_complex::Complex;
+use realfft::{RealFftPlanner, RealToComplex};
+use std::sync::{Arc, OnceLock};
 
 use firered_vad::StreamVad;
 use ops::resample::{Down3, LPF_DELAY};
@@ -46,7 +48,9 @@ const _: () = assert!(
 
 /// The weights, in the order `tools/export_weights.py` writes them.
 struct Weights {
-    stft: Vec<f32>, // [258][256]
+    /// The window the model's STFT basis applies to each frame.
+    window: Vec<f32>,
+    fft: Arc<dyn RealToComplex<f32>>,
     conv: [(Vec<f32>, Vec<f32>); 4],
     w_ih: Vec<f32>, // [512][128]
     w_hh: Vec<f32>, // [512][128]
@@ -64,7 +68,10 @@ fn weights() -> &'static Weights {
             .iter()
             .map(|b| f32::from_le_bytes(*b));
         let mut take = |n: usize| -> Vec<f32> { all.by_ref().take(n).collect() };
-        let stft = take(258 * WINDOW);
+        // The STFT basis is the window times a DFT, rows 0..129 real and
+        // 129..258 imaginary, so bin 0's real row is the window and an FFT of the
+        // windowed frame gives the same spectrum.
+        let window = take(258 * WINDOW)[..WINDOW].to_vec();
         let conv = [
             (take(128 * BINS * 3), take(128)),
             (take(64 * 128 * 3), take(64)),
@@ -82,7 +89,8 @@ fn weights() -> &'static Weights {
         let head = take(HIDDEN);
         let head_bias = take(1)[0];
         Weights {
-            stft,
+            window,
+            fft: RealFftPlanner::new().plan_fft_forward(WINDOW),
             conv,
             w_ih,
             w_hh,
@@ -97,6 +105,10 @@ fn weights() -> &'static Weights {
 pub struct Silero {
     w: &'static Weights,
     x: [f32; PADDED],
+    /// One windowed frame, which the FFT overwrites.
+    frame: [f32; WINDOW],
+    spectrum: [Complex<f32>; BINS],
+    fft_scratch: Vec<Complex<f32>>,
     spec: [f32; BINS * FRAMES], // [bin][frame]
     a: [f32; 128 * FRAMES],
     b: [f32; 128 * FRAMES],
@@ -115,9 +127,13 @@ impl Default for Silero {
 impl Silero {
     #[must_use]
     pub fn new() -> Self {
+        let w = weights();
         Self {
-            w: weights(),
+            w,
             x: [0.0; PADDED],
+            frame: [0.0; WINDOW],
+            spectrum: [Complex::default(); BINS],
+            fft_scratch: w.fft.make_scratch_vec(),
             spec: [0.0; BINS * FRAMES],
             a: [0.0; 128 * FRAMES],
             b: [0.0; 128 * FRAMES],
@@ -144,16 +160,18 @@ impl Silero {
             self.x[end + j] = self.x[end - 2 - j];
         }
 
-        // The STFT as a convolution: rows 0..129 real, 129..258 imaginary.
+        // The STFT magnitude of each frame.
         for f in 0..FRAMES {
-            let frame = &self.x[f * STRIDE..f * STRIDE + WINDOW];
-            for bin in 0..BINS {
-                let re = vdot_f32(&self.w.stft[bin * WINDOW..(bin + 1) * WINDOW], frame);
-                let im = vdot_f32(
-                    &self.w.stft[(bin + BINS) * WINDOW..(bin + BINS + 1) * WINDOW],
-                    frame,
-                );
-                self.spec[bin * FRAMES + f] = (re * re + im * im).sqrt();
+            let samples = &self.x[f * STRIDE..f * STRIDE + WINDOW];
+            for ((y, &x), &w) in self.frame.iter_mut().zip(samples).zip(&self.w.window) {
+                *y = x * w;
+            }
+            self.w
+                .fft
+                .process_with_scratch(&mut self.frame, &mut self.spectrum, &mut self.fft_scratch)
+                .expect("the buffers have the plan's lengths");
+            for (bin, c) in self.spectrum.iter().enumerate() {
+                self.spec[bin * FRAMES + f] = (c.re * c.re + c.im * c.im).sqrt();
             }
         }
 
