@@ -115,7 +115,11 @@ The `voxlock` crate reads `model.safetensors`, checking each tensor's name,
 dtype and shape, and quantizes the separator as it loads; it refuses CPUs
 without AVX2 and FMA. `Model::enroll` takes at least 3 s of the speaker (a
 longer sample gives its loudest 3 s within the first 30 s) and computes the
-voice's spectrum, keys and values once. `Separator::frames` runs up to
+voice's spectrum, keys and values once. Its speaker encoder and fusion
+weights, about 21 MB in f32, are read again from the open model file at each
+enrollment and released after it, so a model holds only the separator while it
+runs; `Model::load_with_embeddings` keeps them for `Model::embed`.
+`Separator::frames` runs up to
 `MAX_FRAMES` (6) consecutive 512-sample frames for live audio, and `isolate` a
 whole call with the reflected centre padding, overlap-add and gain of the Python
 package. `voxlock-isolate` wraps `isolate` for raw f32 16 kHz mono; `--threads`

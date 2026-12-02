@@ -61,10 +61,19 @@ pub(crate) struct Fft {
 
 pub struct Model {
     sep: separator::Weights,
-    enroll: enroll::Weights,
+    enroll: Enrollment,
     fft: Fft,
     /// Periodic Hann window of the STFT and the inverse STFT.
     hann: Vec<f32>,
+}
+
+/// The voice enrollment's weights, about 21 MB the separator never reads.
+enum Enrollment {
+    /// Kept for [`Model::embed`], which runs them on every call.
+    Resident(Box<enroll::Weights>),
+    /// Read at each enrollment from the file the model loaded, open still: a
+    /// model replaced on disk enrolls from the same file as its separator.
+    OnDemand(tensors::Tensors),
 }
 
 impl Model {
@@ -80,17 +89,27 @@ impl Model {
     }
 
     fn read(path: &Path, head: bool) -> Result<Self, String> {
-        Self::from_tensors(&tensors::Tensors::read(path)?, head)
+        Self::from_tensors(tensors::Tensors::read(path)?, head)
     }
 
     /// Where every `Model` is built, so that one existing proves the CPU runs the
     /// separator's kernels.
-    fn from_tensors(t: &tensors::Tensors, head: bool) -> Result<Self, String> {
+    fn from_tensors(t: tensors::Tensors, head: bool) -> Result<Self, String> {
         cpu_support()?;
+        let sep = separator::Weights::load(&t)?;
+        // Loaded once either way, so a file that cannot enroll is refused here.
+        let weights = enroll::Weights::load(&t, head)?;
+        let enroll = if head {
+            Enrollment::Resident(Box::new(weights))
+        } else {
+            drop(weights);
+            release_freed();
+            Enrollment::OnDemand(t)
+        };
         let mut planner = RealFftPlanner::new();
         Ok(Self {
-            sep: separator::Weights::load(t)?,
-            enroll: enroll::Weights::load(t, head)?,
+            sep,
+            enroll,
             fft: Fft {
                 forward: planner.plan_fft_forward(N_FFT),
                 inverse: planner.plan_fft_inverse(N_FFT),
@@ -118,15 +137,36 @@ impl Model {
         } else {
             &loud_sample(sample, 30)[..VOICE_LEN]
         };
-        Voice::enroll(&self.enroll, &self.fft, &self.hann, sample)
+        match &self.enroll {
+            Enrollment::Resident(w) => Voice::enroll(w, &self.fft, &self.hann, sample),
+            Enrollment::OnDemand(t) => {
+                let w = enroll::Weights::load(t, false)?;
+                let voice = Voice::enroll(&w, &self.fft, &self.hann, sample);
+                drop(w);
+                release_freed();
+                voice
+            }
+        }
     }
 
     /// The speaker embedding of `audio`, 16 kHz mono of at least [`MIN_EMBED`]
     /// samples, unit length: two voices' cosine similarity is the dot product.
     /// Needs a model from [`Model::load_with_embeddings`].
     pub fn embed(&self, audio: &[f32]) -> Result<[f32; EMBEDDING], String> {
-        enroll::embed(&self.enroll, &self.fft, audio)
+        match &self.enroll {
+            Enrollment::Resident(w) => enroll::embed(w, &self.fft, audio),
+            Enrollment::OnDemand(_) => {
+                Err("the model was loaded without the speaker embedding head".into())
+            }
+        }
     }
+}
+
+/// Returns freed heap to the system: glibc keeps the pages of the enrollment
+/// weights mapped after they are dropped, and the plugin would hold them for good.
+fn release_freed() {
+    // SAFETY: malloc_trim only releases free memory and is thread-safe.
+    unsafe { libc::malloc_trim(0) };
 }
 
 /// The separator is compiled for AVX2 and FMA and has no other path.
@@ -266,12 +306,12 @@ mod tests {
 
     /// A model of deterministic weights the shape of the release checkpoint's.
     pub fn synthetic_model() -> Model {
-        Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
+        Model::from_tensors(tensors::Tensors::synthetic(), false).unwrap()
     }
 
     /// As [`synthetic_model`], with the embedding head.
     pub fn synthetic_embedder() -> Model {
-        Model::from_tensors(&tensors::Tensors::synthetic(), true).unwrap()
+        Model::from_tensors(tensors::Tensors::synthetic(), true).unwrap()
     }
 
     /// Whether the calling test must return at once, this CPU being unable to run
@@ -407,7 +447,7 @@ mod tests {
     // A model is built exactly where the CPU can run it, whichever CPU this is.
     #[test]
     fn model_needs_its_cpu() {
-        let built = Model::from_tensors(&tensors::Tensors::synthetic(), false);
+        let built = Model::from_tensors(tensors::Tensors::synthetic(), false);
         assert_eq!(built.is_ok(), cpu_support().is_ok());
     }
 
