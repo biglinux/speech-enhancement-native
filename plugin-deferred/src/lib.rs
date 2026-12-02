@@ -132,7 +132,8 @@ unsafe impl Sync for Deferred {}
 impl Deferred {
     /// The descriptor to hand the host, for as long as `self` lives.
     pub fn descriptor(&self) -> *const Descriptor {
-        &raw const self.desc
+        // From the whole struct, so `deferred_of` may read past the descriptor.
+        std::ptr::from_ref(self).cast::<Descriptor>()
     }
 }
 
@@ -340,6 +341,8 @@ struct Shared {
     /// Samples the outbox had taken when the worker started `out_generation`:
     /// those before belong to an older stream.
     out_reset_at: AtomicUsize,
+    /// Whether the host connects each audio input.
+    audio_in_connected: Vec<AtomicBool>,
     /// The host's input controls, NaN while unconnected.
     control_in: Vec<AtomicU32>,
     control_out: Vec<AtomicU32>,
@@ -362,7 +365,7 @@ struct Instance {
     host: Vec<*mut f32>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
-    inner_handle: usize,
+    inner_handle: *mut c_void,
     /// The generation the last `activate` started.
     generation: u32,
     /// Whether the outbox was cut to `generation`'s first sample.
@@ -406,9 +409,9 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     let Some(w) = (unsafe { deferred_of(desc) }) else {
         return std::ptr::null_mut();
     };
-    // The worker runs the inner plugin: one without `run` is refused here,
-    // not left to a worker that could only stop.
-    let (Some(inner_instantiate), Some(inner_connect), Some(_)) =
+    // The worker connects and runs the inner plugin: one without either is
+    // refused here, not left to a worker that could only stop.
+    let (Some(inner_instantiate), Some(_), Some(_)) =
         (w.inner.instantiate, w.inner.connect_port, w.inner.run)
     else {
         return std::ptr::null_mut();
@@ -418,7 +421,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     if handle.is_null() {
         return std::ptr::null_mut();
     }
-    let mut worker = Worker {
+    let worker = Worker {
         w,
         handle,
         audio_in: w
@@ -434,20 +437,6 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         control_in: vec![0.0; w.control_in.len()].into(),
         control_out: vec![0.0; w.control_out.len()].into(),
     };
-    // SAFETY: every buffer is owned by `worker` and keeps its address while
-    // the worker runs the inner instance. They drop before the inner
-    // `cleanup`, and no plugin this crate wraps reads a port there.
-    unsafe {
-        for (buffer, &port) in worker.audio_in.iter_mut().zip(&w.audio_in) {
-            inner_connect(handle, port as c_ulong, buffer.as_mut_ptr());
-        }
-        for (buffer, &port) in worker.audio_out.iter_mut().zip(&w.audio_out) {
-            inner_connect(handle, port as c_ulong, buffer.as_mut_ptr());
-        }
-        for (k, &port) in w.control_out.iter().enumerate() {
-            inner_connect(handle, port as c_ulong, &raw mut worker.control_out[k]);
-        }
-    }
     let shared = Arc::new(Shared {
         inbox: Ring::new(),
         outbox: Ring::new(),
@@ -457,6 +446,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         out_generation: AtomicU32::new(u32::MAX),
         out_reset_at: AtomicUsize::new(0),
         host_block: AtomicUsize::new(0),
+        audio_in_connected: w.audio_in.iter().map(|_| AtomicBool::new(true)).collect(),
         control_in: w
             .control_in
             .iter()
@@ -488,7 +478,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         host: vec![std::ptr::null_mut(); w.desc.port_count as usize],
         shared,
         worker: Some(thread),
-        inner_handle: handle as usize,
+        inner_handle: handle,
         generation: 0,
         synced: false,
         slack: 0,
@@ -572,13 +562,15 @@ impl Instance {
         let channels_in = w.audio_in.len();
         for (c, &port) in w.audio_in.iter().enumerate() {
             let p = self.host[port];
+            s.audio_in_connected[c].store(!p.is_null(), Ordering::Relaxed);
             for k in 0..n {
+                // An unconnected input reads silence. The delayed copy goes
+                // out as the inner plugin hears it, through the shared policy.
                 self.frames_in[k * channels_in + c] = if p.is_null() {
-                    // An unconnected input reads silence.
                     0.0
                 } else {
                     // SAFETY: the caller's contract.
-                    unsafe { p.add(start + k).read() }
+                    plugin_guard::input_sample(unsafe { p.add(start + k).read() })
                 };
             }
         }
@@ -694,6 +686,24 @@ fn work(s: &Shared, mut worker: Worker) {
     let (Some(inner_run), Some(inner_connect)) = (w.inner.run, w.inner.connect_port) else {
         return;
     };
+    // Connected on the thread that owns the buffers now: a pointer taken
+    // before `worker` moved here would not survive the move. The audio inputs
+    // are connected before each run, after they are filled.
+    // SAFETY: every buffer is owned by `worker` and keeps its address while
+    // the worker runs the inner instance. They drop before the inner
+    // `cleanup`, and no plugin this crate wraps reads a port there.
+    unsafe {
+        for (buffer, &port) in worker.audio_out.iter_mut().zip(&w.audio_out) {
+            inner_connect(worker.handle, port as c_ulong, buffer.as_mut_ptr());
+        }
+        for (k, &port) in w.control_out.iter().enumerate() {
+            inner_connect(
+                worker.handle,
+                port as c_ulong,
+                &raw mut worker.control_out[k],
+            );
+        }
+    }
     while !s.stop.load(Ordering::Acquire) {
         let now = s.generation.load(Ordering::Acquire);
         if now != generation {
@@ -719,6 +729,11 @@ fn work(s: &Shared, mut worker: Worker) {
         // stays bounded.
         let mut waiting = s.inbox.len() / channels_in.max(1);
         if waiting > MAX_DELAY {
+            // An `activate` since the loop's top: the new stream's frames may
+            // be among the oldest here, and its reset decides what goes.
+            if s.generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
             s.inbox.skip((waiting - MAX_DELAY / 2) * channels_in);
             waiting = MAX_DELAY / 2;
         }
@@ -752,10 +767,20 @@ fn work(s: &Shared, mut worker: Worker) {
             continue;
         }
         s.inbox.skip(frames_in.len());
-        for (c, buffer) in worker.audio_in.iter_mut().enumerate() {
+        for (c, (buffer, &port)) in worker.audio_in.iter_mut().zip(&w.audio_in).enumerate() {
             for (k, v) in buffer[..n].iter_mut().enumerate() {
                 *v = frames_in[k * channels_in + c];
             }
+            // Connected after the fill, which a pointer taken before would not
+            // survive, and left unconnected where the host's port is.
+            let p = if s.audio_in_connected[c].load(Ordering::Relaxed) {
+                buffer.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            // SAFETY: the inner instance is this thread's alone, and the
+            // buffer lives in `worker`.
+            unsafe { inner_connect(worker.handle, port as c_ulong, p) };
         }
         for (k, (slot, &port)) in s.control_in.iter().zip(&w.control_in).enumerate() {
             let value = f32::from_bits(slot.load(Ordering::Relaxed));
@@ -814,7 +839,7 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     }
     if let Some(inner_cleanup) = instance.w.inner.cleanup {
         // SAFETY: the worker that used the inner instance has ended.
-        unsafe { inner_cleanup(instance.inner_handle as *mut c_void) };
+        unsafe { inner_cleanup(instance.inner_handle) };
     }
 }
 
@@ -822,6 +847,10 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 /// by itself where the process may, else through RTKit. Without either it
 /// stays an ordinary thread.
 fn realtime_self() {
+    // Miri runs no scheduler calls; the tests then check the queues alone.
+    if cfg!(miri) {
+        return;
+    }
     let param = libc::sched_param { sched_priority: 1 };
     // SAFETY: plain values for the calling thread.
     let own = unsafe {

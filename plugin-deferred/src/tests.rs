@@ -172,16 +172,23 @@ impl Host {
             gain,
             latency: -1.0,
         });
+        host.connect_ports();
+        // SAFETY: a live instance, every port connected.
+        unsafe { activate(h) };
+        host
+    }
+
+    /// Connects every port, as a host does before a run: a pointer taken
+    /// before a write through `&mut self` would not survive it.
+    fn connect_ports(&mut self) {
         // SAFETY: the buffers live in the box as long as the instance.
         unsafe {
-            connect(h, 0, host.input.as_mut_ptr());
-            connect(h, 1, host.output.as_mut_ptr());
-            connect(h, 2, &raw mut host.gain);
-            connect(h, 3, &raw mut host.latency);
-            connect(h, 4, host.delayed.as_mut_ptr());
-            activate(h);
+            connect(self.h, 0, self.input.as_mut_ptr());
+            connect(self.h, 1, self.output.as_mut_ptr());
+            connect(self.h, 2, &raw mut self.gain);
+            connect(self.h, 3, &raw mut self.latency);
+            connect(self.h, 4, self.delayed.as_mut_ptr());
         }
-        host
     }
 
     /// Run `input` in blocks of `block` frames, paced by `pace`.
@@ -192,6 +199,7 @@ impl Host {
                 self.drain();
             }
             self.input[..piece.len()].copy_from_slice(piece);
+            self.connect_ports();
             // SAFETY: a live instance, every port connected.
             unsafe { run(self.h, piece.len() as c_ulong) };
             out.extend_from_slice(&self.output[..piece.len()]);
