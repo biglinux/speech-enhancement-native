@@ -19,6 +19,7 @@ import struct
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 
@@ -96,6 +97,14 @@ class Numerics:
     `per_layer` maps layer-name patterns to another mode. `exp`: "exact" or
     "poly". `kv`: "f32", "f16" or "i16" for enroll_n, k and v. Patterns are
     shell globs over names such as `block3.band_comm.hh` or `masker.5.12`."""
+
+    #: The values each mode may take.
+    OPTIONS: ClassVar[dict[str, tuple[str, ...]]] = {
+        "weights": ("f32", "w8"),
+        "activations": ("f32", "a16", "a8"),
+        "exp": ("exact", "poly"),
+        "kv": ("f32", "f16", "i16"),
+    }
 
     weights: str = "f32"
     float_weights: list[str] = field(default_factory=list)
