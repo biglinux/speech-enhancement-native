@@ -244,7 +244,8 @@ static RAW_DESC: Descriptor = descriptor(
     c"VoxLock native speaker isolation, gated on the raw microphone",
     PORT_COUNT,
 );
-/// The first speaker it hears in the audio, a recording or a film, kept for the
+/// The loudest voice of the first speech it hears in the audio, a recording or a
+/// film (see `Enrollment`), kept for the
 /// rest of the process and never saved.
 static MEDIA_DESC: Descriptor = descriptor(
     0x00B6_564E,
@@ -337,6 +338,10 @@ impl Instance {
                 .collect(),
             keep,
         });
+        // The separator first: a spawn that fails there leaves no enrollment
+        // worker parked with nothing to stop it.
+        let stream =
+            threads.map_or_else(|| Stream::new(&model), |n| Stream::with_threads(&model, n));
         let mut worker = None;
         match voice {
             Some(v) => {
@@ -357,8 +362,7 @@ impl Instance {
         };
         let low_max = SLICE / 3 + 1;
         Self {
-            stream: threads
-                .map_or_else(|| Stream::new(&model), |n| Stream::with_threads(&model, n)),
+            stream,
             model,
             enrollment,
             worker,
@@ -1133,7 +1137,7 @@ mod tests {
                 }
                 activate(h);
                 assert_eq!(heap_calls_running(h, &mut speech(4)), 0);
-                let enrollment = &h.cast::<Instance>().as_ref().unwrap().enrollment;
+                let enrollment = Arc::clone(&super::instance(h).unwrap().plugin().enrollment);
                 while enrollment.voice.get().is_none() {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -1314,7 +1318,7 @@ mod tests {
             connect(h, 1, buf.as_mut_ptr());
             activate(h);
             run(h, buf.len() as c_ulong);
-            let enrollment = &h.cast::<Instance>().as_ref().unwrap().enrollment;
+            let enrollment = Arc::clone(&super::instance(h).unwrap().plugin().enrollment);
             while enrollment.state.load(Ordering::Acquire) != DONE {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -1344,7 +1348,6 @@ mod tests {
             unsafe {
                 connect(h, GATE_PORT as c_ulong, &raw mut gate);
                 activate(h);
-                let stream = &h.cast::<Instance>().as_ref().unwrap().stream;
                 let mut at = 0;
                 for (len, separating, part) in [
                     (talk, true, "speech"),
@@ -1355,6 +1358,7 @@ mod tests {
                     connect(h, 0, piece);
                     connect(h, 1, piece);
                     run(h, len as c_ulong);
+                    let stream = &super::instance(h).unwrap().plugin().stream;
                     assert_eq!(stream.separating(), separating, "gate {gate}, {part}");
                     at += len;
                 }

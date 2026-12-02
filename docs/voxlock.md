@@ -203,9 +203,9 @@ more.
 
 | Label | Inputs | Voice |
 |---|---|---|
-| `voxlock_native` | `Input` | the saved one, else the first speaker heard, saved |
+| `voxlock_native` | `Input` | the saved one, else the loudest of the first speech heard, saved |
 | `voxlock_native_raw` | `Input`, `Raw` | as `voxlock_native`, with the voice gate on `Raw` below |
-| `voxlock_native_media` | `Input` | the first speaker heard, kept in the process and never saved |
+| `voxlock_native_media` | `Input` | the loudest of the first speech heard, kept in the process and never saved |
 
 Build it with `cargo build --release -p voxlock`: unwinding, the release
 default here, lets it catch a panic at the C ABI (`plugin-guard`), as every
@@ -287,13 +287,15 @@ the speaker, raw f32 little-endian 16 kHz mono, the format `voxlock-isolate
 --voice` reads. A voice file that exists but does not enroll fails
 `instantiate`. Without the default file, the plugin enrolls the first 6 s of
 speech it hears, the chunks Silero VAD scores at 0.5 or more; a worker thread
-keeps the loudest 3 s, enrolls them and saves them as the default file, readable
-by its owner only, unless another instance saved one first, and run() only hands it the samples. The next stream starts
-with that voice; deleting the file makes the plugin learn the voice again.
-`voxlock_native_media` reads and writes no voice file: it learns the first
-speaker of the audio in the same way and keeps that voice for the instances the
-process makes later, as mpv does on each seek. Over a noisy call it learned the
-voice after 30–35 s; until then the audio passes through.
+keeps the loudest 3 s, enrolls them and saves them as the default file,
+readable by its owner only, unless another instance saved one first, and run()
+only hands it the samples. Where several people speak in those 6 s, the
+loudest 3 s may be another's than the first speaker's, or hold more than one
+voice. The next stream starts with that voice; deleting the file makes the
+plugin learn the voice again. `voxlock_native_media` reads and writes no voice
+file: it learns a voice from the audio in the same way and keeps it for the
+instances the process makes later, as mpv does on each seek. Over a noisy call
+it learned the voice after 30–35 s; until then the audio passes through.
 
 ```text
 filter.graph = {
