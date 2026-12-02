@@ -91,9 +91,10 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
   drives the high band's gain, fully off at 0.15 or below and fully on at 0.45
   or above, smoothed over about 10 ms. Strong suppression means far-end echo
   dominates, so the high band is muted; near-end speech and double talk keep
-  the low band and therefore the high band. The high-band filter adapts only
-  while that ratio is below 0.5; each 256-sample block reads it from the
-  newest hop whose input the block has entirely seen.
+  the low band and therefore the high band. A hop where the network rests
+  counts as ratio 1: its silence measures no echo. The high-band filter
+  adapts only while that ratio is below 0.5; each 256-sample block reads it
+  from the newest hop whose input the block has entirely seen.
 - Pause: `activate` and `deactivate` do nothing. `module-echo-cancel` calls
   them from the main thread while the data thread may be running, so they
   cannot reset the engine; after a pause it continues from its buffered and

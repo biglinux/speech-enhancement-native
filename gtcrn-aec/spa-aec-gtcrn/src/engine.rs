@@ -260,7 +260,7 @@ impl Engine {
             } else {
                 oe
             };
-            let g = if me > 1e-9 {
+            let g = if !self.streamer.resting() && me > 1e-9 {
                 (oe / me).sqrt().clamp(0.0, 50.0) as f32
             } else {
                 1.0
@@ -526,6 +526,28 @@ mod split_band_tests {
         assert!(
             oi > 0.5 * mi,
             "12 kHz tone lost: out RMS {oi:.4} vs in {mi:.4}"
+        );
+    }
+
+    /// A low band quiet enough to rest the network says nothing about echo,
+    /// so the high band above it passes undiminished.
+    #[test]
+    fn high_band_survives_a_resting_network() {
+        let n = 4 * 48_000;
+        // The tone leaks into the 16 kHz band about 62 dB down: low enough.
+        let mic: Vec<f32> = sine(12000.0, 0.05, n)
+            .iter()
+            .zip(sine(1000.0, 1e-4, n))
+            .map(|(h, l)| h + l)
+            .collect();
+        let out = drive(&mut test_engine(), &mic, &vec![0.0; n]);
+        let tail = 3 * 48_000;
+        let (_, mhi) = band_energies(&mic[tail..]);
+        let (_, ohi) = band_energies(&out[tail..]);
+        let keep_hi = (ohi / mhi.max(1e-12)).sqrt();
+        assert!(
+            keep_hi > 0.8,
+            "high band ducked while resting: {keep_hi:.2}x"
         );
     }
 

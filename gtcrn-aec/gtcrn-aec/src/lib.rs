@@ -154,7 +154,7 @@ impl Streamer {
         };
         // The overlap-add still takes the resting hop's window, so the hops
         // around it are scaled as before.
-        let ft = if self.silent_hops > SILENCE_SKIP_AFTER {
+        let ft = if self.resting() {
             [0.0; 512]
         } else {
             self.enhance_frame(m, gain)
@@ -187,6 +187,13 @@ impl Streamer {
             return [0.0; H];
         }
         out
+    }
+
+    /// Whether the network rested on the last hop: its silence then says
+    /// nothing about how much of the microphone was echo.
+    #[must_use]
+    pub fn resting(&self) -> bool {
+        self.silent_hops > SILENCE_SKIP_AFTER
     }
 
     /// Runs the network on the current windows and returns its iSTFT frame at
