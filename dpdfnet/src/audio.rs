@@ -138,7 +138,39 @@ pub struct AudioProcessor {
     /// The next control applies at once instead of ramping: set by `new` and `reset`.
     snap: bool,
     fault: bool,
+    silence: Silence,
+    /// The spectrum synthesis gets while the model rests: all zeros.
+    rest: Vec<f32>,
 }
+
+/// Mean square of a hop below which it is silence, about -70 dBFS RMS: a
+/// muted microphone.
+const SILENCE_MEAN_SQUARE: f32 = 1e-7;
+/// Silent hops the model still runs before it rests (2 s): its recurrent state
+/// has settled on silence by then, and freezes there until sound returns.
+const SILENCE_SKIP_AFTER: u32 = 200;
+
+/// Decides, hop by hop, when the model rests on a muted input; the plugin and
+/// the offline pipeline share it so their outputs stay identical.
+#[derive(Default)]
+pub(crate) struct Silence {
+    /// Consecutive input hops below [`SILENCE_MEAN_SQUARE`].
+    hops: u32,
+}
+
+impl Silence {
+    /// Whether the model rests for this input hop; its output is then silence.
+    pub(crate) fn rests(&mut self, hop: &[f32]) -> bool {
+        let energy = hop.iter().map(|v| v * v).sum::<f32>() / HOP as f32;
+        self.hops = if energy < SILENCE_MEAN_SQUARE {
+            self.hops.saturating_add(1)
+        } else {
+            0
+        };
+        self.hops > SILENCE_SKIP_AFTER
+    }
+}
+
 impl AudioProcessor {
     pub fn new(bundle: Arc<Bundle>) -> Result<Self> {
         let model = Model::new(&bundle)?;
@@ -158,6 +190,8 @@ impl AudioProcessor {
             mix_step: 1.0 / 5.0,
             snap: true,
             fault: false,
+            silence: Silence::default(),
+            rest: vec![0.0; BINS * 2],
         })
     }
     /// The parts of a processor fresh from `reset`, for the offline pipeline.
@@ -192,6 +226,7 @@ impl AudioProcessor {
         self.dry_mix = self.target_mix;
         self.snap = true;
         self.fault = false;
+        self.silence = Silence::default();
     }
     /// Forgets the model's state and the transforms' overlap, as at the start of a
     /// stream, without allocating.
@@ -252,6 +287,11 @@ impl AudioProcessor {
             return false;
         };
         self.dry_mix += (self.target_mix - self.dry_mix).clamp(-self.mix_step, self.mix_step);
+        // Analysis and synthesis keep their history while the model rests, so
+        // sound resumes in step.
+        if self.silence.rests(&self.pending_in) {
+            return self.synthesis.run(&self.rest, &mut self.pending_out);
+        }
         let spec = self.model.process_spectrum(spectrum, self.dry_mix);
         self.synthesis.run(spec, &mut self.pending_out)
     }
@@ -264,6 +304,43 @@ mod tests {
     // The plugin's order: activate resets, then run reads the control. The mix
     // must land on the control exactly, as in the offline pipeline, rather than
     // ramp down from the previous control and stop an ulp away.
+    /// After 2 s of a muted microphone the model rests and the output is
+    /// silence; sound after it comes out as from a model that never rested,
+    /// within the residue its frozen state leaves.
+    #[test]
+    fn model_rests_in_silence_and_resumes() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");
+        let open = || {
+            let mut p = AudioProcessor::new(Bundle::open(dir).unwrap()).unwrap();
+            p.set_attenuation_db(48.0);
+            p
+        };
+        let (mut rested, mut awake) = (open(), open());
+        let quiet = vec![0.0f32; 3 * 48_000];
+        let mut out = vec![1.0f32; quiet.len()];
+        rested.process(&quiet, &mut out);
+        assert!(rested.silence.hops > SILENCE_SKIP_AFTER);
+        let resting = (SILENCE_SKIP_AFTER as usize + 1) * HOP + LATENCY;
+        assert!(out[resting..].iter().all(|&v| v == 0.0));
+        // The same 3 s through a model that never rests: silence in, near
+        // silence out, its state settled as the rested one's froze.
+        for chunk in quiet.chunks(HOP) {
+            awake.silence = Silence::default();
+            awake.process(chunk, &mut vec![0.0; chunk.len()]);
+        }
+        let tone: Vec<f32> = (0..48_000).map(|i| 0.3 * (i as f32 * 0.07).sin()).collect();
+        let (mut a, mut b) = (vec![0.0f32; tone.len()], vec![0.0f32; tone.len()]);
+        rested.process(&tone, &mut a);
+        awake.process(&tone, &mut b);
+        assert_eq!(rested.silence.hops, 0);
+        let error: f32 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
+        let power: f32 = b.iter().map(|y| y * y).sum();
+        assert!(
+            power > 0.0 && error < 1e-4 * power,
+            "error {error} power {power}"
+        );
+    }
+
     #[test]
     fn first_control_after_reset_applies() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");
