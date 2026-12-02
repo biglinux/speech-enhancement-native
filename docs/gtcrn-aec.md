@@ -163,10 +163,10 @@ needs its own evaluation run.
 - Streaming network against the batch one: within 1e-5 of the output peak,
   measured 8e-7 (`streaming_core_matches_batch`).
 - Measured during the port and not covered by a test, on input without
-  silent microphone blocks, which the DAF passes through unadapted: the
-  offline path matched the LocalVQE ggml CLI within 8.5e-5 relative, the
-  streaming path matched `localvqe --stream` within 7e-5, and the `realfft`
-  STFT was 131 dB SNR from the matrix path.
+  silent microphone blocks, which the DAF passes through unfiltered and
+  without adapting: the offline path matched the LocalVQE ggml CLI within
+  8.5e-5 relative, the streaming path matched `localvqe --stream` within
+  7e-5, and the `realfft` STFT was 131 dB SNR from the matrix path.
 
 Every test of `gtcrn-aec` and `spa-aec-gtcrn` that needs the model takes it
 from `gtcrn-aec/gtcrn-aec/src/test_model.rs`: the file in `gtcrn-aec/model/`,
