@@ -272,8 +272,10 @@ the separator on 40 ms at a time, where it costs a fifth less per second than
 on 10 ms (on the 5600H, 35 s of CPU per minute against 45), and a worker behind
 runs every 10 ms block waiting, up to 80 ms, at once. A worker that falls more
 than 60 ms behind rests the separator, passing the input as it does in pauses,
-until it has caught up: under a load that leaves too little CPU, other voices
-come through for a moment instead of the voice breaking up.
+until it has caught up, and a separating run slower than its audio rests it
+for 2 s, then 4, 8 and at most 16 while each next try is as slow: under a load
+that leaves too little CPU, other voices come through instead of the voice
+breaking up, and each try costs at most one short gap.
 
 PipeWire 1.6 shows a filter-chain's input controls in the node's `Props` and
 not its output controls, so an application cannot read `Isolating`; the saved
