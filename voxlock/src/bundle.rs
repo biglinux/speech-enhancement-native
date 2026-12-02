@@ -47,16 +47,20 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
     // Made new beside `out` for this process alone, so neither the checkpoint
     // nor another conversion's file is overwritten or renamed away.
     let tmp = out.with_added_extension(format!("{}.tmp", std::process::id()));
-    let written = std::fs::OpenOptions::new()
+    let failed = |e: std::io::Error| format!("{}: {e}", out.display());
+    let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, &file))
-        .and_then(|()| std::fs::rename(&tmp, out));
+        .map_err(failed)?;
+    // Removed on failure only once this call made it: one that exists
+    // already is another's.
+    let written =
+        std::io::Write::write_all(&mut f, &file).and_then(|()| std::fs::rename(&tmp, out));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    written.map_err(|e| format!("{}: {e}", out.display()))
+    written.map_err(failed)
 }
 
 /// The embedding head's matrices, read as int8 rows.
