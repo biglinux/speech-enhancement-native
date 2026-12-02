@@ -118,6 +118,38 @@ impl HbAec {
         self.p_idx = 0;
     }
 
+    /// Tracks the reference power per bin, also while coefficient updates are
+    /// frozen, and returns its mean over the bins. On an onset the average alone
+    /// is about a tenth of the current power and would multiply the normalized
+    /// step by almost ten, so the step's power never falls below the current
+    /// one. A non-finite power resets the filter and returns `None`.
+    fn track_render_power(&mut self) -> Option<f32> {
+        let bins = self.bins;
+        // Partition-outer so the bin loop is contiguous; each bin still sums
+        // its partitions in order.
+        self.norm_pw.fill(0.0);
+        for pi in 0..self.p {
+            let base = pi * bins;
+            let (xr, xi) = (&self.xr[base..base + bins], &self.xi[base..base + bins]);
+            for ((sum, &r), &i) in self.norm_pw.iter_mut().zip(xr).zip(xi) {
+                *sum += r * r + i * i;
+            }
+        }
+        let mut mean_pw = 0.0f32;
+        for (norm, average) in self.norm_pw.iter_mut().zip(&mut self.pw) {
+            let pw = *norm;
+            *average = 0.9 * *average + 0.1 * pw;
+            *norm = pw.max(*average);
+            mean_pw += *norm;
+        }
+        mean_pw /= bins as f32;
+        if !mean_pw.is_finite() || self.norm_pw.iter().any(|v| !v.is_finite()) {
+            self.reset();
+            return None;
+        }
+        Some(mean_pw)
+    }
+
     /// Cancel the high-band echo in one block: `mic`, `refb` and `out` hold
     /// `block` samples each. `adapt` permits weight updates. A non-finite result
     /// resets the filter and emits silence for the block.
@@ -143,6 +175,16 @@ impl HbAec {
             &self.twc_h,
             &self.tws_h,
         );
+        // A silent microphone block passes through whatever the prediction:
+        // the guard below would hand back the microphone. Without adaptation
+        // the prediction then serves nothing.
+        if !adapt && mic.iter().all(|&v| v == 0.0) {
+            out.copy_from_slice(mic);
+            if self.track_render_power().is_none() {
+                out.fill(0.0);
+            }
+            return;
+        }
         // Predict echo spectrum Y = Σ_p H_p * X_p.
         self.yr.fill(0.0);
         self.yi.fill(0.0);
@@ -184,27 +226,10 @@ impl HbAec {
         if energy(out) > 4.0 * energy(mic) {
             out.copy_from_slice(mic);
         }
-        // Track render statistics even while coefficient updates are frozen.
-        // On an onset, EMA alone is about 0.1*current power and can multiply
-        // the intended normalized step by almost ten. Cap that amplification
-        // without increasing the chosen mu or changing the FIR constraints.
-        let mut mean_pw = 0.0f32;
-        for k in 0..bins {
-            let mut pw = 0.0f32;
-            for pi in 0..p {
-                let base = pi * bins;
-                pw += self.xr[base + k] * self.xr[base + k] + self.xi[base + k] * self.xi[base + k];
-            }
-            self.pw[k] = 0.9 * self.pw[k] + 0.1 * pw;
-            self.norm_pw[k] = pw.max(self.pw[k]);
-            mean_pw += self.norm_pw[k];
-        }
-        mean_pw /= bins as f32;
-        if !mean_pw.is_finite() || self.norm_pw.iter().any(|v| !v.is_finite()) {
-            self.reset();
+        let Some(mean_pw) = self.track_render_power() else {
             out.fill(0.0);
             return;
-        }
+        };
         if !adapt {
             return;
         }
