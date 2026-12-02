@@ -94,7 +94,8 @@ fn siblings(cpu: usize) -> Vec<usize> {
 /// Runs the worker, thread `tid`, at the calling thread's real-time policy and
 /// priority, which the plugin's worker thread has: the caller waits for any
 /// task the worker has taken. Where the process may not set it, RTKit is asked
-/// when `may_block`, as its reply can take a while.
+/// from a thread spawned for it when `may_block`: never on a host's audio
+/// thread, where spawning allocates.
 pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t, may_block: bool) {
     use std::os::unix::thread::JoinHandleExt;
     // SAFETY: plain value types; zero is a valid `sched_param`.
@@ -113,6 +114,12 @@ pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t, may_bloc
     // SAFETY: the worker's handle is live while `JoinHandle` exists.
     let set = unsafe { libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param) };
     if set != 0 && may_block {
-        plugin_deferred::rtkit_realtime(tid, param.sched_priority.unsigned_abs());
+        // RTKit's reply can take a second on a loaded machine: asked from a
+        // thread of its own, it holds up no audio. A thread that cannot be
+        // made leaves the worker at its priority, slower and still working.
+        let priority = param.sched_priority.unsigned_abs();
+        let _ = std::thread::Builder::new()
+            .name("voxlock-rtkit".into())
+            .spawn(move || plugin_deferred::rtkit_realtime(tid, priority));
     }
 }
