@@ -91,16 +91,11 @@ fn siblings(cpu: usize) -> Vec<usize> {
     out
 }
 
-/// Runs the worker, thread `tid`, at the calling thread's real-time policy and
-/// priority, which the plugin's worker thread has: the caller waits for any
-/// task the worker has taken. Where the process may not set it, RTKit is asked
-/// from a thread spawned for it when `may_block`: never on a host's audio
-/// thread, where spawning allocates.
-pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t, may_block: bool) {
-    use std::os::unix::thread::JoinHandleExt;
+/// The calling thread's real-time priority as the kernel has it, `None`
+/// at any other policy: RTKit raises a thread behind glibc's cached policy.
+pub(crate) fn caller_priority() -> Option<u32> {
     // SAFETY: plain value types; zero is a valid `sched_param`.
     let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
-    // The kernel's view: RTKit raises a thread behind glibc's cached policy.
     // SAFETY: 0 is the calling thread and the out-parameter is valid.
     let (policy, read) = unsafe {
         (
@@ -108,18 +103,34 @@ pub(crate) fn share_priority(worker: &JoinHandle<()>, tid: libc::pid_t, may_bloc
             libc::sched_getparam(0, &mut param),
         )
     };
-    if policy < 0 || read != 0 || policy & !libc::SCHED_RESET_ON_FORK == libc::SCHED_OTHER {
+    let realtime = policy >= 0
+        && read == 0
+        && matches!(
+            policy & !libc::SCHED_RESET_ON_FORK,
+            libc::SCHED_FIFO | libc::SCHED_RR
+        )
+        && param.sched_priority > 0;
+    realtime.then(|| param.sched_priority.unsigned_abs())
+}
+
+/// A worker, thread `tid`, at `priority`, the caller's: set by the process
+/// where it may, else asked of RTKit's broker when `may_block` (never on a
+/// host's audio thread, where asking allocates). `None` leaves real time;
+/// the claim stays, so the broker still undoes a grant on its way.
+pub(crate) fn share_priority(
+    tid: libc::pid_t,
+    priority: Option<u32>,
+    claim: &mut Option<plugin_deferred::Realtime>,
+    may_block: bool,
+) {
+    let Some(priority) = priority else {
+        if let Some(claim) = claim {
+            // One still real-time can only be one the process could not
+            // lower, which the next call does not change either.
+            claim.leave();
+        }
         return;
-    }
-    // SAFETY: the worker's handle is live while `JoinHandle` exists.
-    let set = unsafe { libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param) };
-    if set != 0 && may_block {
-        // RTKit's reply can take a second on a loaded machine: asked from a
-        // thread of its own, it holds up no audio. A thread that cannot be
-        // made leaves the worker at its priority, slower and still working.
-        let priority = param.sched_priority.unsigned_abs();
-        let _ = std::thread::Builder::new()
-            .name("voxlock-rtkit".into())
-            .spawn(move || plugin_deferred::rtkit_realtime(tid, priority));
-    }
+    };
+    *claim = plugin_deferred::Realtime::set(tid, priority)
+        .or_else(|| may_block.then(|| plugin_deferred::Realtime::request(tid, priority)));
 }

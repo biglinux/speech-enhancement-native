@@ -24,8 +24,9 @@
 //! inner plugin has one, adds the slack.
 //!
 //! The worker runs at real-time priority 1, above every ordinary thread,
-//! set by itself where the process may, else through RTKit, as PipeWire's
-//! own threads get theirs on an account without realtime limits. Under
+//! set by itself where the process may, else through RTKit ([`Realtime`]),
+//! as PipeWire's own threads get theirs on an account without realtime
+//! limits; it works at ordinary priority until RTKit answers. Under
 //! RTKit a real-time thread that computes 200 ms without blocking gets its
 //! whole process killed, so a worker that is behind blocks a moment every
 //! [`BLOCK_AT_LEAST`], and before each batch.
@@ -40,6 +41,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
+
+mod realtime;
+pub use realtime::Realtime;
 
 const PORT_INPUT: c_int = 0x1;
 const PORT_OUTPUT: c_int = 0x2;
@@ -461,7 +465,8 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
             .name("deferred".into())
             .spawn(move || {
                 let _ = shared.thread.set(std::thread::current());
-                realtime_self();
+                // SAFETY: no preconditions.
+                let _realtime = Realtime::request(unsafe { libc::gettid() }, 1);
                 work(&shared, worker);
             })
     };
@@ -840,182 +845,6 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     if let Some(inner_cleanup) = instance.w.inner.cleanup {
         // SAFETY: the worker that used the inner instance has ended.
         unsafe { inner_cleanup(instance.inner_handle) };
-    }
-}
-
-/// The calling thread at real-time priority 1, above every ordinary thread:
-/// by itself where the process may, else through RTKit. Without either it
-/// stays an ordinary thread.
-fn realtime_self() {
-    // Miri runs no scheduler calls; the tests then check the queues alone.
-    if cfg!(miri) {
-        return;
-    }
-    let param = libc::sched_param { sched_priority: 1 };
-    // SAFETY: plain values for the calling thread.
-    let own = unsafe {
-        libc::pthread_setschedparam(
-            libc::pthread_self(),
-            libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK,
-            &param,
-        )
-    };
-    if own != 0 {
-        // SAFETY: no preconditions.
-        rtkit_realtime(unsafe { libc::gettid() }, 1);
-    }
-}
-
-/// Ask RTKit for real-time `priority` for thread `tid` of this process, over
-/// the libdbus PipeWire's real-time module loads; whether it was granted.
-/// Blocks until RTKit answers, a second at most.
-pub fn rtkit_realtime(tid: libc::pid_t, priority: u32) -> bool {
-    type BusGet = unsafe extern "C" fn(c_int, *mut c_void) -> *mut c_void;
-    type NewCall = unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-    ) -> *mut c_void;
-    type AppendArgs = unsafe extern "C" fn(*mut c_void, c_int, ...) -> u32;
-    type SendBlock =
-        unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_void) -> *mut c_void;
-    type Unref = unsafe extern "C" fn(*mut c_void);
-    type SetExit = unsafe extern "C" fn(*mut c_void, u32);
-    const BUS_SYSTEM: c_int = 1;
-    const TYPE_UINT64: c_int = b't' as c_int;
-    const TYPE_UINT32: c_int = b'u' as c_int;
-    // The worker processes nothing until RTKit answers.
-    const RTKIT_TIMEOUT_MS: c_int = 1000;
-    // SAFETY: a terminated name; the library stays loaded for the process.
-    let lib = unsafe {
-        libc::dlopen(
-            c"libdbus-1.so.3".as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_NOLOAD,
-        )
-    };
-    if lib.is_null() {
-        return false;
-    }
-    let symbol = |name: &CStr| {
-        // SAFETY: as above.
-        let found = unsafe { libc::dlsym(lib, name.as_ptr()) };
-        (!found.is_null()).then_some(found)
-    };
-    let (
-        Some(error_init),
-        Some(error_free),
-        Some(bus_get),
-        Some(set_exit),
-        Some(new_call),
-        Some(append),
-        Some(send),
-        Some(unref_message),
-        Some(close),
-        Some(unref_connection),
-    ) = (
-        symbol(c"dbus_error_init"),
-        symbol(c"dbus_error_free"),
-        symbol(c"dbus_bus_get_private"),
-        symbol(c"dbus_connection_set_exit_on_disconnect"),
-        symbol(c"dbus_message_new_method_call"),
-        symbol(c"dbus_message_append_args"),
-        symbol(c"dbus_connection_send_with_reply_and_block"),
-        symbol(c"dbus_message_unref"),
-        symbol(c"dbus_connection_close"),
-        symbol(c"dbus_connection_unref"),
-    )
-    else {
-        return false;
-    };
-    // SAFETY: libdbus's documented signatures.
-    let (
-        error_init,
-        error_free,
-        bus_get,
-        set_exit,
-        new_call,
-        append,
-        send,
-        unref_message,
-        close,
-        unref_connection,
-    ): (
-        Unref,
-        Unref,
-        BusGet,
-        SetExit,
-        NewCall,
-        AppendArgs,
-        SendBlock,
-        Unref,
-        Unref,
-        Unref,
-    ) = unsafe {
-        (
-            std::mem::transmute::<*mut c_void, Unref>(error_init),
-            std::mem::transmute::<*mut c_void, Unref>(error_free),
-            std::mem::transmute::<*mut c_void, BusGet>(bus_get),
-            std::mem::transmute::<*mut c_void, SetExit>(set_exit),
-            std::mem::transmute::<*mut c_void, NewCall>(new_call),
-            std::mem::transmute::<*mut c_void, AppendArgs>(append),
-            std::mem::transmute::<*mut c_void, SendBlock>(send),
-            std::mem::transmute::<*mut c_void, Unref>(unref_message),
-            std::mem::transmute::<*mut c_void, Unref>(close),
-            std::mem::transmute::<*mut c_void, Unref>(unref_connection),
-        )
-    };
-    // Room for a DBusError: a few pointers and flags.
-    let mut error = [0u64; 8];
-    let pid = u64::from(std::process::id());
-    let tid = tid as u64;
-    // SAFETY: every pointer comes from libdbus and goes back to it once; the
-    // argument list ends with DBUS_TYPE_INVALID.
-    unsafe {
-        error_init(error.as_mut_ptr().cast());
-        let connection = bus_get(BUS_SYSTEM, error.as_mut_ptr().cast());
-        if connection.is_null() {
-            error_free(error.as_mut_ptr().cast());
-            return false;
-        }
-        set_exit(connection, 0);
-        let call = new_call(
-            c"org.freedesktop.RealtimeKit1".as_ptr(),
-            c"/org/freedesktop/RealtimeKit1".as_ptr(),
-            c"org.freedesktop.RealtimeKit1".as_ptr(),
-            c"MakeThreadRealtimeWithPID".as_ptr(),
-        );
-        let reply = if call.is_null()
-            || append(
-                call,
-                TYPE_UINT64,
-                &raw const pid,
-                TYPE_UINT64,
-                &raw const tid,
-                TYPE_UINT32,
-                &raw const priority,
-                0,
-            ) == 0
-        {
-            std::ptr::null_mut()
-        } else {
-            send(
-                connection,
-                call,
-                RTKIT_TIMEOUT_MS,
-                error.as_mut_ptr().cast(),
-            )
-        };
-        if !call.is_null() {
-            unref_message(call);
-        }
-        if !reply.is_null() {
-            unref_message(reply);
-        }
-        close(connection);
-        unref_connection(connection);
-        error_free(error.as_mut_ptr().cast());
-        !reply.is_null()
     }
 }
 

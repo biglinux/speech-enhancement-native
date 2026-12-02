@@ -87,7 +87,8 @@ impl Stream {
         s
     }
 
-    /// Lets the separator wait for RTKit (see [`Separator::allow_blocking`]).
+    /// Lets the separator ask RTKit for its workers' priority (see
+    /// [`Separator::allow_blocking`]).
     pub fn allow_blocking(&mut self) {
         self.sep.allow_blocking();
     }

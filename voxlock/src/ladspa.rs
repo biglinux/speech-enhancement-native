@@ -869,7 +869,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(16);
 const BEHIND: usize = 2880;
 
 /// Called by a deferred plugin's worker before each run: the separator may
-/// wait for RTKit there, and rests while `overdue` frames of input wait.
+/// ask RTKit's broker there, and rests while `overdue` frames of input wait.
 ///
 /// # Safety
 /// `h` is a live handle from `instantiate`, used by the calling worker alone.

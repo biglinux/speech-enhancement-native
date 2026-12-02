@@ -154,11 +154,13 @@ real-time caller that only spun would keep a preempted worker off its CPU. The
 worker may run on any CPU the process may use except the caller's core and its
 SMT siblings, which share the multiplier the products wait on; the affinity
 follows the caller's CPU, read at each call, and with no other core left the
-caller runs every task. The worker takes the caller's real-time policy where
-the process may set it; under PipeWire, whose rtkit grant covers its own audio
-thread only, it keeps the normal one. On two physical cores a call takes 54% of
-the wall time of one thread on the i5 and on the 5700U, for 4–5% more CPU;
-confined to one core it costs what one thread does.
+caller runs every task. The worker follows the caller's real-time priority
+at each call, as `SCHED_FIFO` where the process may set it; for a deferred
+plugin's worker, whose own priority comes from RTKit, it is asked of RTKit
+too, and the worker returns to ordinary priority when the caller does. On
+two physical cores a call takes 54% of the wall time of one thread on the i5
+and on the 5700U, for 4–5% more CPU; confined to one core it costs what one
+thread does.
 
 For whole recordings, `Separator::with_threads` splits each phase into one task
 per thread, a group of bands or a direction of the BiLSTM over a group of

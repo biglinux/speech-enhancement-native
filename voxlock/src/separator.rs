@@ -8,7 +8,7 @@
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
 use crate::linear::{Int8, Linear, Work};
 use crate::math::{layer_norm, sigmoid, softmax, tanh_all};
-use crate::placement::{Placement, share_priority};
+use crate::placement::{Placement, caller_priority, share_priority};
 use crate::tensors::Tensors;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use plugin_guard::no_unwind;
@@ -492,9 +492,14 @@ pub struct Separator {
     workers: Vec<Worker>,
     /// Frames per call at most.
     capacity: usize,
-    /// Whether the workers run at the caller's scheduling priority yet.
-    prioritized: bool,
-    /// Whether the caller may wait for RTKit: a deferred plugin's worker.
+    /// Whether the workers were given the caller's priority yet.
+    shared: bool,
+    /// The caller's real-time priority they were last given, `None` for none.
+    shared_priority: Option<u32>,
+    /// Each worker's claim on that priority.
+    claims: Vec<Option<plugin_deferred::Realtime>>,
+    /// Whether the caller may ask RTKit's broker, which allocates: a deferred
+    /// plugin's worker, no host's audio thread.
     may_block: bool,
     /// Live audio's one worker follows the caller; pinned workers stay put.
     placement: Option<Placement>,
@@ -555,6 +560,7 @@ impl Separator {
                 Worker { thread, mailbox }
             })
             .collect();
+        let claims = (1..threads).map(|_| None).collect();
         Self {
             scratch: Scratch::new(model, capacity),
             x: vec![0.0; vectors * FEAT],
@@ -567,7 +573,9 @@ impl Separator {
             c: vec![0.0; state],
             workers,
             capacity,
-            prioritized: false,
+            shared: false,
+            shared_priority: None,
+            claims,
             may_block: false,
             placement: None,
             caller_cpu: None,
@@ -579,8 +587,8 @@ impl Separator {
         self.capacity
     }
 
-    /// Lets [`Self::frames`] wait for RTKit to raise the workers, on a caller
-    /// that is no host's audio thread.
+    /// Lets [`Self::frames`] ask RTKit's broker to raise the workers, on a
+    /// caller that is no host's audio thread.
     pub fn allow_blocking(&mut self) {
         self.may_block = true;
     }
@@ -604,18 +612,19 @@ impl Separator {
         // Kept beside its pinned workers for the call only, so that a separator
         // made later on this thread does not spawn its workers onto this CPU.
         let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
-        if !self.prioritized {
-            let tids = self
-                .workers
-                .iter()
-                .map(|w| w.mailbox.tid.load(Ordering::Acquire));
-            // A worker that has not run yet gets its priority on a later call.
-            if tids.clone().all(|tid| tid != 0) {
-                for (w, tid) in self.workers.iter().zip(tids) {
-                    share_priority(&w.thread, tid, self.may_block);
-                }
-                self.prioritized = true;
+        // The workers follow the caller's priority as it changes: raised once
+        // RTKit answers it, ordinary again once it gives real time up.
+        let priority = caller_priority();
+        let tid = |w: &Worker| w.mailbox.tid.load(Ordering::Acquire);
+        // A worker that has not run yet gets its priority on a later call.
+        if (!self.shared || self.shared_priority != priority)
+            && self.workers.iter().all(|w| tid(w) != 0)
+        {
+            for (w, claim) in self.workers.iter().zip(&mut self.claims) {
+                share_priority(tid(w), priority, claim, self.may_block);
             }
+            self.shared = true;
+            self.shared_priority = priority;
         }
         let job = Job {
             model,
@@ -725,6 +734,9 @@ impl Drop for Handoff<'_> {
 
 impl Drop for Separator {
     fn drop(&mut self) {
+        // Ended while their threads live, so no grant reaches an id a thread
+        // takes after them.
+        self.claims.clear();
         for w in self.workers.drain(..) {
             w.mailbox.stop.store(true, Ordering::Release);
             w.thread.thread().unpark();
