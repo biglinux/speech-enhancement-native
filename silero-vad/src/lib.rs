@@ -112,7 +112,7 @@ pub struct Silero {
     spec: [f32; BINS * FRAMES], // [bin][frame]
     a: [f32; 128 * FRAMES],
     b: [f32; 128 * FRAMES],
-    col: [f32; BINS * 3],
+    col: [f32; BINS * 3 * FRAMES],
     gates: [f32; 4 * HIDDEN],
     h: [f32; HIDDEN],
     c: [f32; HIDDEN],
@@ -137,7 +137,7 @@ impl Silero {
             spec: [0.0; BINS * FRAMES],
             a: [0.0; 128 * FRAMES],
             b: [0.0; 128 * FRAMES],
-            col: [0.0; BINS * 3],
+            col: [0.0; BINS * 3 * FRAMES],
             gates: [0.0; 4 * HIDDEN],
             h: [0.0; HIDDEN],
             c: [0.0; HIDDEN],
@@ -251,17 +251,21 @@ fn conv(
 ) {
     let c_out = bias.len();
     let t_out = (t_in - 1) / stride + 1;
-    let col = &mut col[..c_in * 3];
-    for t in 0..t_out {
+    let span = c_in * 3;
+    let col = &mut col[..span * t_out];
+    for (t, window) in col.chunks_exact_mut(span).enumerate() {
         for ci in 0..c_in {
             for k in 0..3 {
                 let at = (t * stride + k).checked_sub(1).filter(|&i| i < t_in);
-                col[ci * 3 + k] = at.map_or(0.0, |i| input[ci * t_in + i]);
+                window[ci * 3 + k] = at.map_or(0.0, |i| input[ci * t_in + i]);
             }
         }
-        for co in 0..c_out {
-            let v = vdot_f32(&w[co * c_in * 3..(co + 1) * c_in * 3], col) + bias[co];
-            out[co * t_out + t] = v.max(0.0);
+    }
+    // Output channel outer: each weight row is read from memory once and stays
+    // in L1 for every output step, where a step outer swept the whole matrix.
+    for (co, row) in w.chunks_exact(span).take(c_out).enumerate() {
+        for (t, window) in col.chunks_exact(span).enumerate() {
+            out[co * t_out + t] = (vdot_f32(row, window) + bias[co]).max(0.0);
         }
     }
 }
