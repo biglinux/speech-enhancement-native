@@ -267,7 +267,12 @@ read at the first run.
 plugins on a worker thread (README) and end with one audio output per audio
 input, `Input (delayed)` and `Raw (delayed)`: that input delayed by the
 worker's queue as `Output` is, without VoxLock's own latency. Their `latency`
-adds the worker's starting delay.
+adds the worker's starting delay, one host block and 50 ms: the worker runs
+the separator on 40 ms at a time, where it costs a fifth less per second than
+on 10 ms (on the 5600H, 35 s of CPU per minute against 45). A worker that falls
+more than 60 ms behind rests the separator, passing the input as it does in
+pauses, until it has caught up: under a load that leaves too little CPU, other
+voices come through for a moment instead of the voice breaking up.
 
 PipeWire 1.6 shows a filter-chain's input controls in the node's `Props` and
 not its output controls, so an application cannot read `Isolating`; the saved

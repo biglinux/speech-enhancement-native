@@ -27,6 +27,8 @@ pub enum Separate {
     /// Those with a hop of this mean square or more in their window, which shows
     /// it three hops before the frame's output does.
     Loud(f32),
+    /// None: the input passes, as late as separated output.
+    Never,
 }
 
 pub struct Stream {
@@ -158,6 +160,7 @@ impl Stream {
                 && match which {
                     Separate::Always => true,
                     Separate::Loud(_) => loud[t..t + WARMUP + 1].contains(&true),
+                    Separate::Never => false,
                 }
         });
         let mut t = 0;
@@ -357,6 +360,23 @@ mod tests {
                 "block {block}"
             );
             assert!(!sep[DELAY] && !sep[x.len() - 1], "block {block}");
+        }
+    }
+
+    // `Never` passes even loud speech, which `Always` separates.
+    #[test]
+    fn never_passes_loud_input() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let x = synthetic_speech(20 * HOP);
+        for (which, separates) in [(Separate::Never, false), (Separate::Always, true)] {
+            let mut stream = Stream::new(&model);
+            let (mut y, mut sep) = (vec![0.0; x.len()], vec![false; x.len()]);
+            stream.process(&model, Some(&voice), which, &x, &mut y, &mut sep);
+            assert_eq!(sep[DELAY..].iter().any(|&s| s), separates);
         }
     }
 

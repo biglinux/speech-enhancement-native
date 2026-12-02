@@ -724,6 +724,7 @@ fn work(s: &Shared, mut worker: Worker) {
             // lives in `worker`.
             unsafe { inner_connect(worker.handle, port as c_ulong, p) };
         }
+        BACKLOG.set(s.inbox.len() / channels_in.max(1));
         // SAFETY: every port is connected to a buffer of `BATCH_BLOCKS *
         // WORK_BLOCK` samples or a value `worker` owns, and `n` is no more.
         unsafe { inner_run(worker.handle, n as c_ulong) };
@@ -771,6 +772,14 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 
 thread_local! {
     static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BACKLOG: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// On a deferred plugin's worker, the frames of input that wait behind the
+/// run in progress, which grow while the inner plugin computes slower than
+/// real time; 0 elsewhere.
+pub fn backlog() -> usize {
+    BACKLOG.get()
 }
 
 /// Whether the calling thread is a deferred plugin's worker, where an inner

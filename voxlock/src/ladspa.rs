@@ -315,6 +315,8 @@ struct Instance {
     dry_at: usize,
     /// The separated output's share of the output, sliding over [`FADE`] samples.
     wet: f32,
+    /// Whether the separator rests because the worker thread fell behind.
+    behind: bool,
     ports: [*mut f32; PORT_COUNT],
 }
 
@@ -381,6 +383,7 @@ impl Instance {
             dry: Box::new([0.0; LATENCY]),
             dry_at: 0,
             wet: 0.0,
+            behind: false,
             ports: [std::ptr::null_mut(); PORT_COUNT],
         }
     }
@@ -447,9 +450,21 @@ impl Instance {
         }
     }
 
+    /// Rests the separator while `backlog` frames wait behind this run, from
+    /// past [`BEHIND`] until the worker has caught up within one block.
+    fn follow_backlog(&mut self, backlog: usize) {
+        if backlog > BEHIND {
+            self.behind = true;
+        } else if backlog < plugin_deferred::WORK_BLOCK {
+            self.behind = false;
+        }
+    }
+
     /// Which frames the segment `low[at..at + len]` completes are separated.
     fn decide(&self, at: usize, len: usize) -> Separate {
-        if self.raw_gated {
+        if self.behind {
+            Separate::Never
+        } else if self.raw_gated {
             // The frames this segment completes stand for 16 kHz input
             // `start - 512..end - 384`, and 16 kHz input `i` for `Raw` sample
             // `3·i - LPF_DELAY - lead`.
@@ -494,6 +509,10 @@ impl Instance {
                 .filter(|v| v.is_finite())
         };
         self.gated = control(gate).is_none_or(|v| v >= 0.5);
+        // On a worker thread that fell behind, the separator rests until it
+        // has caught up: the input passes for a moment instead of the output
+        // breaking up.
+        self.follow_backlog(plugin_deferred::backlog());
         let depth = control(self.ports[DEPTH_PORT]).map_or(0.0, |v| v.max(0.0));
         // Read once, so a live control change never moves the gate against the output.
         if self.first_run && n > 0 {
@@ -792,6 +811,11 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
         }
     });
 }
+
+/// Frames of input a worker thread may leave waiting before the separator
+/// rests, 60 ms: past the worker's slack the output already breaks up, and a
+/// worker that far behind empties its queue in batches before it gets further.
+const BEHIND: usize = 2880;
 
 /// Worker blocks of 10 ms in each run on the worker thread: the separator
 /// batches the frames of a run and costs a fifth less per second in runs of
@@ -1311,6 +1335,28 @@ mod tests {
                 }
                 cleanup(h);
             }
+        }
+    }
+
+    /// A worker more than [`BEHIND`] late rests the separator until it has
+    /// caught up within one block, not as soon as it is back under.
+    #[test]
+    fn worker_behind_rests_separator() {
+        if skipped() {
+            return;
+        }
+        let mut instance = with_voice();
+        let block = plugin_deferred::WORK_BLOCK;
+        for (backlog, rests) in [
+            (0, false),
+            (BEHIND + 1, true),
+            (BEHIND, true),
+            (block, true),
+            (block - 1, false),
+        ] {
+            instance.follow_backlog(backlog);
+            let never = instance.decide(0, 1) == Separate::Never;
+            assert_eq!(never, rests, "backlog {backlog}");
         }
     }
 
