@@ -5,9 +5,10 @@ use std::sync::atomic::AtomicU64;
 mod heap_calls;
 
 /// The inner stand-in: `Output = Input × gain`, a `latency` of 7, and a
-/// sleep of `STALL_MS` per run while it is set.
+/// sleep of `STALL_MS` per run while it is set, and `BURN_MS` of computing.
 const INNER_PORTS: usize = 4;
 static STALL_MS: AtomicU64 = AtomicU64::new(0);
+static BURN_MS: AtomicU64 = AtomicU64::new(0);
 /// The longest and the shortest run the inner plugin was given.
 static LONGEST_RUN: AtomicUsize = AtomicUsize::new(0);
 static SHORTEST_RUN: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -43,6 +44,11 @@ unsafe extern "C" fn inner_run(h: *mut c_void, n: c_ulong) {
     let stall = STALL_MS.load(Ordering::Relaxed);
     if stall > 0 {
         std::thread::sleep(Duration::from_millis(stall));
+    }
+    let burn = Duration::from_millis(BURN_MS.load(Ordering::Relaxed));
+    let started = Instant::now();
+    while started.elapsed() < burn {
+        std::hint::spin_loop();
     }
     // SAFETY: a handle `inner_instantiate` made, its audio ports connected to
     // `n` samples and its controls to one float or null.
@@ -520,4 +526,71 @@ fn least_run_sets_slack() {
         assert_eq!(out[k + slack], 2.0 * x, "frame {k}");
     }
     assert_eq!(host.latency, 7.0 + slack as f32);
+}
+
+/// A process whose real-time CPU limit fits no run keeps its workers at
+/// ordinary priority; at real-time priority the kernel would kill it at the
+/// first tick.
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn zero_realtime_limit_stays_ordinary() {
+    // Where the process cannot set real-time priority, workers stay ordinary
+    // whatever the limit, and there is nothing to prove.
+    let may = std::thread::spawn(|| {
+        let param = libc::sched_param { sched_priority: 1 };
+        // SAFETY: plain values; 0 is this scratch thread.
+        unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &raw const param) == 0 }
+    });
+    if !may.join().unwrap() {
+        eprintln!("skipped: this account cannot set SCHED_FIFO");
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::zero_realtime_limit_child", "--ignored"])
+        .env("DEFERRED_ZERO_RTTIME", "1")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && report.contains("1 passed"),
+        "the child ended with {}: {report}",
+        child.status
+    );
+}
+
+#[test]
+#[ignore = "run by zero_realtime_limit_stays_ordinary in a process of its own"]
+fn zero_realtime_limit_child() {
+    if std::env::var_os("DEFERRED_ZERO_RTTIME").is_none() {
+        return;
+    }
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a valid limit, for this process alone.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &raw const zero) };
+    assert_eq!(set, 0);
+    BURN_MS.store(20, Ordering::Relaxed);
+    let mut host = Host::new(1.0);
+    host.play(&vec![0.5; 4_800], 480, Pace::Drain);
+    LONGEST_RUN.store(0, Ordering::Relaxed);
+    STALL_MS.store(200, Ordering::Relaxed);
+    host.play(&vec![0.5; 5 * 480], 480, Pace::RealTime);
+    STALL_MS.store(0, Ordering::Relaxed);
+    let (rest, _) = host.play(&vec![0.5; 4_800], 480, Pace::Drain);
+    assert!(rest.iter().all(|&v| v == 0.5), "a frame was lost or late");
+    // Behind, and batching as no limit applies.
+    assert!(LONGEST_RUN.load(Ordering::Relaxed) > WORK_BLOCK);
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let task = task.unwrap();
+        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap();
+        let tid: libc::pid_t = task.file_name().to_str().unwrap().parse().unwrap();
+        // SAFETY: plain value; a thread of this process.
+        let policy = unsafe { libc::sched_getscheduler(tid) } & !libc::SCHED_RESET_ON_FORK;
+        assert!(
+            comm.trim_end() != "deferred" || policy == libc::SCHED_OTHER,
+            "worker {tid} at policy {policy}"
+        );
+    }
 }

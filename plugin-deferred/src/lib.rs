@@ -26,10 +26,12 @@
 //! The worker runs at real-time priority 1, above every ordinary thread,
 //! set by itself where the process may, else through RTKit ([`Realtime`]),
 //! as PipeWire's own threads get theirs on an account without realtime
-//! limits; it works at ordinary priority until RTKit answers. Under
-//! RTKit a real-time thread that computes 200 ms without blocking gets its
-//! whole process killed, so a worker that is behind blocks a moment every
-//! [`BLOCK_AT_LEAST`], and before each batch.
+//! limits; it works at ordinary priority until RTKit answers. A real-time
+//! thread that uses `RLIMIT_RTTIME` of CPU since it last slept, 200 ms under
+//! RTKit, gets its whole process killed, so a worker that is behind sleeps a
+//! moment every [`BLOCK_AT_LEAST`], or a quarter of a shorter limit, and
+//! before each batch. A batch past half of the limit ends batching, and a
+//! least run past it ends real-time priority for good.
 //!
 //! A worker that keeps up runs the inner plugin on its least run; one behind
 //! takes every whole [`WORK_BLOCK`] waiting, up to [`BATCH_BLOCKS`], in one
@@ -66,10 +68,8 @@ const QUIET: f32 = 1e-6;
 const RING: usize = 1 << 17;
 /// The longest host block taken at once; longer runs go in slices.
 const MAX_BLOCK: usize = 8192;
-/// The longest a worker that is behind computes without blocking.
+/// The longest a worker that is behind computes without sleeping.
 pub const BLOCK_AT_LEAST: Duration = Duration::from_millis(50);
-/// A park at least this long blocked the worker rather than consumed a token.
-const RESTED: Duration = Duration::from_micros(50);
 
 /// LADSPA 1.1's port range hint.
 #[repr(C)]
@@ -465,8 +465,6 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
             .name("deferred".into())
             .spawn(move || {
                 let _ = shared.thread.set(std::thread::current());
-                // SAFETY: no preconditions.
-                let _realtime = Realtime::request(unsafe { libc::gettid() }, 1);
                 work(&shared, worker);
             })
     };
@@ -686,8 +684,15 @@ fn work(s: &Shared, mut worker: Worker) {
     let mut generation = u32::MAX;
     let mut active = false;
     let mut busy_since = Instant::now();
-    // Whether the worker blocked since its last run.
+    // Whether the worker slept since its last run.
     let mut rested = true;
+    let mut guard = realtime::Guard::new();
+    let realtime = guard.claim(1);
+    let leave = || {
+        if let Some(realtime) = &realtime {
+            realtime.leave();
+        }
+    };
     let (Some(inner_run), Some(inner_connect)) = (w.inner.run, w.inner.connect_port) else {
         return;
     };
@@ -744,21 +749,30 @@ fn work(s: &Shared, mut worker: Worker) {
         }
         if waiting < w.least {
             // A wake-up token left by an earlier `unpark` returns at once
-            // without blocking, which RTKit's limit does not count as a rest.
-            let parked = Instant::now();
+            // without sleeping, which RTKit's limit does not count as a rest.
+            // Without a limit, any park is a rest.
+            let sleeps = guard.timing().then(realtime::sleeps);
             std::thread::park();
-            if parked.elapsed() >= RESTED {
+            if sleeps.is_none_or(|sleeps| realtime::sleeps() != sleeps) {
                 busy_since = Instant::now();
                 rested = true;
             }
             continue;
         }
-        // Whole worker blocks, all that wait up to a batch.
-        let n = (waiting / WORK_BLOCK * WORK_BLOCK).min(w.most);
+        // Whole worker blocks, all that wait up to a batch, sized knowing the
+        // thread's priority now.
+        if guard.check_priority() == realtime::Verdict::Leave {
+            leave();
+        }
+        let n = guard.frames(
+            (waiting / WORK_BLOCK * WORK_BLOCK).min(w.most),
+            w.least,
+            WORK_BLOCK,
+        );
         let overdue = waiting.saturating_sub(w.least + s.host_block.load(Ordering::Relaxed));
         // A batch runs longer than a block: it starts after a rest, so its run
         // alone is all the computing between two.
-        if (n > w.least && !rested) || busy_since.elapsed() > BLOCK_AT_LEAST {
+        if (n > w.least && !rested) || busy_since.elapsed() > guard.rest_every() {
             std::thread::sleep(Duration::from_micros(500));
             busy_since = Instant::now();
         }
@@ -803,9 +817,16 @@ fn work(s: &Shared, mut worker: Worker) {
             // SAFETY: the inner instance is this thread's alone.
             unsafe { before_run(worker.handle, overdue) };
         }
+        let started = guard.timing().then(realtime::thread_cpu_time);
         // SAFETY: every port is connected to a buffer of `BATCH_BLOCKS *
         // WORK_BLOCK` samples or a value `worker` owns, and `n` is no more.
         unsafe { inner_run(worker.handle, n as c_ulong) };
+        if let Some(started) = started {
+            let cpu = realtime::thread_cpu_time().saturating_sub(started);
+            if guard.ran(cpu, n, w.least) == realtime::Verdict::Leave {
+                leave();
+            }
+        }
         for (slot, &value) in s.control_out.iter().zip(worker.control_out.iter()) {
             slot.store(value.to_bits(), Ordering::Relaxed);
         }

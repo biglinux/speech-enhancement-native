@@ -11,6 +11,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// A claim's states: the priority is wanted, given up for good, or the claim
 /// ended: dropped as its thread ends or as a newer claim replaces it.
@@ -132,6 +133,188 @@ fn broker() -> Option<&'static Sender<Request>> {
                 .map(|_| requests)
         })
         .as_ref()
+}
+
+/// Below this half of `RLIMIT_RTTIME` no run surely fits: the kernel counts
+/// the limit in scheduler ticks, 10 ms at 100 Hz.
+const SHORTEST_HALF: Duration = Duration::from_millis(10);
+
+/// Keeps a worker within `RLIMIT_RTTIME`, the CPU time a real-time thread may
+/// use since it last slept before the kernel kills its process, the audio
+/// server with it. The worker sleeps once it computed a quarter of the limit,
+/// a least run past half of it leaves real-time priority for good, and a
+/// batch takes as many least runs as the slowest one yet fits in that half; a
+/// batch past it ends batching. A limit too short for any run takes the
+/// priority away before the worker runs. A run past three quarters of the
+/// limit at real-time priority is not survived.
+pub(crate) struct Guard {
+    half: Option<Duration>,
+    /// Whether a run at real-time priority read the limit again.
+    reread: bool,
+    /// Whether the worker left real-time priority, which a grant on its way
+    /// may give back until the broker undoes it.
+    left: bool,
+    /// CPU time of the slowest least run yet.
+    slowest: Duration,
+    batches: bool,
+}
+
+/// What a run says about the worker's priority.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Keep,
+    /// Leave real-time priority for good.
+    Leave,
+}
+
+impl Guard {
+    pub(crate) fn new() -> Self {
+        Self {
+            half: realtime_half_limit(),
+            reread: false,
+            left: false,
+            slowest: Duration::ZERO,
+            batches: true,
+        }
+    }
+
+    /// Real-time `priority` claimed for the calling thread, unless the limit
+    /// already fits no run.
+    pub(crate) fn claim(&mut self, priority: u32) -> Option<Realtime> {
+        if self.half.is_some_and(|half| half < SHORTEST_HALF) {
+            // Nothing can raise the thread, so nothing is left to watch, and
+            // an ordinary thread runs under no limit.
+            self.reread = true;
+            self.half = None;
+            return None;
+        }
+        // SAFETY: no preconditions.
+        Some(Realtime::request(unsafe { libc::gettid() }, priority))
+    }
+
+    /// Whether a run is worth timing: a limit applies.
+    pub(crate) fn timing(&self) -> bool {
+        self.half.is_some()
+    }
+
+    /// The longest the worker may compute between two sleeps.
+    pub(crate) fn rest_every(&self) -> Duration {
+        self.half.map_or(crate::BLOCK_AT_LEAST, |half| {
+            crate::BLOCK_AT_LEAST.min(half / 2)
+        })
+    }
+
+    /// Before a run: whether the thread may run it at the priority it has.
+    /// The first run at real-time priority reads the limit again, in case it
+    /// was set since, and a thread that left finds a late grant here.
+    pub(crate) fn check_priority(&mut self) -> Verdict {
+        if (self.reread && !self.left) || !is_realtime() {
+            return Verdict::Keep;
+        }
+        if !self.reread {
+            self.reread = true;
+            self.half = realtime_half_limit();
+        }
+        let fits = self
+            .half
+            .is_none_or(|half| half >= SHORTEST_HALF && self.slowest <= half);
+        if fits && !self.left {
+            return Verdict::Keep;
+        }
+        self.left = true;
+        Verdict::Leave
+    }
+
+    /// The frames of `n` to run, whole `block`s and at least `least`: as many
+    /// least runs as the slowest one fits in the half; `least` alone until
+    /// one ran, or once batching ended.
+    pub(crate) fn frames(&self, n: usize, least: usize, block: usize) -> usize {
+        let Some(half) = self.half else {
+            return n;
+        };
+        if !self.batches || self.slowest.is_zero() {
+            return n.min(least);
+        }
+        let runs = (half.as_secs_f64() / self.slowest.as_secs_f64()) as usize;
+        n.min((runs.saturating_mul(least) / block * block).max(least))
+    }
+
+    /// A run of `n` frames that used `cpu` of the thread's CPU time. A least
+    /// run judged at ordinary priority counts too: a grant on its way would
+    /// find the next one as slow.
+    pub(crate) fn ran(&mut self, cpu: Duration, n: usize, least: usize) -> Verdict {
+        let Some(half) = self.half else {
+            return Verdict::Keep;
+        };
+        if n > least {
+            self.batches &= cpu <= half;
+            return Verdict::Keep;
+        }
+        self.slowest = self.slowest.max(cpu);
+        if cpu <= half || self.left {
+            return Verdict::Keep;
+        }
+        self.left = true;
+        Verdict::Leave
+    }
+}
+
+/// Half of `RLIMIT_RTTIME`'s soft and hard limits, the smaller; `None`
+/// without one.
+fn realtime_half_limit() -> Option<Duration> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid out-pointer.
+    let read = !cfg!(miri) && unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &raw mut limit) } == 0;
+    let micros = limit.rlim_cur.min(limit.rlim_max);
+    (read && micros != libc::RLIM_INFINITY).then(|| Duration::from_micros(micros) / 2)
+}
+
+/// Whether the calling thread runs at a real-time policy now.
+fn is_realtime() -> bool {
+    if cfg!(miri) {
+        return false;
+    }
+    // SAFETY: 0 is the calling thread.
+    let policy = unsafe { libc::sched_getscheduler(0) };
+    policy >= 0
+        && matches!(
+            policy & !libc::SCHED_RESET_ON_FORK,
+            libc::SCHED_FIFO | libc::SCHED_RR
+        )
+}
+
+/// Times the calling thread slept, which resets the kernel's count of its
+/// real-time CPU time; a wait for a CPU another thread holds does not. 0
+/// where it cannot be read, which never counts as a sleep.
+pub(crate) fn sleeps() -> libc::c_long {
+    if cfg!(miri) {
+        return 0;
+    }
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: a valid out-pointer for the calling thread's usage.
+    if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    // SAFETY: `getrusage` filled `usage`, as it returned 0.
+    unsafe { usage.assume_init() }.ru_nvcsw
+}
+
+/// CPU time the calling thread has used, which the kernel's real-time count
+/// follows; it stands still while the thread sleeps or the system suspends.
+pub(crate) fn thread_cpu_time() -> Duration {
+    if cfg!(miri) {
+        return Duration::ZERO;
+    }
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid out-pointer; the clock exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 /// One request: `ask` RTKit while the claim is wanted, then `demote` the
@@ -363,6 +546,59 @@ mod tests {
         assert_eq!(served(LEFT, None), (false, true));
         assert_eq!(served(WANTED, Some(ENDED)), (true, false));
         assert_eq!(served(ENDED, None), (false, false));
+    }
+
+    fn guard(half_ms: Option<u64>) -> Guard {
+        Guard {
+            half: half_ms.map(Duration::from_millis),
+            reread: true,
+            left: false,
+            slowest: Duration::ZERO,
+            batches: true,
+        }
+    }
+
+    #[test]
+    fn batch_sized_by_slowest_least_run() {
+        let ms = Duration::from_millis;
+        let mut g = guard(Some(100));
+        assert_eq!(g.frames(3840, 1920, 480), 1920);
+        g.ran(ms(20), 1920, 1920);
+        assert_eq!(g.frames(7680, 1920, 480), 7680);
+        g.ran(ms(40), 1920, 1920);
+        assert_eq!(g.frames(7680, 1920, 480), 3840);
+        g.ran(Duration::from_micros(100), 1920, 1920);
+        assert_eq!(g.frames(7680, 1920, 480), 3840);
+        assert_eq!(guard(None).frames(7680, 1920, 480), 7680);
+        assert!(!guard(None).timing());
+        assert_eq!(guard(None).rest_every(), crate::BLOCK_AT_LEAST);
+        assert_eq!(guard(Some(100)).rest_every(), ms(50));
+        assert_eq!(guard(Some(30)).rest_every(), ms(15));
+    }
+
+    /// The caps stay after leaving, for a grant still on its way.
+    #[test]
+    fn slow_runs_end_batching_then_real_time() {
+        let ms = Duration::from_millis;
+        let mut g = guard(Some(100));
+        g.ran(ms(20), 480, 480);
+        assert_eq!(g.ran(ms(150), 1920, 480), Verdict::Keep);
+        assert_eq!(g.frames(1920, 480, 480), 480);
+        assert_eq!(g.ran(ms(150), 480, 480), Verdict::Leave);
+        assert_eq!(g.ran(ms(150), 480, 480), Verdict::Keep);
+        assert_eq!(g.frames(1920, 480, 480), 480);
+    }
+
+    /// A limit that fits is not claimed here, as that would raise the test's
+    /// thread.
+    #[test]
+    fn short_limit_claims_nothing() {
+        let mut g = guard(Some(9));
+        g.reread = false;
+        assert!(g.claim(1).is_none());
+        assert!(!g.timing());
+        assert_eq!(g.frames(1920, 480, 480), 1920);
+        assert_eq!(g.rest_every(), crate::BLOCK_AT_LEAST);
     }
 
     /// A claim given up marks itself left, which the broker reads after
