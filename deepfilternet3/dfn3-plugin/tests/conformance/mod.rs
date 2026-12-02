@@ -481,7 +481,6 @@ fn digital_silence_skips_the_network() {
         e.process(frame, &mut out);
     }
     let drain = Denoiser::<Net>::SILENCE_DRAIN;
-    assert_eq!(drain, 8);
     for k in 0..SILENCE_SKIP_MAX + drain + 100 {
         e.process(&[0.0; HOP], &mut out);
         // Past the skip threshold and the drain the network does not run: its
@@ -499,9 +498,10 @@ fn digital_silence_skips_the_network() {
     assert!(energy > 0.1, "speech after silence was muted: {energy}");
 }
 
-/// A sound too quiet to keep the engine awake, heard just before it rests,
-/// comes out on time and never again. At full attenuation limit the output is
-/// the delayed input, so the same input without that sound is the oracle.
+/// A sound too quiet to keep the engine awake, heard at the end of the last
+/// hop before it rests, comes out on time and never again. At full attenuation
+/// limit the output is the delayed input, so the same input without that
+/// sound is the oracle. The deep filter's taps: `rest_drains_the_oldest_tap`.
 #[test]
 fn rest_leaves_no_sound_behind() {
     let run = |quiet_click: bool| {
@@ -509,7 +509,7 @@ fn rest_leaves_no_sound_behind() {
         e.atten_lim = 1.0;
         let mut input = vec![0.0f32; (SILENCE_SKIP_MAX as usize + 200) * HOP];
         if quiet_click {
-            input[(SILENCE_SKIP_MAX as usize - 1) * HOP + 100] = 0.005;
+            input[SILENCE_SKIP_MAX as usize * HOP - 1] = 0.005;
         }
         let wake = input.len() - 100 * HOP;
         input[wake] = 0.5;

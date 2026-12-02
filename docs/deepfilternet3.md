@@ -50,11 +50,12 @@ but it already spends under 2% of a core on DeepFilterNet3.
 - Skips the network after 2 s of digital silence (mean square below 1e-7,
   about -70 dBFS) and outputs zeros until the input returns, so a muted
   microphone costs almost nothing. The first 2 s still run the network to let
-  its recurrent state settle where continuous processing would leave it,
-  and eight more hops run on zero input, so the quiet sound held in the
-  analysis window, the spectrum buffers and the synthesis overlap comes out
-  on time instead of on the next sound. Freezing it after five frames changed the first 1.5 s of speech after a
-  mute, by up to -1.3 dB SI-SDR on DeepFilterNet3 at 20 dB SNR.
+  its recurrent state settle where continuous processing would leave it:
+  freezing the state after five frames changed the first 1.5 s of speech
+  after a mute, by up to -1.3 dB SI-SDR on DeepFilterNet3 at 20 dB SNR. Six
+  more hops then run on zero input, so the quiet sound held in the analysis
+  window, the deep filter's taps and the synthesis overlap comes out on time
+  instead of with the next sound.
 - Reports its current delay in samples on the `latency` output port, which
   PipeWire's filter-chain adds to the node's latency.
 - Shares the decoded weights between instances in one process and allocates

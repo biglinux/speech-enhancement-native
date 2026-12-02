@@ -136,11 +136,19 @@ impl<N: Network> Default for Denoiser<N> {
 impl<N: Network> Denoiser<N> {
     const SPEC_Y: usize = DF_ORDER + N::LOOKAHEAD;
     const SPEC_X: usize = DF_ORDER;
-    /// Hops processed on zero input after [`SILENCE_SKIP_MAX`], so the
-    /// analysis window, the spectrum buffers and the synthesis overlap let out
-    /// the quiet sound they hold on time instead of freezing it until the next
-    /// sound: eight for DeepFilterNet3.
-    pub const SILENCE_DRAIN: u32 = Self::SPEC_Y as u32 + 1;
+    /// Hops processed on zero input after [`SILENCE_SKIP_MAX`], so the quiet
+    /// sound the engine holds comes out on time instead of on the next sound:
+    /// one hop each for the analysis window and the synthesis overlap, and the
+    /// longer of the deep filter's older taps and the lookahead. Six for
+    /// DeepFilterNet3.
+    pub const SILENCE_DRAIN: u32 = {
+        let held = if DF_ORDER - 1 > N::LOOKAHEAD {
+            DF_ORDER - 1
+        } else {
+            N::LOOKAHEAD
+        };
+        (held + 2) as u32
+    };
 
     pub fn new() -> Self {
         let mut planner = RealFftPlanner::<f32>::new();
@@ -537,5 +545,77 @@ fn post_filter(nr: &[f32], ni: &[f32], er: &mut [f32], ei: &mut [f32], beta: f32
         let pf = beta_p1 / (1.0 + beta * ratio * ratio);
         er[i] *= pf;
         ei[i] *= pf;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps the spectrum, its deep filter reading only the oldest tap: the
+    /// longest the engine holds a sound.
+    struct OldestTap;
+
+    impl Network for OldestTap {
+        const LOOKAHEAD: usize = 2;
+        fn embedded() -> Self {
+            Self
+        }
+        fn reset(&mut self) {}
+        fn infer(
+            &mut self,
+            _: &[f32; NB_ERB],
+            _: &[f32; 2 * NB_DF],
+            erb_mask: &mut [f32; NB_ERB],
+            coefs: &mut [f32; DF_COEFS],
+        ) -> f32 {
+            erb_mask.fill(1.0);
+            coefs.fill(0.0);
+            for f in 0..NB_DF {
+                coefs[f * 2 * DF_ORDER] = 1.0;
+            }
+            0.0
+        }
+    }
+
+    /// A sound too quiet to keep the engine awake, at the end of the last hop
+    /// before it rests, leaves through the oldest deep-filter tap and the
+    /// synthesis overlap before the rest: after the wake the output matches
+    /// the same input without it.
+    #[test]
+    fn rest_drains_the_oldest_tap() {
+        let run = |quiet_click: bool| {
+            let mut e = Denoiser::<OldestTap>::new();
+            e.atten_lim = 0.0;
+            e.post_filter_beta = 0.0;
+            let mut input = vec![0.0f32; (SILENCE_SKIP_MAX as usize + 200) * HOP];
+            if quiet_click {
+                input[SILENCE_SKIP_MAX as usize * HOP - 1] = 0.005;
+            }
+            let wake = input.len() - 100 * HOP;
+            input[wake] = 0.5;
+            let mut out = vec![0.0f32; input.len()];
+            for (x, y) in input
+                .as_chunks::<HOP>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<HOP>().0)
+            {
+                e.process(x, y);
+            }
+            (out, wake)
+        };
+        let ((with, wake), (without, _)) = (run(true), run(false));
+        let click: f32 = with[..wake].iter().map(|x| x * x).sum();
+        let replay: f32 = with[wake..]
+            .iter()
+            .zip(&without[wake..])
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        assert!(
+            click > 0.5 * 0.005 * 0.005,
+            "the quiet click was lost: {click}"
+        );
+        assert!(replay < 1e-6 * click, "replay {replay} click {click}");
     }
 }
