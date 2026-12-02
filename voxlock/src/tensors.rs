@@ -3,6 +3,7 @@
 
 use crate::linear::Int8;
 use std::collections::HashMap;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// The release checkpoint is 109 MB; anything far larger is not a VoxLock model.
@@ -16,8 +17,17 @@ struct Entry {
     end: usize,
 }
 
+/// Where the tensor bytes are, from the given offset on: the file, read one
+/// tensor at a time so a load never holds the whole file beside the weights
+/// it makes, or a test's buffer.
+enum Source {
+    File(std::fs::File, u64),
+    #[cfg(test)]
+    Memory(Vec<u8>, usize),
+}
+
 pub struct Tensors {
-    data: Vec<u8>,
+    source: Source,
     index: HashMap<String, Entry>,
     /// Test weights: any name gives deterministic values scaled to its fan-in.
     #[cfg(test)]
@@ -27,65 +37,23 @@ pub struct Tensors {
 impl Tensors {
     pub fn read(path: &Path) -> Result<Self, String> {
         let failed = |e: String| format!("{}: {e}", path.display());
-        let bytes = std::fs::File::open(path)
-            .and_then(|file| crate::read_within(file, FILE_LIMIT))
-            .map_err(|e| failed(e.to_string()))?
-            .ok_or_else(|| failed(format!("more than {FILE_LIMIT} bytes, not a VoxLock model")))?;
-        Self::parse(bytes).map_err(failed)
-    }
-
-    fn parse(mut bytes: Vec<u8>) -> Result<Self, String> {
-        let head: [u8; 8] = bytes
-            .get(..8)
-            .and_then(|b| b.try_into().ok())
-            .ok_or("not a safetensors file")?;
-        let n = usize::try_from(u64::from_le_bytes(head)).map_err(|_| "header too large")?;
-        if n > HEADER_LIMIT || n > bytes.len() - 8 {
-            return Err("header length out of range".into());
+        let file = std::fs::File::open(path).map_err(|e| failed(e.to_string()))?;
+        let len = file.metadata().map_err(|e| failed(e.to_string()))?.len();
+        if len > FILE_LIMIT {
+            return Err(failed(format!(
+                "more than {FILE_LIMIT} bytes, not a VoxLock model"
+            )));
         }
-        let header: serde_json::Value =
-            serde_json::from_slice(&bytes[8..8 + n]).map_err(|e| format!("header: {e}"))?;
-        let header = header.as_object().ok_or("header is not an object")?;
-        let data_len = bytes.len() - 8 - n;
-        let mut index = HashMap::new();
-        for (name, t) in header {
-            if name == "__metadata__" {
-                continue;
-            }
-            let bad = || format!("tensor {name}: malformed entry");
-            let dtype = t["dtype"].as_str().ok_or_else(bad)?.to_owned();
-            let shape = t["shape"]
-                .as_array()
-                .ok_or_else(bad)?
-                .iter()
-                .map(|d| {
-                    d.as_u64()
-                        .and_then(|d| usize::try_from(d).ok())
-                        .ok_or_else(bad)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let offsets = t["data_offsets"].as_array().ok_or_else(bad)?;
-            let [start, end] = offsets.as_slice() else {
-                return Err(bad());
-            };
-            let offset = |v: &serde_json::Value| v.as_u64().and_then(|v| usize::try_from(v).ok());
-            let (start, end) = offset(start).zip(offset(end)).ok_or_else(bad)?;
-            if start > end || end > data_len {
-                return Err(format!("tensor {name}: byte range outside the file"));
-            }
-            index.insert(
-                name.clone(),
-                Entry {
-                    dtype,
-                    shape,
-                    start,
-                    end,
-                },
-            );
-        }
-        bytes.drain(..8 + n);
+        let mut head = [0u8; 8];
+        file.read_exact_at(&mut head, 0)
+            .map_err(|_| failed("not a safetensors file".into()))?;
+        let n = header_len(head, len)?;
+        let mut header = vec![0u8; n];
+        file.read_exact_at(&mut header, 8)
+            .map_err(|e| failed(e.to_string()))?;
+        let index = index_of(&header, len - 8 - n as u64).map_err(failed)?;
         Ok(Self {
-            data: bytes,
+            source: Source::File(file, 8 + n as u64),
             index,
             #[cfg(test)]
             synthetic: false,
@@ -93,9 +61,24 @@ impl Tensors {
     }
 
     #[cfg(test)]
+    fn parse(bytes: Vec<u8>) -> Result<Self, String> {
+        let head: [u8; 8] = bytes
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .ok_or("not a safetensors file")?;
+        let n = header_len(head, bytes.len() as u64)?;
+        let index = index_of(&bytes[8..8 + n], (bytes.len() - 8 - n) as u64)?;
+        Ok(Self {
+            source: Source::Memory(bytes, 8 + n),
+            index,
+            synthetic: false,
+        })
+    }
+
+    #[cfg(test)]
     pub fn synthetic() -> Self {
         Self {
-            data: Vec::new(),
+            source: Source::Memory(Vec::new(), 0),
             index: HashMap::new(),
             synthetic: true,
         }
@@ -152,7 +135,7 @@ impl Tensors {
             return Err(format!("tensor {name}: not int8 rows of the engine"));
         }
         Ok(Int8 {
-            q: q.iter().map(|&b| b as i8).collect(),
+            q: q.into_iter().map(|b| b as i8).collect(),
             scale,
             rows,
             cols,
@@ -167,7 +150,7 @@ impl Tensors {
         dtype: &str,
         shape: &[usize],
         size: usize,
-    ) -> Result<&[u8], String> {
+    ) -> Result<Vec<u8>, String> {
         let e = self
             .index
             .get(name)
@@ -183,26 +166,96 @@ impl Tensors {
                 "tensor {name}: byte range does not match its shape"
             ));
         }
-        Ok(&self.data[e.start..e.end])
+        self.range(e)
     }
 
-    /// Every tensor: name, dtype, shape and bytes, in name order.
-    pub fn entries(&self) -> Vec<(&str, &str, &[usize], &[u8])> {
+    /// The bytes of `e`, read from the file now.
+    fn range(&self, e: &Entry) -> Result<Vec<u8>, String> {
+        match &self.source {
+            Source::File(file, base) => {
+                let mut bytes = vec![0u8; e.end - e.start];
+                file.read_exact_at(&mut bytes, base + e.start as u64)
+                    .map_err(|err| format!("reading a tensor: {err}"))?;
+                Ok(bytes)
+            }
+            #[cfg(test)]
+            Source::Memory(bytes, base) => Ok(bytes[base + e.start..base + e.end].to_vec()),
+        }
+    }
+
+    /// Every tensor's name, dtype and shape, in name order.
+    pub fn entries(&self) -> Vec<(&str, &str, &[usize])> {
         let mut out: Vec<_> = self
             .index
             .iter()
-            .map(|(n, e)| {
-                (
-                    n.as_str(),
-                    e.dtype.as_str(),
-                    e.shape.as_slice(),
-                    &self.data[e.start..e.end],
-                )
-            })
+            .map(|(n, e)| (n.as_str(), e.dtype.as_str(), e.shape.as_slice()))
             .collect();
         out.sort_by_key(|e| e.0);
         out
     }
+
+    /// The bytes of tensor `name` as the file stores them.
+    pub fn raw(&self, name: &str) -> Result<Vec<u8>, String> {
+        let e = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("tensor {name} is missing"))?;
+        self.range(e)
+    }
+}
+
+/// The header's length, from the file's first 8 bytes, within a file of `len`.
+fn header_len(head: [u8; 8], len: u64) -> Result<usize, String> {
+    let n = u64::from_le_bytes(head);
+    if n > HEADER_LIMIT as u64 || n > len.saturating_sub(8) {
+        return Err("header length out of range".into());
+    }
+    Ok(n as usize)
+}
+
+/// Each tensor's entry in the JSON `header`, whose byte ranges must lie in
+/// `data_len` bytes of tensor data.
+fn index_of(header: &[u8], data_len: u64) -> Result<HashMap<String, Entry>, String> {
+    let header: serde_json::Value =
+        serde_json::from_slice(header).map_err(|e| format!("header: {e}"))?;
+    let header = header.as_object().ok_or("header is not an object")?;
+    let mut index = HashMap::new();
+    for (name, t) in header {
+        if name == "__metadata__" {
+            continue;
+        }
+        let bad = || format!("tensor {name}: malformed entry");
+        let dtype = t["dtype"].as_str().ok_or_else(bad)?.to_owned();
+        let shape = t["shape"]
+            .as_array()
+            .ok_or_else(bad)?
+            .iter()
+            .map(|d| {
+                d.as_u64()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .ok_or_else(bad)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let offsets = t["data_offsets"].as_array().ok_or_else(bad)?;
+        let [start, end] = offsets.as_slice() else {
+            return Err(bad());
+        };
+        let offset = |v: &serde_json::Value| v.as_u64().and_then(|v| usize::try_from(v).ok());
+        let (start, end) = offset(start).zip(offset(end)).ok_or_else(bad)?;
+        if start > end || end as u64 > data_len {
+            return Err(format!("tensor {name}: byte range outside the file"));
+        }
+        index.insert(
+            name.clone(),
+            Entry {
+                dtype,
+                shape,
+                start,
+                end,
+            },
+        );
+    }
+    Ok(index)
 }
 
 /// How many values `shape` holds; a product past `usize` is refused.

@@ -20,10 +20,11 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
         header.insert(name, entry);
         data.extend_from_slice(bytes);
     };
-    for (name, dtype, shape, bytes) in t.entries() {
+    for (name, dtype, shape) in t.entries() {
         if unread(name) {
             continue;
         }
+        let bytes = t.raw(name)?;
         if (name.starts_with("sep_model.") || HEAD.contains(&name))
             && dtype == "F32"
             && shape.len() >= 2
@@ -34,7 +35,7 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
             put(format!("{name}.q"), "I8", &[m.rows, m.cols], &q);
             put(format!("{name}.scale"), "F32", &[m.rows], &scale);
         } else {
-            put(name.to_owned(), dtype, shape, bytes);
+            put(name.to_owned(), dtype, shape, &bytes);
         }
     }
     let mut head = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
