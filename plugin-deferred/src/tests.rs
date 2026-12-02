@@ -334,7 +334,10 @@ fn late_worker_delays_then_catches_up() {
     host.play(&vec![0.0; SETTLE + 48_000], block, Pace::Drain);
     let (still, _) = host.play(&vec![0.5; 9_600], block, Pace::Drain);
     let first = still.iter().position(|&v| v == 0.5).expect("the loud part");
-    assert!(first > slack + WORK_BLOCK, "{first} frames late, slack {slack}");
+    assert!(
+        first > slack + WORK_BLOCK,
+        "{first} frames late, slack {slack}"
+    );
     // `SETTLE` of sound without a late worker, then a pause: back to the slack.
     host.play(&vec![0.5; SETTLE], block, Pace::Drain);
     host.play(&vec![0.0; 48_000], block, Pace::Drain);
