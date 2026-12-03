@@ -189,6 +189,7 @@ context.modules = [
                   label = "deep_filter_net3_rs_mono_deferred"
                   control = { "Attenuation Limit (dB)" = 100.0 } }
             ]
+            outputs = [ "dfn:Audio Out" ]
         }
         capture.props = {
             node.name = "capture.dfn3" node.passive = true
@@ -203,7 +204,9 @@ context.modules = [
 ]
 ```
 
-For DPDFNet use `libdpdfnet_native` / `dpdfnet_native_48hr_deferred`. The
+The `_deferred` labels also output their input delayed, so the graph names
+the processed output. For DPDFNet use `libdpdfnet_native` /
+`dpdfnet_native_48hr_deferred` and `outputs = [ "dfn:Output" ]`. The
 plain labels run on the host's thread, for hosts that process files faster
 than real time, such as ffmpeg.
 

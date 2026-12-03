@@ -310,6 +310,7 @@ it learned the voice after 30–35 s; until then the audio passes through.
 filter.graph = {
     nodes = [ { type = ladspa name = voxlock
                 plugin = /usr/lib/ladspa/libvoxlock.so label = voxlock_native_deferred } ]
+    outputs = [ "voxlock:Output" ]
 }
 ```
 
