@@ -2,6 +2,7 @@
 members = [
     "ops",
     "plugin-guard",
+    "plugin-deferred",
     "deepfilternet3/dfn3-plugin",
     "deepfilternet3/dfn3-ladspa",
     "deepfilternet3/dfn3-tools",

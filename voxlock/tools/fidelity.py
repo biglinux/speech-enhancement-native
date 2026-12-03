@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import multiprocessing
 import os
@@ -22,7 +23,6 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-
 from reference import Chunk, Numerics, load_safetensors
 
 SR = 16000
@@ -44,8 +44,12 @@ def parse_choice(spec: str) -> tuple[str, Numerics]:
             num.per_layer.update({pattern: key for pattern in value.split("+")})
         elif key == "float_weights":
             num.float_weights += value.split("+")
-        elif hasattr(num, key):
+        elif value in Numerics.OPTIONS.get(key, ()):
             setattr(num, key, value)
+        elif key in Numerics.OPTIONS:
+            raise SystemExit(
+                f"{key} must be one of {Numerics.OPTIONS[key]}, not {value!r} in {spec!r}"
+            )
         else:
             raise SystemExit(f"unknown key {key!r} in {spec!r}")
     return name, num
@@ -82,21 +86,35 @@ def score(job: tuple[str, str, float, list[str], bool]) -> dict:
 
     path, cache, seconds, specs, write, against = job
     names = ["onnx-fp32"] + [parse_choice(spec)[0] for spec in specs]
-    if write and all((Path(path).parent / f"{n}.wav").exists() for n in names):
+
+    def written(name: str) -> Path:
+        # Beside the recording, under its own stem: two in one folder keep theirs.
+        return Path(path).with_name(f"{Path(path).stem}.{name}.wav")
+
+    if write and all(written(n).exists() for n in names):
         return {"file": path}
     vl = _state["vl"]
     x = load_audio(path)[: int(seconds * SR)] if seconds else load_audio(path)
+    # Keyed by the recording, the length and the reference model's file, so
+    # another snapshot does not read this one's outputs.
+    onnx = _state["snapshot"] / "onnx" / "v2"
+    model = max((f.stat().st_mtime_ns, f.stat().st_size) for f in onnx.glob("*.onnx"))
+    # A digest of the identity, as a long path would pass the name limit.
+    identity = f"{Path(path).resolve()}\0{seconds:g}\0{model[0]}\0{model[1]}"
     ref_path = Path(cache) / (
-        str(Path(path).resolve()).strip("/").replace("/", "_") + f"_{seconds:g}.npy"
+        hashlib.sha256(identity.encode(errors="surrogateescape")).hexdigest() + ".npy"
     )
     if ref_path.exists():
         ref = np.load(ref_path)
     else:
         vl.chunk = _state["onnx_chunk"]
         ref = vl.isolate(x)
-        np.save(ref_path, ref)
+        # Published whole: another worker on the same recording reads no part.
+        tmp = ref_path.with_name(f"{ref_path.name}.{os.getpid()}.tmp.npy")
+        np.save(tmp, ref)
+        os.replace(tmp, ref_path)
     if write:
-        sf.write(Path(path).parent / "onnx-fp32.wav", ref, SR)
+        sf.write(written("onnx-fp32"), ref, SR)
     outputs = {}
     for spec in specs:
         name, num = parse_choice(spec)
@@ -116,7 +134,7 @@ def score(job: tuple[str, str, float, list[str], bool]) -> dict:
             vl.chunk = _state["chunks"][spec]
             y = vl.isolate(x)
         if write:
-            sf.write(Path(path).parent / f"{name}.wav", y, SR)
+            sf.write(written(name), y, SR)
         outputs[name] = y
     if against:
         ref = outputs.pop(against)
@@ -168,10 +186,20 @@ def main() -> None:
     for pattern in a.audio:
         found = sorted(glob.glob(pattern))
         files += found[: a.limit] if a.limit else found
+    # Overlapping globs name a recording once.
+    files = list(dict.fromkeys(str(Path(f).resolve()) for f in files))
     if not files:
         raise SystemExit("no recordings match --audio")
     a.cache.mkdir(parents=True, exist_ok=True)
-    names = [n for n in (parse_choice(s)[0] for s in a.choice) if n != a.against]
+    chosen = [parse_choice(s)[0] for s in a.choice]
+    clash = {n for n in chosen if chosen.count(n) > 1} | (
+        {"file", "onnx-fp32"} & set(chosen)
+    )
+    if clash:
+        raise SystemExit(
+            f"--choice names must be unique and not file or onnx-fp32: {sorted(clash)}"
+        )
+    names = [n for n in chosen if n != a.against]
     if a.against and len(names) == len(a.choice):
         raise SystemExit(f"--against {a.against}: no such choice")
     rows = []

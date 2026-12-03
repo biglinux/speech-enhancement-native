@@ -25,7 +25,7 @@ pub(crate) struct Engine {
     fifo_mic: Vec<f32>, // 16 kHz, awaiting a full hop
     fifo_ref: Vec<f32>,
     fifo_out: Vec<f32>,     // 48 kHz, awaiting emit
-    lpf: Vec<f32>,          // 7.6 kHz low-pass prototype (complement gives the hi band)
+    lpf_reversed: Vec<f32>, // 7.6 kHz low-pass prototype, last tap first (complement gives the hi band)
     mic_hist: Box<[f32]>,   // raw 48 kHz mic ring, indexed by absolute sample count
     in_count: usize,        // total mic samples pushed
     out_count: usize,       // total samples emitted
@@ -74,7 +74,10 @@ impl Engine {
             fifo_mic: Vec::with_capacity(2 * Streamer::HOP),
             fifo_ref: Vec::with_capacity(2 * Streamer::HOP),
             fifo_out,
-            lpf: ops::resample::lpf_prototype_48k(),
+            lpf_reversed: ops::resample::lpf_prototype_48k()
+                .into_iter()
+                .rev()
+                .collect(),
             mic_hist: vec![0.0; MIC_RING].into_boxed_slice(),
             in_count: 0,
             out_count: 0,
@@ -107,7 +110,7 @@ impl Engine {
             fifo_mic,
             fifo_ref,
             fifo_out,
-            lpf: _,
+            lpf_reversed: _,
             mic_hist,
             in_count,
             out_count,
@@ -156,11 +159,16 @@ impl Engine {
         if bi < d {
             return 0.0; // startup: not enough history yet
         }
-        let taps = self.lpf.len();
-        let mut lp = 0.0;
-        for k in 0..taps {
-            lp += self.lpf[k] * hist[((bi + d - k as i64) as usize) % MIC_RING];
-        }
+        // The window ends at `bi + d`; oldest first, it meets the taps reversed.
+        let taps = self.lpf_reversed.len();
+        let start = (bi + d + 1) as usize - taps;
+        let s = start % MIC_RING;
+        let lp = if s + taps <= MIC_RING {
+            ops::vdot_f32(&self.lpf_reversed, &hist[s..s + taps])
+        } else {
+            let (old, new) = self.lpf_reversed.split_at(MIC_RING - s);
+            ops::vdot_f32(old, &hist[s..]) + ops::vdot_f32(new, &hist[..new.len()])
+        };
         hist[bi as usize % MIC_RING] - lp
     }
 
@@ -252,7 +260,7 @@ impl Engine {
             } else {
                 oe
             };
-            let g = if me > 1e-9 {
+            let g = if !self.streamer.resting() && me > 1e-9 {
                 (oe / me).sqrt().clamp(0.0, 50.0) as f32
             } else {
                 1.0
@@ -309,16 +317,8 @@ impl Engine {
 }
 
 #[cfg(test)]
-pub(crate) const TEST_MODEL: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../model/localvqe-pi-aec-v1-49k-f32.gguf"
-);
-
-#[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
-    let path = std::env::var("AEC_GTCRN_GGUF").unwrap_or_else(|_| TEST_MODEL.into());
-    let model = Model::load(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    Engine::new(model).unwrap()
+    Engine::new(crate::test_model::model()).unwrap()
 }
 
 #[cfg(test)]
@@ -465,6 +465,36 @@ mod split_band_tests {
         (acc / (e - s) as f32).sqrt()
     }
 
+    /// The high band is the sample minus the direct 193-tap low-pass sum,
+    /// for windows that wrap the ring and windows that do not.
+    #[test]
+    fn hi_band_matches_direct_convolution() {
+        let eng = test_engine();
+        let lpf = ops::resample::lpf_prototype_48k();
+        let d = ops::resample::LPF_DELAY;
+        let mut state = 5u32;
+        let x: Vec<f32> = (0..2 * super::MIC_RING)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / 16_777_216.0 - 0.5
+            })
+            .collect();
+        // The ring holds absolute samples MIC_RING / 2 .. 3 * MIC_RING / 2.
+        let span = super::MIC_RING / 2..3 * super::MIC_RING / 2;
+        let mut hist = vec![0.0f32; super::MIC_RING];
+        for i in span.clone() {
+            hist[i % super::MIC_RING] = x[i];
+        }
+        for bi in span.start + lpf.len()..span.end - d {
+            let low: f64 = (0..lpf.len())
+                .map(|k| f64::from(lpf[k]) * f64::from(x[bi + d - k]))
+                .sum();
+            let want = f64::from(x[bi]) - low;
+            let got = f64::from(eng.band_hi(&hist, bi as i64));
+            assert!((got - want).abs() < 1e-5, "sample {bi}: {got} vs {want}");
+        }
+    }
+
     #[test]
     fn hi_band_is_the_complement() {
         let inrms = 0.2 / 2f32.sqrt();
@@ -526,6 +556,28 @@ mod split_band_tests {
         assert!(
             oi > 0.5 * mi,
             "12 kHz tone lost: out RMS {oi:.4} vs in {mi:.4}"
+        );
+    }
+
+    /// A low band quiet enough to rest the network says nothing about echo,
+    /// so the high band above it passes undiminished.
+    #[test]
+    fn high_band_survives_a_resting_network() {
+        let n = 4 * 48_000;
+        // The tone leaks into the 16 kHz band about 62 dB down: low enough.
+        let mic: Vec<f32> = sine(12000.0, 0.05, n)
+            .iter()
+            .zip(sine(1000.0, 1e-4, n))
+            .map(|(h, l)| h + l)
+            .collect();
+        let out = drive(&mut test_engine(), &mic, &vec![0.0; n]);
+        let tail = 3 * 48_000;
+        let (_, mhi) = band_energies(&mic[tail..]);
+        let (_, ohi) = band_energies(&out[tail..]);
+        let keep_hi = (ohi / mhi.max(1e-12)).sqrt();
+        assert!(
+            keep_hi > 0.8,
+            "high band ducked while resting: {keep_hi:.2}x"
         );
     }
 

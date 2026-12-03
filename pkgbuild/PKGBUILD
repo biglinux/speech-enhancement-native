@@ -48,6 +48,7 @@ package_deepfilternet3-native() {
     pkgdesc='DeepFilterNet3 noise suppression with a Silero or FireRedVAD voice gate, native int8/SIMD Rust engine (LADSPA plugins)'
     license=('MIT OR Apache-2.0')
     depends=('libgcc' 'glibc')
+    optdepends=('rtkit: real-time priority for the worker thread')
     # Transition from deepfilternet-quantized-ladspa, which also held the AEC:
     # the unversioned provides keeps its dependants installable and does not
     # match the versioned conflicts below.
@@ -72,6 +73,7 @@ package_dpdfnet-native() {
     pkgdesc='DPDFNet-2 48 kHz HR noise suppression, native int8/SIMD Rust engine (LADSPA plugin and multithreaded file tool)'
     license=('MIT OR Apache-2.0' 'Apache-2.0')
     depends=('libgcc' 'glibc')
+    optdepends=('rtkit: real-time priority for the worker thread')
 
     cd "${srcdir}/${pkgbase}" || return
     install -Dm755 target/release/libdpdfnet_native.so "${pkgdir}/usr/lib/ladspa/libdpdfnet_native.so"
@@ -104,6 +106,7 @@ package_voxlock-native() {
     pkgdesc='VoxLock target-speaker extraction and pyannote speaker diarization, native int8/SIMD Rust engine (LADSPA plugin and file tools)'
     license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
+    optdepends=('rtkit: real-time priority for the worker thread')
 
     cd "${srcdir}/${pkgbase}" || return
     install -Dm755 target/release/libvoxlock.so "${pkgdir}/usr/lib/ladspa/libvoxlock.so"

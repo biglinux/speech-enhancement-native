@@ -27,6 +27,8 @@ pub enum Separate {
     /// Those with a hop of this mean square or more in their window, which shows
     /// it three hops before the frame's output does.
     Loud(f32),
+    /// None: the input passes, as late as separated output.
+    Never,
 }
 
 pub struct Stream {
@@ -47,6 +49,7 @@ pub struct Stream {
     /// stream started.
     separating: bool,
     fresh: bool,
+    frames_separated: u64,
 }
 
 impl Stream {
@@ -78,9 +81,16 @@ impl Stream {
             len: 0,
             separating: false,
             fresh: true,
+            frames_separated: 0,
         };
         s.reset();
         s
+    }
+
+    /// Lets the separator ask RTKit for its workers' priority (see
+    /// [`Separator::allow_blocking`]).
+    pub fn allow_blocking(&mut self) {
+        self.sep.allow_blocking();
     }
 
     /// Starts a new stream: silent history, empty overlap-add, fresh LSTM state.
@@ -132,6 +142,11 @@ impl Stream {
         }
     }
 
+    /// Frames run through the separator since the stream was made.
+    pub fn frames_separated(&self) -> u64 {
+        self.frames_separated
+    }
+
     /// Whether the last hop ran through the separator.
     #[cfg(test)]
     pub fn separating(&self) -> bool {
@@ -158,6 +173,7 @@ impl Stream {
                 && match which {
                     Separate::Always => true,
                     Separate::Loud(_) => loud[t..t + WARMUP + 1].contains(&true),
+                    Separate::Never => false,
                 }
         });
         let mut t = 0;
@@ -194,6 +210,7 @@ impl Stream {
             }
             self.separating = true;
         }
+        self.frames_separated += (b - a) as u64;
         let at = (WARMUP + a) * HOP;
         let wav = &self.input[at..at + (b - a - 1) * HOP + N_FFT];
         self.sep
@@ -239,12 +256,15 @@ fn add(ola: &mut [f32], frame: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{synthetic_model, synthetic_speech};
+    use crate::tests::{skipped, synthetic_model, synthetic_speech};
 
     // Any block partition gives the samples `isolate`'s arithmetic gives for the
     // input behind a window of silence, `DELAY` samples late.
     #[test]
     fn matches_whole_signal_overlap_add() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let x = synthetic_speech(16000 + 77);
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
@@ -285,6 +305,9 @@ mod tests {
     // separator started three frames before it; the hops before pass through.
     #[test]
     fn resumes_three_frames_back() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let x = synthetic_speech(12000);
@@ -327,6 +350,9 @@ mod tests {
     // the frame's output does, and still while the output reaches it.
     #[test]
     fn separates_loud_input_unprompted() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let (onset, end) = (30 * HOP + 17, 30 * HOP + 17 + 6000);
@@ -351,11 +377,31 @@ mod tests {
         }
     }
 
+    // `Never` passes even loud speech, which `Always` separates.
+    #[test]
+    fn never_passes_loud_input() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let x = synthetic_speech(20 * HOP);
+        for (which, separates) in [(Separate::Never, false), (Separate::Always, true)] {
+            let mut stream = Stream::new(&model);
+            let (mut y, mut sep) = (vec![0.0; x.len()], vec![false; x.len()]);
+            stream.process(&model, Some(&voice), which, &x, &mut y, &mut sep);
+            assert_eq!(sep[DELAY..].iter().any(|&s| s), separates);
+        }
+    }
+
     // Separating, pausing and separating again gives what one separator running
     // through the pause gives, from the hop after it on: its state carries over,
     // and the three frames before the hop warm the overlap-add up.
     #[test]
     fn keeps_its_state_across_a_rest() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let x = synthetic_speech(16_000);
@@ -395,6 +441,9 @@ mod tests {
 
     #[test]
     fn passes_input_through_without_voice() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let x = synthetic_speech(3000);
         let mut stream = Stream::new(&model);

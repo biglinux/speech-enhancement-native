@@ -4,23 +4,14 @@
 //! global allocator is armed around runs long enough for a GCC-PHAT update.
 #[path = "../../../testdata/heap_calls.rs"]
 mod heap_calls;
+#[path = "../src/test_model.rs"]
+mod test_model;
 
 use gtcrn_aec::daf::Daf;
 use gtcrn_aec::{Model, Streamer};
 use heap_calls::heap_calls;
 
 const HOP: usize = Streamer::HOP;
-
-fn model() -> Model {
-    let path = std::env::var("AEC_GTCRN_GGUF").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../model/localvqe-pi-aec-v1-49k-f32.gguf"
-        )
-        .into()
-    });
-    Model::load(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
-}
 
 /// Deterministic echo plus near-end speech stand-in, `n` samples at 16 kHz.
 fn fixed_io(n: usize) -> (Vec<f32>, Vec<f32>) {
@@ -48,7 +39,7 @@ fn fixed_io(n: usize) -> (Vec<f32>, Vec<f32>) {
 
 #[test]
 fn warm_daf_process_never_allocates() {
-    let m = model();
+    let m = test_model::model();
     let mut daf = Daf::new(&m.w).expect("daf");
     let block = 128;
     let (mic, reference) = fixed_io(64_000);
@@ -70,7 +61,7 @@ fn warm_daf_process_never_allocates() {
 
 #[test]
 fn warm_process_hop_never_allocates() {
-    let m = model();
+    let m = test_model::model();
     let mut s = Streamer::new(&m).unwrap();
     let (mic, reference) = fixed_io(HOP * 270);
     let mut hops = mic.as_chunks().0.iter().zip(reference.as_chunks().0);
@@ -89,7 +80,7 @@ fn warm_process_hop_never_allocates() {
 // data thread, so its scratch must belong to the instance, not to a thread.
 #[test]
 fn other_thread_first_hops_never_allocate() {
-    let m = model();
+    let m = test_model::model();
     let mut s = Streamer::new(&m).unwrap();
     let (mic, reference) = fixed_io(HOP * 170);
     for (mic, reference) in mic

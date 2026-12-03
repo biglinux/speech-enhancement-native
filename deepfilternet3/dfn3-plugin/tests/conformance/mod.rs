@@ -480,10 +480,12 @@ fn digital_silence_skips_the_network() {
     for frame in &hops[..100] {
         e.process(frame, &mut out);
     }
-    for k in 0..SILENCE_SKIP_MAX + 100 {
+    let drain = Denoiser::<Net>::SILENCE_DRAIN;
+    for k in 0..SILENCE_SKIP_MAX + drain + 100 {
         e.process(&[0.0; HOP], &mut out);
-        // Past the skip threshold the network does not run: its LSNR is the floor.
-        if k >= SILENCE_SKIP_MAX {
+        // Past the skip threshold and the drain the network does not run: its
+        // LSNR is the floor.
+        if k >= SILENCE_SKIP_MAX + drain {
             assert_eq!(e.lsnr, -15.0, "hop {k} ran the network");
             assert!(out.iter().all(|&v| v == 0.0));
         }
@@ -494,6 +496,47 @@ fn digital_silence_skips_the_network() {
         energy += out.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
     }
     assert!(energy > 0.1, "speech after silence was muted: {energy}");
+}
+
+/// A sound too quiet to keep the engine awake, heard at the end of the last
+/// hop before it rests, comes out on time and never again. At full attenuation
+/// limit the output is the delayed input, so the same input without that
+/// sound is the oracle. The deep filter's taps: `rest_drains_the_oldest_tap`.
+#[test]
+fn rest_leaves_no_sound_behind() {
+    let run = |quiet_click: bool| {
+        let mut e = Denoiser::<Net>::new();
+        e.atten_lim = 1.0;
+        let mut input = vec![0.0f32; (SILENCE_SKIP_MAX as usize + 200) * HOP];
+        if quiet_click {
+            input[SILENCE_SKIP_MAX as usize * HOP - 1] = 0.005;
+        }
+        let wake = input.len() - 100 * HOP;
+        input[wake] = 0.5;
+        let mut out = vec![0.0f32; input.len()];
+        for (x, y) in input
+            .as_chunks::<HOP>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<HOP>().0)
+        {
+            e.process(x, y);
+        }
+        (out, wake)
+    };
+    let ((with, wake), (without, _)) = (run(true), run(false));
+    let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+    let click = energy(&with[..wake]);
+    let replay: f32 = with[wake..]
+        .iter()
+        .zip(&without[wake..])
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum();
+    assert!(
+        click > 0.5 * 0.005 * 0.005,
+        "the quiet click was lost: {click}"
+    );
+    assert!(replay < 1e-2 * click, "replay {replay} click {click}");
 }
 
 /// Golden regression: the engine output on a fixed input must stay within 60 dB SDR

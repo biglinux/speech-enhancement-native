@@ -20,10 +20,11 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
         header.insert(name, entry);
         data.extend_from_slice(bytes);
     };
-    for (name, dtype, shape, bytes) in t.entries() {
+    for (name, dtype, shape) in t.entries() {
         if unread(name) {
             continue;
         }
+        let bytes = t.raw(name)?;
         if (name.starts_with("sep_model.") || HEAD.contains(&name))
             && dtype == "F32"
             && shape.len() >= 2
@@ -34,7 +35,7 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
             put(format!("{name}.q"), "I8", &[m.rows, m.cols], &q);
             put(format!("{name}.scale"), "F32", &[m.rows], &scale);
         } else {
-            put(name.to_owned(), dtype, shape, bytes);
+            put(name.to_owned(), dtype, shape, &bytes);
         }
     }
     let mut head = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
@@ -43,10 +44,23 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
     let mut file = (head.len() as u64).to_le_bytes().to_vec();
     file.extend_from_slice(&head);
     file.extend_from_slice(&data);
-    let tmp = out.with_added_extension("tmp");
-    std::fs::write(&tmp, &file)
-        .and_then(|()| std::fs::rename(&tmp, out))
-        .map_err(|e| format!("{}: {e}", out.display()))
+    // Made new beside `out` for this process alone, so neither the checkpoint
+    // nor another conversion's file is overwritten or renamed away.
+    let tmp = out.with_added_extension(format!("{}.tmp", std::process::id()));
+    let failed = |e: std::io::Error| format!("{}: {e}", out.display());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(failed)?;
+    // Removed on failure only once this call made it: one that exists
+    // already is another's.
+    let written =
+        std::io::Write::write_all(&mut f, &file).and_then(|()| std::fs::rename(&tmp, out));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(failed)
 }
 
 /// The embedding head's matrices, read as int8 rows.
@@ -71,8 +85,7 @@ mod tests {
     // counters go, and everything else is copied.
     #[test]
     fn stores_the_engines_rows() {
-        let dir = std::env::temp_dir().join(format!("voxlock-bundle-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::private_dir("bundle");
         let w = [0.5f32, -1.0, 0.25, 2.0, 0.0, -0.75];
         let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let mut data = f32s(&w);

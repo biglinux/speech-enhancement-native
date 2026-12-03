@@ -1,0 +1,15 @@
+[package]
+name = "plugin-deferred"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A LADSPA plugin's processing on a worker thread behind elastic sample queues"
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+plugin-guard = { path = "../plugin-guard" }
+
+[lints]
+workspace = true

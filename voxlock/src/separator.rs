@@ -8,14 +8,14 @@
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
 use crate::linear::{Int8, Linear, Work};
 use crate::math::{layer_norm, sigmoid, softmax, tanh_all};
+use crate::placement::{Placement, caller_priority, share_priority};
 use crate::tensors::Tensors;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use plugin_guard::no_unwind;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -467,6 +467,8 @@ unsafe impl Sync for Job<'_> {}
 struct Mailbox {
     job: AtomicPtr<Job<'static>>,
     stop: AtomicBool,
+    /// The worker's thread id, 0 until it runs.
+    tid: AtomicI32,
 }
 
 struct Worker {
@@ -490,8 +492,15 @@ pub struct Separator {
     workers: Vec<Worker>,
     /// Frames per call at most.
     capacity: usize,
-    /// Whether the workers run at the caller's scheduling priority yet.
-    prioritized: bool,
+    /// Whether the workers were given the caller's priority yet.
+    shared: bool,
+    /// The caller's real-time priority they were last given, `None` for none.
+    shared_priority: Option<u32>,
+    /// Each worker's claim on that priority.
+    claims: Vec<Option<plugin_deferred::Realtime>>,
+    /// Whether the caller may ask RTKit's broker, which allocates: a deferred
+    /// plugin's worker, no host's audio thread.
+    may_block: bool,
     /// Live audio's one worker follows the caller; pinned workers stay put.
     placement: Option<Placement>,
     /// The CPU the caller takes during each call, beside the pinned workers.
@@ -532,6 +541,7 @@ impl Separator {
                 let mailbox = Arc::new(Mailbox {
                     job: AtomicPtr::new(std::ptr::null_mut()),
                     stop: AtomicBool::new(false),
+                    tid: AtomicI32::new(0),
                 });
                 let mut scratch = Scratch::new(model, capacity);
                 let mb = Arc::clone(&mailbox);
@@ -539,6 +549,8 @@ impl Separator {
                 let thread = std::thread::Builder::new()
                     .name("voxlock".into())
                     .spawn(move || {
+                        // SAFETY: no preconditions.
+                        mb.tid.store(unsafe { libc::gettid() }, Ordering::Release);
                         if let Some(cpu) = pin {
                             ops::cpus::pin(cpu);
                         }
@@ -548,6 +560,7 @@ impl Separator {
                 Worker { thread, mailbox }
             })
             .collect();
+        let claims = (1..threads).map(|_| None).collect();
         Self {
             scratch: Scratch::new(model, capacity),
             x: vec![0.0; vectors * FEAT],
@@ -560,7 +573,10 @@ impl Separator {
             c: vec![0.0; state],
             workers,
             capacity,
-            prioritized: false,
+            shared: false,
+            shared_priority: None,
+            claims,
+            may_block: false,
             placement: None,
             caller_cpu: None,
         }
@@ -569,6 +585,12 @@ impl Separator {
     /// Frames per call at most.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Lets [`Self::frames`] ask RTKit's broker to raise the workers, on a
+    /// caller that is no host's audio thread.
+    pub fn allow_blocking(&mut self) {
+        self.may_block = true;
     }
 
     /// Forgets the stream: the time LSTMs start again from zero.
@@ -590,11 +612,19 @@ impl Separator {
         // Kept beside its pinned workers for the call only, so that a separator
         // made later on this thread does not spawn its workers onto this CPU.
         let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
-        if !self.prioritized {
-            for w in &self.workers {
-                share_priority(&w.thread);
+        // The workers follow the caller's priority as it changes: raised once
+        // RTKit answers it, ordinary again once it gives real time up.
+        let priority = caller_priority();
+        let tid = |w: &Worker| w.mailbox.tid.load(Ordering::Acquire);
+        // A worker that has not run yet gets its priority on a later call.
+        if (!self.shared || self.shared_priority != priority)
+            && self.workers.iter().all(|w| tid(w) != 0)
+        {
+            for (w, claim) in self.workers.iter().zip(&mut self.claims) {
+                share_priority(tid(w), priority, claim, self.may_block);
             }
-            self.prioritized = true;
+            self.shared = true;
+            self.shared_priority = priority;
         }
         let job = Job {
             model,
@@ -619,36 +649,69 @@ impl Separator {
             groups: self.workers.len() + 1,
             frame_groups: (self.workers.len() + 1).div_ceil(2).min(k),
         };
-        let shared = std::ptr::from_ref(&job).cast_mut().cast::<Job<'static>>();
         let placed = match (&mut self.placement, self.workers.first()) {
             (Some(p), Some(w)) => p.place(&w.thread),
             _ => true,
         };
         let workers = if placed { &self.workers[..] } else { &[] };
+        let scratch = &mut self.scratch;
+        let mut handoff = Handoff::new(&job, workers);
+        // SAFETY: a `Model` exists, and `Model::from_tensors`, which builds every
+        // one, refuses CPUs without AVX2 and FMA.
+        unsafe { work(scratch, &job) };
+        handoff.finished = true;
+        drop(handoff);
+        assert!(
+            !job.failed.load(Ordering::Acquire),
+            "the separator thread failed"
+        );
+    }
+}
+
+/// The workers' hold on a job, from handing it to them until the last one that
+/// took it has let go. Dropped by a panic in the caller's share too, which then
+/// goes on unwinding: the job, on the caller's stack, must outlive that hold.
+struct Handoff<'a> {
+    job: &'a Job<'a>,
+    /// The job as the mailboxes hold it.
+    shared: *mut Job<'static>,
+    workers: &'a [Worker],
+    /// Whether the caller's share returned; if not, the job has failed.
+    finished: bool,
+}
+
+impl<'a> Handoff<'a> {
+    fn new(job: &'a Job<'a>, workers: &'a [Worker]) -> Self {
+        let shared = std::ptr::from_ref(job).cast_mut().cast::<Job<'static>>();
         for w in workers {
             w.mailbox.job.store(shared, Ordering::Release);
             w.thread.thread().unpark();
         }
-        let scratch = &mut self.scratch;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the panic waits for the workers to let go of the job, then resumes"
-        )]
-        // SAFETY: a `Model` exists, and `Model::load` refuses CPUs without AVX2
-        // and FMA.
-        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe { work(scratch, &job) }));
-        if ran.is_err() {
-            job.failed.store(true, Ordering::Release);
+        Self {
+            job,
+            shared,
+            workers,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            // A worker would wait forever for the task the caller left undone.
+            self.job.failed.store(true, Ordering::Release);
         }
         // A worker that has not taken the job never will; one that has drops its
-        // reference before it counts itself done, and `job` must outlive that.
-        let taken = workers
+        // reference before it counts itself done.
+        let taken = self
+            .workers
             .iter()
             .filter(|w| {
                 w.mailbox
                     .job
                     .compare_exchange(
-                        shared,
+                        self.shared,
                         std::ptr::null_mut(),
                         Ordering::AcqRel,
                         Ordering::Acquire,
@@ -659,118 +722,27 @@ impl Separator {
         // A worker counts itself done right after its last task, unless it was
         // preempted in between; then sleeping lets it run on this CPU.
         let start = Instant::now();
-        while job.done.load(Ordering::Acquire) < taken {
+        while self.job.done.load(Ordering::Acquire) < taken {
             if start.elapsed() < SPIN {
                 std::hint::spin_loop();
             } else {
                 std::thread::sleep(Duration::from_micros(100));
             }
         }
-        if let Err(e) = ran {
-            std::panic::resume_unwind(e);
-        }
-        assert!(
-            !job.failed.load(Ordering::Acquire),
-            "the separator thread failed"
-        );
     }
 }
 
 impl Drop for Separator {
     fn drop(&mut self) {
+        // Ended while their threads live, so no grant reaches an id a thread
+        // takes after them.
+        self.claims.clear();
         for w in self.workers.drain(..) {
             w.mailbox.stop.store(true, Ordering::Release);
             w.thread.thread().unpark();
             let _ = w.thread.join();
         }
     }
-}
-
-/// Where the worker may run while the caller is on each CPU: the CPUs this
-/// process may use, less the caller's core and its SMT siblings, which share
-/// the multiplier the products wait on.
-struct Placement {
-    /// By CPU; `None` where no other core is left.
-    away: Vec<Option<libc::cpu_set_t>>,
-    /// The caller's CPU the worker's affinity was last set for.
-    last: Option<usize>,
-}
-
-impl Placement {
-    fn new() -> Self {
-        // SAFETY: zero is an empty `cpu_set_t`, and the call fills `allowed`.
-        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::cpu_set_t>();
-        // SAFETY: `allowed` is a valid, writable `cpu_set_t` of `size` bytes.
-        if unsafe { libc::sched_getaffinity(0, size, &mut allowed) } != 0 {
-            return Self {
-                away: Vec::new(),
-                last: None,
-            };
-        }
-        let cpus = 8 * size;
-        let away = (0..cpus)
-            .map(|cpu| {
-                // SAFETY: `cpu` is below the set's `cpus` bits.
-                if !unsafe { libc::CPU_ISSET(cpu, &allowed) } {
-                    return None;
-                }
-                let mut set = allowed;
-                for s in siblings(cpu).into_iter().filter(|&s| s < cpus) {
-                    // SAFETY: `s` is below the set's `cpus` bits.
-                    unsafe { libc::CPU_CLR(s, &mut set) };
-                }
-                // SAFETY: `set` is a valid `cpu_set_t`.
-                (unsafe { libc::CPU_COUNT(&set) } > 0).then_some(set)
-            })
-            .collect();
-        Self { away, last: None }
-    }
-
-    /// Keeps the worker off the caller's core; false when no other core is left,
-    /// and the caller runs the call alone.
-    fn place(&mut self, worker: &JoinHandle<()>) -> bool {
-        use std::os::unix::thread::JoinHandleExt;
-        // SAFETY: no preconditions; it reads the CPU from the vDSO.
-        let Ok(cpu) = usize::try_from(unsafe { libc::sched_getcpu() }) else {
-            return true;
-        };
-        let Some(Some(set)) = self.away.get(cpu) else {
-            return self.away.is_empty();
-        };
-        if self.last != Some(cpu) {
-            // SAFETY: the worker's handle is live while its `JoinHandle` exists,
-            // and `set` is a valid `cpu_set_t` of the size passed.
-            unsafe {
-                libc::pthread_setaffinity_np(
-                    worker.as_pthread_t(),
-                    std::mem::size_of::<libc::cpu_set_t>(),
-                    set,
-                );
-            }
-            self.last = Some(cpu);
-        }
-        true
-    }
-}
-
-/// `cpu` and its SMT siblings, from sysfs; `cpu` alone if that is unreadable.
-fn siblings(cpu: usize) -> Vec<usize> {
-    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-    let list = std::fs::read_to_string(path).unwrap_or_default();
-    let mut out = Vec::new();
-    for part in list.trim().split(',') {
-        let mut ends = part.splitn(2, '-').map(|v| v.parse::<usize>());
-        match (ends.next(), ends.next()) {
-            (Some(Ok(a)), None) => out.push(a),
-            (Some(Ok(a)), Some(Ok(b))) if a <= b => out.extend(a..=b),
-            _ => {}
-        }
-    }
-    if !out.contains(&cpu) {
-        out.push(cpu);
-    }
-    out
 }
 
 /// The worker's loop: parked until a job or the stop flag arrives.
@@ -787,32 +759,14 @@ fn serve(mb: &Mailbox, scratch: &mut Scratch) {
         // SAFETY: `frames` keeps the job alive until this worker counts itself done.
         let job = unsafe { &*job };
         if !no_unwind(false, || {
-            // SAFETY: a job exists only after `Model::load` checked AVX2 and FMA.
+            // SAFETY: a job holds a `Model`, which `Model::from_tensors` builds
+            // only on a CPU with AVX2 and FMA.
             unsafe { work(scratch, job) };
             true
         }) {
             job.failed.store(true, Ordering::Release);
         }
         job.done.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-/// Runs the worker at the calling thread's real-time policy and priority, which
-/// the audio thread of a host has, where the process may set it: the caller
-/// waits for any task the worker has taken.
-fn share_priority(worker: &JoinHandle<()>) {
-    use std::os::unix::thread::JoinHandleExt;
-    let mut policy = 0;
-    // SAFETY: plain value types; zero is a valid `sched_param`.
-    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
-    // SAFETY: `pthread_self` is the live calling thread and the out-parameters
-    // are valid; the worker's handle is live while `JoinHandle` exists.
-    unsafe {
-        if libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) == 0
-            && policy != libc::SCHED_OTHER
-        {
-            libc::pthread_setschedparam(worker.as_pthread_t(), policy, &param);
-        }
     }
 }
 
@@ -1290,11 +1244,14 @@ fn tf_map(me: &mut Scratch, voice: &Voice, tf: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{synthetic_model, synthetic_speech};
+    use crate::tests::{skipped, synthetic_model, synthetic_speech};
 
     // Every task a worker never takes, the caller runs, with the same bits.
     #[test]
     fn runs_alone_without_its_worker() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let wav = synthetic_speech(20 * HOP + N_FFT);
@@ -1317,10 +1274,45 @@ mod tests {
         }
     }
 
+    // A panic in a call, on either thread, panics the call and leaves no thread
+    // waiting on it: the separator then gives a fresh one's bits. The voice's
+    // upper bands have no keys, so the task that attends to them panics while the
+    // other thread, done with the lower bands, waits for it.
+    #[test]
+    fn panic_releases_both_threads() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let mut keyless = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        keyless.k.truncate(keyless.k.len() / 2);
+        let wav = synthetic_speech((MAX_FRAMES - 1) * HOP + N_FFT);
+        let mut want = vec![0.0; MAX_FRAMES * N_FFT];
+        Separator::new(&model).frames(&model, &voice, &wav, &mut want);
+        let mut sep = Separator::new(&model);
+        let mut out = vec![0.0; MAX_FRAMES * N_FFT];
+        // Often enough for each thread to take the panicking task.
+        for call in 0..16 {
+            let panicked = std::thread::scope(|s| {
+                s.spawn(|| sep.frames(&model, &keyless, &wav, &mut out))
+                    .join()
+                    .is_err()
+            });
+            assert!(panicked, "call {call}");
+        }
+        sep.reset();
+        sep.frames(&model, &voice, &wav, &mut out);
+        assert_eq!(out, want);
+    }
+
     // A whole-recording separator pins its caller during a call only, so a
     // separator made after it on the same thread still spreads its workers.
     #[test]
     fn caller_keeps_its_cpus() {
+        if skipped() {
+            return;
+        }
         let cpus = || {
             // SAFETY: zero is an empty set, and the kernel fills at most its size.
             let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -1343,6 +1335,9 @@ mod tests {
     // frames per call change a bit.
     #[test]
     fn output_ignores_thread_count() {
+        if skipped() {
+            return;
+        }
         let model = synthetic_model();
         let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
         let frames = 24;

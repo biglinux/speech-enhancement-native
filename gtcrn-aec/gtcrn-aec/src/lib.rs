@@ -3,6 +3,8 @@
 //! end from `ggml/daf_frontend.cpp`, at 16 kHz in 256-sample hops. `run_aec`
 //! mirrors LocalVQE's whole-file mode; `Streamer` is the per-hop path the
 //! PipeWire plugin drives. Accuracy against the reference: `docs/gtcrn-aec.md`.
+//!
+//! `test_model` (tests only) loads the model every test runs on.
 
 pub mod daf;
 mod erb;
@@ -11,12 +13,16 @@ pub mod gguf;
 pub mod hbaec;
 pub mod model;
 pub mod stft;
+#[cfg(test)]
+mod test_model;
 
 use gguf::Gguf;
 
 /// Full offline AEC: mic + far-end reference -> echo-cancelled mic.
 /// Mirrors LocalVQE `localvqe_process_f32` file mode: prime the bulk delay,
 /// run the DAF adaptive front-end, AGC-normalize, GTCRN mask, iSTFT, un-gain.
+/// Unlike LocalVQE, the DAF neither filters nor adapts on a silent microphone
+/// block ([`ops::is_silent`]).
 pub fn run_aec(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f32>, String> {
     const MBLK: usize = 128; // DAF block
     let n = (mic.len().min(reference.len()) / MBLK) * MBLK;
@@ -67,7 +73,14 @@ pub struct Streamer {
     pow_init: bool,
     fft: stft::RealFft,
     win2: [f32; 512],
+    /// Consecutive silent microphone hops ([`ops::is_silent`]).
+    silent_hops: u32,
 }
+
+/// Silent microphone hops (2 s) after which the network rests and the output
+/// is silence: a muted microphone has no voice to keep, whatever the far end
+/// plays.
+const SILENCE_SKIP_AFTER: u32 = 125;
 
 impl Streamer {
     pub const HOP: usize = 256;
@@ -88,6 +101,7 @@ impl Streamer {
             win2: win2
                 .try_into()
                 .map_err(|_| "stft.win2 is not 512 samples")?,
+            silent_hops: 0,
         })
     }
 
@@ -101,6 +115,7 @@ impl Streamer {
         self.wenv.fill(0.0);
         self.pow = 0.0;
         self.pow_init = false;
+        self.silent_hops = 0;
     }
 
     /// Process one hop of mic + far-end reference. A non-finite intermediate
@@ -130,6 +145,60 @@ impl Streamer {
         self.buf_y.copy_within(H.., 0);
         self.buf_e[H..].copy_from_slice(&e);
         self.buf_y[H..].copy_from_slice(&yh);
+        self.silent_hops = if ops::is_silent(mic) {
+            self.silent_hops.saturating_add(1)
+        } else {
+            0
+        };
+        // The overlap-add still takes the resting hop's window, so the hops
+        // around it are scaled as before. A fault in the adaptive filter or
+        // the level runs the network, so the output check below sees it.
+        let sound = self.pow.is_finite() && yh.iter().all(|v| v.is_finite());
+        let ft = if self.resting() && sound {
+            [0.0; 512]
+        } else {
+            self.enhance_frame(m, gain)
+        };
+        for ((acc, wenv), (&v, &w2)) in self
+            .acc
+            .iter_mut()
+            .zip(&mut self.wenv)
+            .zip(ft.iter().zip(&self.win2))
+        {
+            *acc += v;
+            *wenv += w2;
+        }
+        let mut out = [0.0f32; H];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = if self.wenv[i] > 1e-11 {
+                self.acc[i] / self.wenv[i]
+            } else {
+                0.0
+            };
+        }
+        self.acc.copy_within(H.., 0);
+        self.acc[H..].fill(0.0);
+        self.wenv.copy_within(H.., 0);
+        self.wenv[H..].fill(0.0);
+        // Every stage feeds the overlap-add, so checking its output and
+        // carried tail catches a non-finite value anywhere in this hop.
+        if out.iter().chain(&self.acc).any(|v| !v.is_finite()) {
+            self.reset();
+            return [0.0; H];
+        }
+        out
+    }
+
+    /// Whether the network rested on the last hop: its silence then says
+    /// nothing about how much of the microphone was echo.
+    #[must_use]
+    pub fn resting(&self) -> bool {
+        self.silent_hops > SILENCE_SKIP_AFTER
+    }
+
+    /// Runs the network on the current windows and returns its iSTFT frame at
+    /// the input's level.
+    fn enhance_frame(&mut self, m: &Model, gain: f32) -> [f32; 512] {
         let mut win_e = [0.0f32; 512];
         let mut win_y = [0.0f32; 512];
         for n in 0..512 {
@@ -160,34 +229,7 @@ impl Streamer {
         for v in &mut ft {
             *v *= inv;
         }
-        for ((acc, wenv), (&v, &w2)) in self
-            .acc
-            .iter_mut()
-            .zip(&mut self.wenv)
-            .zip(ft.iter().zip(&self.win2))
-        {
-            *acc += v;
-            *wenv += w2;
-        }
-        let mut out = [0.0f32; H];
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = if self.wenv[i] > 1e-11 {
-                self.acc[i] / self.wenv[i]
-            } else {
-                0.0
-            };
-        }
-        self.acc.copy_within(H.., 0);
-        self.acc[H..].fill(0.0);
-        self.wenv.copy_within(H.., 0);
-        self.wenv[H..].fill(0.0);
-        // Every stage feeds the overlap-add, so checking its output and
-        // carried tail catches a non-finite value anywhere in this hop.
-        if out.iter().chain(&self.acc).any(|v| !v.is_finite()) {
-            self.reset();
-            return [0.0; H];
-        }
-        out
+        ft
     }
 }
 
@@ -350,16 +392,6 @@ impl Model {
 mod tests {
     use super::*;
 
-    const SHIPPED_MODEL: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../model/localvqe-pi-aec-v1-49k-f32.gguf"
-    );
-
-    fn model() -> Model {
-        let path = std::env::var("AEC_GTCRN_GGUF").unwrap_or_else(|_| SHIPPED_MODEL.into());
-        Model::load(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
-    }
-
     fn noise(n: usize, mut seed: u32) -> Vec<f32> {
         (0..n)
             .map(|_| {
@@ -395,7 +427,7 @@ mod tests {
 
     #[test]
     fn non_dft_stft_matrices_are_rejected() {
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, icos, isin, _] = m.stft_tensors();
         assert!(stft::dft_window(wcos, wsin, icos, isin).is_some());
         let mut bent = wcos.to_vec();
@@ -406,7 +438,7 @@ mod tests {
 
     #[test]
     fn stft_istft_round_trips() {
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, icos, isin, win2] = m.stft_tensors();
         let l = stft::HOP * 40;
         let sig = noise(l, 0x1234_5678);
@@ -450,13 +482,13 @@ mod tests {
     }
 
     // The oracle is the LocalVQE `gtcrn.cpp` reference run on the same GGUF by
-    // eval/dump_gtcrn.cpp: AEC_GTCRN_FIXTURES holds its input spectra
+    // gtcrn-aec/eval/dump_gtcrn.cpp: AEC_GTCRN_FIXTURES holds its input spectra
     // (in_spec_e.npy, in_spec_y.npy) and the stage dumps it wrote for them.
     #[test]
     #[ignore = "needs AEC_GTCRN_FIXTURES, a reference dump from eval/dump_gtcrn.cpp"]
     fn core_stages_match_reference_dump() {
         let fix = std::env::var("AEC_GTCRN_FIXTURES").expect("AEC_GTCRN_FIXTURES");
-        let m = model();
+        let m = test_model::model();
         let (she, e) = npy_f32(&format!("{fix}/in_spec_e.npy"));
         let (_, y) = npy_f32(&format!("{fix}/in_spec_y.npy"));
         let t_n = she[2];
@@ -476,7 +508,7 @@ mod tests {
     fn streaming_core_matches_batch() {
         // The core is causal over time, so feeding frames one by one through
         // the stateful core must reproduce the batch forward.
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, ..] = m.stft_tensors();
         let l = stft::HOP * 60;
         let t_n = stft::n_frames(l);
@@ -516,7 +548,7 @@ mod tests {
 
     #[test]
     fn run_aec_cancels_echo() {
-        let m = model();
+        let m = test_model::model();
         let (mic, reference) = echo_only(16000 * 3, 0xABCD_1234);
         let out = run_aec(&m, &mic, &reference).unwrap();
         assert!(out.iter().all(|v| v.is_finite()));
@@ -529,7 +561,7 @@ mod tests {
     fn stft_frame_matches_batch() {
         // The per-frame primitive must equal the batch STFT on the same
         // 512-sample window.
-        let m = model();
+        let m = test_model::model();
         let [wcos, wsin, ..] = m.stft_tensors();
         let l = stft::HOP * 20;
         let sig = noise(l, 0x2468);
@@ -559,7 +591,7 @@ mod tests {
 
     #[test]
     fn run_aec_stream_cancels_echo() {
-        let m = model();
+        let m = test_model::model();
         let (mic, reference) = echo_only(16000 * 3, 0x5151);
         let out = run_aec_stream(&m, &mic, &reference).unwrap();
         assert!(out.iter().all(|v| v.is_finite()));
@@ -573,9 +605,69 @@ mod tests {
         );
     }
 
+    /// After 2 s of a muted microphone the network rests and the output is
+    /// silence; a second after the voice returns the output is within 30 dB
+    /// of a streamer that never rested, the far end playing throughout.
+    #[test]
+    fn network_rests_while_muted() {
+        let m = test_model::model();
+        // 3 s in whole hops, so no hop mixes the muted part with the voice.
+        let n = Streamer::HOP * 188;
+        let (echo, reference) = echo_only(2 * n, 0x3131);
+        let mut mic = vec![0.0f32; n];
+        mic.extend((n..2 * n).map(|i| echo[i] + 0.1 * (i as f32 * 0.05).sin()));
+        let run = |rest: bool| -> Vec<f32> {
+            let mut s = Streamer::new(&m).unwrap();
+            let mut out = Vec::new();
+            for (mic, reference) in mic.as_chunks().0.iter().zip(reference.as_chunks().0) {
+                if !rest {
+                    s.silent_hops = 0;
+                }
+                out.extend(s.process_hop(&m, mic, reference));
+            }
+            out
+        };
+        let (rested, awake) = (run(true), run(false));
+        // 2 s, then the two hops the last inferred frame overlaps.
+        let resting = 16000 * 2 + 2 * Streamer::HOP;
+        assert!(rested[resting..n].iter().all(|&v| v == 0.0));
+        let tail = 2 * n - 16000 * 2..;
+        let error: f32 = rested[tail.clone()]
+            .iter()
+            .zip(&awake[tail.clone()])
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum();
+        let power: f32 = awake[tail].iter().map(|y| y * y).sum();
+        assert!(
+            power > 0.0 && error < 1e-3 * power,
+            "error {error} power {power}"
+        );
+    }
+
+    /// A microphone muted for 5 s while the far end plays keeps the echo
+    /// path it learned: the first second after unmuting is cancelled.
+    #[test]
+    fn unmute_keeps_the_echo_path() {
+        let m = test_model::model();
+        let k = 16000;
+        // The delay locks after 3.5 s; the mute starts after it.
+        let (echo, reference) = echo_only(k * 12, 9);
+        let mut mic = echo.clone();
+        mic[6 * k..11 * k].fill(0.0);
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let after = 11 * k..12 * k;
+        let me: f64 = echo[after.clone()]
+            .iter()
+            .map(|&v| f64::from(v).powi(2))
+            .sum();
+        let oe: f64 = out[after].iter().map(|&v| f64::from(v).powi(2)).sum();
+        let erle = 10.0 * (me / (oe + 1e-12)).log10();
+        assert!(erle > 30.0, "echo after unmuting, ERLE {erle:.1} dB");
+    }
+
     #[test]
     fn fault_resets_to_the_fresh_state() {
-        let m = model();
+        let m = test_model::model();
         let (mic, reference) = echo_only(Streamer::HOP * 40, 0x77);
         let hops = |s: &mut Streamer| -> Vec<[f32; Streamer::HOP]> {
             mic.as_chunks()
@@ -585,15 +677,22 @@ mod tests {
                 .map(|(m_, r)| s.process_hop(&m, m_, r))
                 .collect()
         };
-        let mut faulted = Streamer::new(&m).unwrap();
-        hops(&mut faulted);
         let poison = [f32::NAN; Streamer::HOP];
-        assert_eq!(
-            faulted.process_hop(&m, &poison, &poison),
-            [0.0; Streamer::HOP]
-        );
-        let after = hops(&mut faulted);
-        assert_eq!(after, hops(&mut Streamer::new(&m).unwrap()));
+        let quiet = [0.0; Streamer::HOP];
+        // Poisoned while running, and while resting on silence.
+        for rest in [0, SILENCE_SKIP_AFTER + 1] {
+            let mut faulted = Streamer::new(&m).unwrap();
+            hops(&mut faulted);
+            for _ in 0..rest {
+                faulted.process_hop(&m, &quiet, &quiet);
+            }
+            assert_eq!(
+                faulted.process_hop(&m, &poison, &poison),
+                [0.0; Streamer::HOP]
+            );
+            let after = hops(&mut faulted);
+            assert_eq!(after, hops(&mut Streamer::new(&m).unwrap()), "rest {rest}");
+        }
     }
 
     fn schema_of(w: &Gguf) -> String {
@@ -616,7 +715,7 @@ mod tests {
 
     #[test]
     fn schema_lists_the_shipped_model() {
-        let generated = schema_of(&Gguf::load(SHIPPED_MODEL).unwrap());
+        let generated = schema_of(&Gguf::load(&test_model::model_path()).unwrap());
         assert!(
             generated == SCHEMA,
             "src/gtcrn_aec_schema.txt is out of date; replace it with:\n{generated}"
@@ -653,6 +752,34 @@ mod tests {
             err.contains("stft.wcos") && err.contains("expected"),
             "{err}"
         );
+    }
+
+    /// The model file with the two dims of `erb.bm` swapped keeps its bytes and
+    /// element counts, so the GGUF reader accepts it and only the schema can refuse.
+    #[test]
+    fn reshaped_tensor_fails_model_load() {
+        let mut bytes = std::fs::read(test_model::model_path()).unwrap();
+        // A tensor record: the name as a length-prefixed string, the rank, the dims.
+        let name = b"erb.bm";
+        let mut record = (name.len() as u64).to_le_bytes().to_vec();
+        record.extend(name);
+        record.extend(2u32.to_le_bytes());
+        let dims = bytes
+            .windows(record.len())
+            .position(|window| window == record)
+            .expect("erb.bm record")
+            + record.len();
+        let (first, second) = bytes[dims..dims + 16].split_at_mut(8);
+        first.swap_with_slice(second);
+        let path = std::env::temp_dir().join(format!(
+            "gtcrn-aec-reshaped-tensor-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = Model::load(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let error = loaded.err().expect("a model with a reshaped tensor loaded");
+        assert!(error.contains("erb.bm"), "{error}");
     }
 
     #[test]

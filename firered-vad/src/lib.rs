@@ -21,9 +21,9 @@ use ops::{matvec_t, relu_inplace, sigmoid};
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
 /// 16 kHz samples between frames (10 ms).
-pub const FRAME_SHIFT: usize = 160;
+const FRAME_SHIFT: usize = 160;
 /// 16 kHz samples in a frame (25 ms); frame `f` covers `f * FRAME_SHIFT ..` this many.
-pub const FRAME_LENGTH: usize = 400;
+const FRAME_LENGTH: usize = 400;
 const FFT: usize = 512;
 const MELS: usize = 80;
 const HIDDEN: usize = 256;
@@ -383,7 +383,7 @@ fn accumulate(memory: &mut [f32; PROJECTION], taps: &[f32; PROJECTION], frame: &
 }
 
 /// Speech, singing and music probabilities for each 10 ms frame of a recording,
-/// answered `AED_DELAY` frames late.
+/// answered [`AED_DELAY`] frames late.
 pub struct Aed {
     fbank: Fbank,
     network: Network,

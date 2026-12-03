@@ -115,9 +115,13 @@ The `voxlock` crate reads `model.safetensors`, checking each tensor's name,
 dtype and shape, and quantizes the separator as it loads; it refuses CPUs
 without AVX2 and FMA. `Model::enroll` takes at least 3 s of the speaker (a
 longer sample gives its loudest 3 s within the first 30 s) and computes the
-voice's spectrum, keys and values once. `Separator::frames` runs up to
+voice's spectrum, keys and values once. Its speaker encoder and fusion
+weights, about 21 MB in f32, are read again from the open model file at each
+enrollment and released after it, so a model holds only the separator while it
+runs; `Model::load_with_embeddings` keeps them for `Model::embed`.
+`Separator::frames` runs up to
 `MAX_FRAMES` (6) consecutive 512-sample frames for live audio, and `isolate` a
-whole call with the reflected centre padding, overlap-add and gain of the Python
+whole call with the reflected center padding, overlap-add and gain of the Python
 package. `voxlock-isolate` wraps `isolate` for raw f32 16 kHz mono; `--threads`
 sets its threads, by default one per core of the fastest kind, at most 8:
 
@@ -150,11 +154,13 @@ real-time caller that only spun would keep a preempted worker off its CPU. The
 worker may run on any CPU the process may use except the caller's core and its
 SMT siblings, which share the multiplier the products wait on; the affinity
 follows the caller's CPU, read at each call, and with no other core left the
-caller runs every task. The worker takes the caller's real-time policy where
-the process may set it; under PipeWire, whose rtkit grant covers its own audio
-thread only, it keeps the normal one. On two physical cores a call takes 54% of
-the wall time of one thread on the i5 and on the 5700U, for 4–5% more CPU;
-confined to one core it costs what one thread does.
+caller runs every task. The worker follows the caller's real-time priority
+at each call, as `SCHED_FIFO` where the process may set it; for a deferred
+plugin's worker, whose own priority comes from RTKit, it is asked of RTKit
+too, and the worker returns to ordinary priority when the caller does. On
+two physical cores a call takes 54% of the wall time of one thread on the i5
+and on the 5700U, for 4–5% more CPU; confined to one core it costs what one
+thread does.
 
 For whole recordings, `Separator::with_threads` splits each phase into one task
 per thread, a group of bands or a direction of the BiLSTM over a group of
@@ -203,9 +209,9 @@ more.
 
 | Label | Inputs | Voice |
 |---|---|---|
-| `voxlock_native` | `Input` | the saved one, else the first speaker heard, saved |
+| `voxlock_native` | `Input` | the saved one, else the loudest of the first speech heard, saved |
 | `voxlock_native_raw` | `Input`, `Raw` | as `voxlock_native`, with the voice gate on `Raw` below |
-| `voxlock_native_media` | `Input` | the first speaker heard, kept in the process and never saved |
+| `voxlock_native_media` | `Input` | the loudest of the first speech heard, kept in the process and never saved |
 
 Build it with `cargo build --release -p voxlock`: unwinding, the release
 default here, lets it catch a panic at the C ABI (`plugin-guard`), as every
@@ -263,6 +269,21 @@ read at the first run.
 | 9 `Voice detector (0 Silero, 1 FireRedVAD)` | control in | the gate's detector |
 | 10 `Voice sensitivity (1 sensitive, 3 normal, 5 strict)` | control in | the gate's sensitivity, 3 by default |
 
+`voxlock_native_deferred` and `voxlock_native_raw_deferred` run the capture
+plugins on a worker thread (README) and end with one audio output per audio
+input, `Input (delayed)` and `Raw (delayed)`: that input delayed by the
+worker's queue as `Output` is, without VoxLock's own latency. Their `latency`
+adds the worker's starting delay, one host block and 50 ms: the worker runs
+the separator on 40 ms at a time, where it costs a fifth less per second than
+on 10 ms (on the 5600H, 35 s of CPU per minute against 45), and a worker behind
+runs every 10 ms block waiting, up to 80 ms, at once. A worker that falls more
+than 60 ms behind rests the separator, passing the input as it does in pauses,
+until it has caught up, and a separating run slower than its audio rests it
+for 2 s, then 4, 8 and at most 16 while each next try is as slow, a pause
+between tries leaving the backoff as it was: under a load
+that leaves too little CPU, other voices come through instead of the voice
+breaking up, and each try costs at most one short gap.
+
 PipeWire 1.6 shows a filter-chain's input controls in the node's `Props` and
 not its output controls, so an application cannot read `Isolating`; the saved
 voice file below tells it instead.
@@ -275,40 +296,41 @@ the speaker, raw f32 little-endian 16 kHz mono, the format `voxlock-isolate
 --voice` reads. A voice file that exists but does not enroll fails
 `instantiate`. Without the default file, the plugin enrolls the first 6 s of
 speech it hears, the chunks Silero VAD scores at 0.5 or more; a worker thread
-keeps the loudest 3 s, enrolls them and saves them as the default file, readable
-by its owner only, and run() only hands it the samples. The next stream starts
-with that voice; deleting the file makes the plugin learn the voice again.
-`voxlock_native_media` reads and writes no voice file: it learns the first
-speaker of the audio in the same way and keeps that voice for the instances the
-process makes later, as mpv does on each seek. Over a noisy call it learned the
-voice after 30–35 s; until then the audio passes through.
+keeps the loudest 3 s, enrolls them and saves them as the default file,
+readable by its owner only, unless another instance saved one first, and run()
+only hands it the samples. Where several people speak in those 6 s, the
+loudest 3 s may be another's than the first speaker's, or hold more than one
+voice. The next stream starts with that voice; deleting the file makes the
+plugin learn the voice again. `voxlock_native_media` reads and writes no voice
+file: it learns a voice from the audio in the same way and keeps it for the
+instances the process makes later, as mpv does on each seek. Over a noisy call
+it learned the voice after 30–35 s; until then the audio passes through.
 
 ```text
 filter.graph = {
     nodes = [ { type = ladspa name = voxlock
-                plugin = /usr/lib/ladspa/libvoxlock.so label = voxlock_native } ]
+                plugin = /usr/lib/ladspa/libvoxlock.so label = voxlock_native_deferred } ]
+    outputs = [ "voxlock:Output" ]
 }
 ```
 
-After DeepFilterNet3, with the gate on `Raw` (a `copy` node feeds the microphone
-to both):
+After DeepFilterNet3, both on worker threads, with the gate on `Raw`, fed
+DeepFilterNet3's input as late as its output:
 
 ```text
 filter.graph = {
     nodes = [
-        { type = builtin name = mic label = copy }
         { type = ladspa name = dfn plugin = /usr/lib/ladspa/libdfn3_ladspa.so
-          label = deep_filter_net3_rs_mono control = { "Voice gate depth (dB)" = 0 } }
+          label = deep_filter_net3_rs_mono_deferred control = { "Voice gate depth (dB)" = 0 } }
         { type = ladspa name = vox plugin = /usr/lib/ladspa/libvoxlock.so
-          label = voxlock_native_raw
+          label = voxlock_native_raw_deferred
           control = { "Raw lead (samples)" = 1919 "Voice gate depth (dB)" = 40 } }
     ]
     links = [
-        { output = "mic:Out" input = "dfn:Audio In" }
-        { output = "mic:Out" input = "vox:Raw" }
+        { output = "dfn:Audio In (delayed)" input = "vox:Raw" }
         { output = "dfn:Audio Out" input = "vox:Input" }
     ]
-    inputs = [ "mic:In" ]
+    inputs = [ "dfn:Audio In" ]
     outputs = [ "vox:Output" ]
 }
 ```

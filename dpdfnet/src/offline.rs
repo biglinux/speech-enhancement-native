@@ -14,7 +14,7 @@
 //! gives), for finding pauses.
 use crate::{
     AudioProcessor, Bundle, HOP, Result,
-    audio::{Analysis, LATENCY, Synthesis},
+    audio::{Analysis, DRAIN_HOP, LATENCY, Silence, Step, Synthesis},
     model::{Frame, Stage},
 };
 use firered_vad::SpeechOnly;
@@ -145,8 +145,10 @@ fn start_channel<'scope>(
             let _denormals = DenormalGuard::new();
             while let Ok(hop) = input.recv() {
                 if let Hop::Frame(mut frame) = hop {
-                    for stage in &mut stages {
-                        stage.run(&mut frame);
+                    if !frame.rest {
+                        for stage in &mut stages {
+                            stage.run(&mut frame);
+                        }
                     }
                     if tx.send(Hop::Frame(frame)).is_err() {
                         return;
@@ -230,6 +232,7 @@ fn source(
     let mut pending: Vec<f32> = Vec::with_capacity(BLOCK + LEAD_IN + HOP);
     let mut head: Option<Vec<f32>> = Some(Vec::with_capacity(LEAD_IN));
     let mut length = 0;
+    let mut silence = Silence::default();
     let mut push = |samples: &[f32], pending: &mut Vec<f32>| -> Result<bool> {
         pending.extend(samples.iter().map(|&x| plugin_guard::input_sample(x)));
         let mut used = 0;
@@ -237,10 +240,19 @@ fn source(
             let Some(mut frame) = spare.pop().or_else(|| free.recv().ok()) else {
                 return Ok(false);
             };
-            let spec = analysis
-                .run(&pending[used..used + HOP])
-                .ok_or("the FFT failed")?;
-            frame.spec.copy_from_slice(spec);
+            let hop = &pending[used..used + HOP];
+            let step = silence.step(hop);
+            let heard: &[f32] = match step {
+                Step::Drain => &DRAIN_HOP,
+                Step::Run | Step::Rest => hop,
+            };
+            let spec = analysis.run(heard).ok_or("the FFT failed")?;
+            frame.rest = matches!(step, Step::Rest);
+            if frame.rest {
+                frame.spec.fill(0.0);
+            } else {
+                frame.spec.copy_from_slice(spec);
+            }
             frame.dry_mix = dry_mix;
             if first.send(Hop::Frame(frame)).is_err() {
                 return Ok(false);

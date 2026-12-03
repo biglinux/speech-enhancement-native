@@ -34,8 +34,26 @@ for DeepFilterNet3 and 60 ms for DPDFNet
 ([details](docs/deepfilternet3.md#voice-gate)). It is on by default in the
 DeepFilterNet3 plugin and off in DPDFNet, where it costs nothing until a host
 turns it on ([controls](docs/dpdfnet.md#voice-gate)).
-Each LADSPA plugin reports its current delay, in samples, on an output control
-port named `latency`, which PipeWire's filter-chain adds to the node latency.
+Each LADSPA plugin reports its delay, in samples, on an output control port
+named `latency`, which PipeWire's filter-chain adds to the node latency; a
+deferred plugin below reports the delay it starts with.
+
+DPDFNet, DeepFilterNet3 and VoxLock's capture plugins also come as
+`<label>_deferred` for live hosts such as PipeWire's filter-chain: the model
+runs on a worker thread of its own
+([plugin-deferred](plugin-deferred/src/lib.rs)) and the host's audio thread
+only copies samples, so a model late under load delays the voice instead of
+making the audio server's cycle late. The delay starts the largest host block
+and 20 ms over the model's own (50 ms for VoxLock, which runs on 40 ms at a
+time), grows while the worker is behind, and returns in quiet stretches once
+the worker has kept up through 5 s of sound; `latency` adds that starting
+delay. A VoxLock worker behind runs every 10 ms block waiting, up to 80 ms, at
+once, which costs it less per second, and past 60 ms behind VoxLock rests its
+separator until it catches up. One more audio output per audio input,
+`Input (delayed)`, carries that input as late as the output, for a plugin
+after it that compares the two (VoxLock's `Raw`). The worker takes real-time
+priority 1, by itself or through RTKit. Hosts that run a plugin faster than
+real time, ffmpeg and mpv, keep the plain labels.
 
 ## CPU cost
 

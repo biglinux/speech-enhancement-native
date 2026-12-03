@@ -9,7 +9,9 @@
 //! detector is the wrong place to take quantization risk. `vdot_f32` differs across SIMD
 //! tiers in the last bits, which can only move a decision that sits exactly on a threshold.
 
-use std::sync::OnceLock;
+use realfft::num_complex::Complex;
+use realfft::{RealFftPlanner, RealToComplex};
+use std::sync::{Arc, OnceLock};
 
 use firered_vad::StreamVad;
 use ops::resample::{Down3, LPF_DELAY};
@@ -46,7 +48,9 @@ const _: () = assert!(
 
 /// The weights, in the order `tools/export_weights.py` writes them.
 struct Weights {
-    stft: Vec<f32>, // [258][256]
+    /// The window the model's STFT basis applies to each frame.
+    window: Vec<f32>,
+    fft: Arc<dyn RealToComplex<f32>>,
     conv: [(Vec<f32>, Vec<f32>); 4],
     w_ih: Vec<f32>, // [512][128]
     w_hh: Vec<f32>, // [512][128]
@@ -64,7 +68,10 @@ fn weights() -> &'static Weights {
             .iter()
             .map(|b| f32::from_le_bytes(*b));
         let mut take = |n: usize| -> Vec<f32> { all.by_ref().take(n).collect() };
-        let stft = take(258 * WINDOW);
+        // The STFT basis is the window times a DFT, rows 0..129 real and
+        // 129..258 imaginary, so bin 0's real row is the window and an FFT of the
+        // windowed frame gives the same spectrum.
+        let window = take(258 * WINDOW)[..WINDOW].to_vec();
         let conv = [
             (take(128 * BINS * 3), take(128)),
             (take(64 * 128 * 3), take(64)),
@@ -82,7 +89,8 @@ fn weights() -> &'static Weights {
         let head = take(HIDDEN);
         let head_bias = take(1)[0];
         Weights {
-            stft,
+            window,
+            fft: RealFftPlanner::new().plan_fft_forward(WINDOW),
             conv,
             w_ih,
             w_hh,
@@ -97,10 +105,14 @@ fn weights() -> &'static Weights {
 pub struct Silero {
     w: &'static Weights,
     x: [f32; PADDED],
+    /// One windowed frame, which the FFT overwrites.
+    frame: [f32; WINDOW],
+    spectrum: [Complex<f32>; BINS],
+    fft_scratch: Vec<Complex<f32>>,
     spec: [f32; BINS * FRAMES], // [bin][frame]
     a: [f32; 128 * FRAMES],
     b: [f32; 128 * FRAMES],
-    col: [f32; BINS * 3],
+    col: [f32; BINS * 3 * FRAMES],
     gates: [f32; 4 * HIDDEN],
     h: [f32; HIDDEN],
     c: [f32; HIDDEN],
@@ -115,13 +127,17 @@ impl Default for Silero {
 impl Silero {
     #[must_use]
     pub fn new() -> Self {
+        let w = weights();
         Self {
-            w: weights(),
+            w,
             x: [0.0; PADDED],
+            frame: [0.0; WINDOW],
+            spectrum: [Complex::default(); BINS],
+            fft_scratch: w.fft.make_scratch_vec(),
             spec: [0.0; BINS * FRAMES],
             a: [0.0; 128 * FRAMES],
             b: [0.0; 128 * FRAMES],
-            col: [0.0; BINS * 3],
+            col: [0.0; BINS * 3 * FRAMES],
             gates: [0.0; 4 * HIDDEN],
             h: [0.0; HIDDEN],
             c: [0.0; HIDDEN],
@@ -144,16 +160,18 @@ impl Silero {
             self.x[end + j] = self.x[end - 2 - j];
         }
 
-        // The STFT as a convolution: rows 0..129 real, 129..258 imaginary.
+        // The STFT magnitude of each frame.
         for f in 0..FRAMES {
-            let frame = &self.x[f * STRIDE..f * STRIDE + WINDOW];
-            for bin in 0..BINS {
-                let re = vdot_f32(&self.w.stft[bin * WINDOW..(bin + 1) * WINDOW], frame);
-                let im = vdot_f32(
-                    &self.w.stft[(bin + BINS) * WINDOW..(bin + BINS + 1) * WINDOW],
-                    frame,
-                );
-                self.spec[bin * FRAMES + f] = (re * re + im * im).sqrt();
+            let samples = &self.x[f * STRIDE..f * STRIDE + WINDOW];
+            for ((y, &x), &w) in self.frame.iter_mut().zip(samples).zip(&self.w.window) {
+                *y = x * w;
+            }
+            self.w
+                .fft
+                .process_with_scratch(&mut self.frame, &mut self.spectrum, &mut self.fft_scratch)
+                .expect("the buffers have the plan's lengths");
+            for (bin, c) in self.spectrum.iter().enumerate() {
+                self.spec[bin * FRAMES + f] = (c.re * c.re + c.im * c.im).sqrt();
             }
         }
 
@@ -233,17 +251,21 @@ fn conv(
 ) {
     let c_out = bias.len();
     let t_out = (t_in - 1) / stride + 1;
-    let col = &mut col[..c_in * 3];
-    for t in 0..t_out {
+    let span = c_in * 3;
+    let col = &mut col[..span * t_out];
+    for (t, window) in col.chunks_exact_mut(span).enumerate() {
         for ci in 0..c_in {
             for k in 0..3 {
                 let at = (t * stride + k).checked_sub(1).filter(|&i| i < t_in);
-                col[ci * 3 + k] = at.map_or(0.0, |i| input[ci * t_in + i]);
+                window[ci * 3 + k] = at.map_or(0.0, |i| input[ci * t_in + i]);
             }
         }
-        for co in 0..c_out {
-            let v = vdot_f32(&w[co * c_in * 3..(co + 1) * c_in * 3], col) + bias[co];
-            out[co * t_out + t] = v.max(0.0);
+    }
+    // Output channel outer: each weight row is read from memory once and stays
+    // in L1 for every output step, where a step outer swept the whole matrix.
+    for (co, row) in w.chunks_exact(span).take(c_out).enumerate() {
+        for (t, window) in col.chunks_exact(span).enumerate() {
+            out[co * t_out + t] = (vdot_f32(row, window) + bias[co]).max(0.0);
         }
     }
 }
@@ -256,9 +278,11 @@ const FIRERED_OPEN_AT: [f32; 5] = [0.50, 0.65, 0.80, 0.90, 0.95];
 /// 320 ms in a row below the closing probability closes, bridging the pauses between
 /// words.
 const HOLD_CHUNKS: u32 = 10;
-/// Decisions remembered for outputs that lag the input (256 ms at 32 ms each).
-const HISTORY: usize = 8;
-/// A chunk this quiet is digital silence: no inference, and after ~1 s a fresh state.
+/// Decisions remembered for outputs that lag the input (1.09 s at 32 ms each): the
+/// voxlock plugin's output follows its raw input by up to a second and a latency.
+const HISTORY: usize = 34;
+/// A chunk this quiet is digital silence: never speech, and after ~1 s a fresh
+/// state that runs no inference until sound returns.
 const SILENT_PEAK: f32 = 1e-6;
 const SILENT_RESET_CHUNKS: u32 = 32;
 /// Chunks between restarts of each of the gate detector's two models (32.8 s): a model
@@ -375,22 +399,37 @@ impl Listener {
     }
 
     fn probability(&mut self) -> f32 {
+        let peak = self.chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let silent = peak < SILENT_PEAK;
+        if silent {
+            self.silent = self.silent.saturating_add(1);
+            if self.silent == SILENT_RESET_CHUNKS {
+                self.detector.reset();
+                self.firered.reset();
+            }
+            // Silero hears a short silence, so what follows is heard after
+            // silence and not after the speech before; past the restart, or
+            // for FireRedVAD at once, the detectors rest.
+            if self.use_firered || self.silent >= SILENT_RESET_CHUNKS {
+                return 0.0;
+            }
+            self.detector.process(&self.chunk);
+            return 0.0;
+        }
+        // FireRedVAD's context still holds the sound before the silence it
+        // skipped; it holds no other state, so a reset hears the silence as
+        // gone, and the first words after it open the gate at once.
+        if self.silent > 0 && self.use_firered {
+            self.firered.reset();
+        }
+        self.silent = 0;
         if self.use_firered {
             // The surest of the frames completed in this chunk; the first chunk
             // completes one, later ones three or four.
             let mut most = 0.0f32;
             self.firered.push(&self.chunk, |p| most = most.max(p));
-            return most;
-        }
-        let peak = self.chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        if peak < SILENT_PEAK {
-            self.silent = self.silent.saturating_add(1);
-            if self.silent == SILENT_RESET_CHUNKS {
-                self.detector.reset();
-            }
-            0.0
+            most
         } else {
-            self.silent = 0;
             self.detector.process(&self.chunk)
         }
     }
@@ -443,8 +482,7 @@ impl Hysteresis {
 /// `t`, or any up to the first that ends 32 ms past it, heard speech: a word starting
 /// late in a chunk leaves that chunk below the opening probability, and hearing ahead
 /// keeps its onset. An output that lags the input by less than `LAG` falls back to the
-/// newest decision, and so does one whose decisions have left the last `HISTORY`: feed
-/// the input at most a few chunks ahead of the output.
+/// newest decision, and so does one more than [`VoiceGate::REMEMBERED`] behind the input.
 pub struct VoiceGate {
     listener: Listener,
     hysteresis: Hysteresis,
@@ -518,6 +556,10 @@ impl VoiceGate {
     /// have every decision it asks for: the last of them ends less than two chunks
     /// past `t`, plus the resampler's group delay.
     pub const LAG: usize = 2 * CHUNK_48K + LPF_DELAY;
+
+    /// How far input sample `t` may lie behind the input fed so far for `gain(t)`, or
+    /// `open_over(t, ..)`, still to find its decisions instead of the newest one.
+    pub const REMEMBERED: usize = HISTORY * CHUNK_48K + LPF_DELAY;
 
     /// Feed raw 48 kHz input.
     pub fn feed(&mut self, raw: &[f32]) {
@@ -606,12 +648,87 @@ mod tests {
     }
 
     #[test]
-    fn silence_skips_network_and_stays_closed() {
+    fn silence_keeps_the_gate_closed() {
         let mut gate = VoiceGate::new(40.0, 4096);
         gate.feed(&vec![0.0; CHUNK_48K * 40]);
         assert_eq!(gate.decided, 40);
         assert!(!gate.hysteresis.is_open);
         assert!(gate.gain(CHUNK_48K as i64 * 39) <= 0.011);
+    }
+
+    fn speech_48k() -> Vec<f32> {
+        include_bytes!("../../testdata/speech.pcm")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect()
+    }
+
+    /// A fresh stream model is the oracle of one that has heard nothing.
+    fn firered_is_fresh(gate: &mut VoiceGate) -> bool {
+        let chunk: [f32; CHUNK] = std::array::from_fn(|i| 0.1 * (i as f32 * 0.3).sin());
+        let mut heard = Vec::new();
+        gate.listener.firered.push(&chunk, |p| heard.push(p));
+        let mut fresh = Vec::new();
+        StreamVad::new(CHUNK).push(&chunk, |p| fresh.push(p));
+        heard == fresh
+    }
+
+    /// Past the restart a digital silence costs no inference, and FireRedVAD
+    /// runs none on it at all: a muted microphone pays for Silero's first
+    /// second only.
+    #[test]
+    fn silence_past_restart_runs_no_detector() {
+        for firered in [false, true] {
+            let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+            gate.use_firered(firered);
+            let chunks = SILENT_RESET_CHUNKS as usize + 50;
+            gate.feed(&vec![0.0; CHUNK_48K * chunks]);
+            assert_eq!(gate.decided, chunks as u64);
+            assert_eq!(gate.listener.detector.chunks, 0, "FireRedVAD {firered}");
+            assert!(firered_is_fresh(&mut gate), "FireRedVAD {firered}");
+        }
+    }
+
+    /// After a digital silence too short to restart them, the detectors hear
+    /// what follows after silence: near-silence does not reopen the gate on
+    /// the speech heard before.
+    #[test]
+    fn near_silence_after_silence_stays_closed() {
+        let speech = speech_48k();
+        let mut seed = 3u32;
+        let hush: Vec<f32> = (0..CHUNK_48K * 20)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                2e-5 * ((seed >> 8) as f32 / 8_388_608.0 - 1.0)
+            })
+            .collect();
+        for firered in [false, true] {
+            let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+            gate.use_firered(firered);
+            gate.feed(&speech[..CHUNK_48K * 20]);
+            gate.feed(&vec![0.0; CHUNK_48K * 20]);
+            assert!(!gate.hysteresis.is_open, "FireRedVAD {firered}: still open");
+            for chunk in hush.chunks(CHUNK_48K) {
+                gate.feed(chunk);
+                assert!(!gate.hysteresis.is_open, "FireRedVAD {firered}: reopened");
+            }
+        }
+    }
+
+    #[test]
+    fn long_silence_restarts_detector() {
+        let speech = speech_48k();
+        for firered in [false, true] {
+            let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+            gate.use_firered(firered);
+            gate.feed(&speech[..CHUNK_48K * 20]);
+            // The resampler's tail keeps the first silent chunk above the silence peak.
+            gate.feed(&vec![0.0; CHUNK_48K * (SILENT_RESET_CHUNKS as usize + 1)]);
+            assert_eq!(gate.listener.detector.chunks, 0, "FireRedVAD {firered}");
+            assert!(firered_is_fresh(&mut gate), "FireRedVAD {firered}");
+        }
     }
 
     #[test]
@@ -629,6 +746,26 @@ mod tests {
             );
             assert!(gate.decided - first as u64 <= HISTORY as u64);
         }
+    }
+
+    #[test]
+    fn oldest_remembered_decision_answers() {
+        let speech = speech_48k();
+        let mut gate = VoiceGate::new(40.0, CHUNK_48K);
+        let mut chunks = speech.as_chunks::<CHUNK_48K>().0.iter();
+        while !gate.hysteresis.is_open {
+            gate.feed(chunks.next().expect("the gate opens on the speech"));
+        }
+        let opened = gate.decided - 1;
+        // Silence until the opening decision is the oldest remembered, the gate closed.
+        gate.feed(&vec![0.0; CHUNK_48K * (HISTORY - 1)]);
+        assert_eq!(gate.decided - opened, HISTORY as u64);
+        assert!(!gate.hysteresis.is_open);
+        let fed = (gate.decided as usize * CHUNK_48K) as i64;
+        let oldest = fed - VoiceGate::REMEMBERED as i64;
+        assert!(gate.open_over(oldest, oldest));
+        // One sample earlier lies in the chunk before, which the gate has forgotten.
+        assert!(!gate.open_over(oldest - 1, oldest - 1));
     }
 
     #[test]

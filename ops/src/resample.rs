@@ -108,7 +108,9 @@ impl Down3 {
 
 /// 16 kHz to 48 kHz (interpolate by 3).
 pub struct Up3 {
-    h: Vec<f32>,
+    /// The prototype's taps of each output phase, last first, so each output
+    /// is a dot product with the input window ending at its sample.
+    phases: [Vec<f32>; RATIO],
     hist: Vec<f32>, // last 2 * HALF samples of 16 kHz input
     buf: Vec<f32>,  // [history | input] work buffer, reused across calls
 }
@@ -118,8 +120,11 @@ impl Up3 {
     /// real-time path does not allocate. Larger blocks still work and grow it.
     #[must_use]
     pub fn new(max_input: usize) -> Self {
+        let h = prototype(CUTOFF);
         Self {
-            h: prototype(CUTOFF),
+            phases: std::array::from_fn(|p| {
+                h.iter().skip(p).step_by(RATIO).rev().copied().collect()
+            }),
             hist: vec![0.0; 2 * HALF],
             buf: Vec::with_capacity(
                 max_input
@@ -137,27 +142,18 @@ impl Up3 {
     /// Feed 16 kHz samples; writes `3×` as many 48 kHz samples into `out`.
     /// `out` and the internal work buffer are reused (RT: no per-call alloc).
     pub fn process(&mut self, x: &[f32], out: &mut Vec<f32>) {
-        let phases = 2 * HALF + 1;
-        let keep = phases - 1;
-        // [history | new input]: input i sits at buf[keep + i] and the polyphase
-        // taps read back from there.
+        // [history | new input]: input i sits at buf[keep + i], and the longest
+        // phase reads `keep` samples back from there.
+        let keep = self.hist.len();
         self.buf.clear();
         self.buf.extend_from_slice(&self.hist);
         self.buf
             .extend(x.iter().map(|&v| if v.is_finite() { v } else { 0.0 }));
         out.clear();
-        for i in 0..x.len() {
-            let base = keep + i;
-            for p in 0..RATIO {
-                let mut acc = 0.0f32;
-                let mut k = p;
-                let mut j = 0;
-                while k < self.h.len() {
-                    acc += self.h[k] * self.buf[base - j];
-                    k += RATIO;
-                    j += 1;
-                }
-                out.push(acc * RATIO as f32);
+        for end in keep + 1..=keep + x.len() {
+            for taps in &self.phases {
+                let window = &self.buf[end - taps.len()..end];
+                out.push(crate::vdot_f32(taps, window) * RATIO as f32);
             }
         }
         let n = self.buf.len();
@@ -225,6 +221,45 @@ mod tests {
             assert!(
                 (f64::from(y) - want).abs() < 1e-5,
                 "output {k}: {y} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn up3_matches_direct_convolution() {
+        let mut state = 7u32;
+        let x: Vec<f32> = (0..3000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / 16_777_216.0 - 0.5
+            })
+            .collect();
+        let mut whole = Vec::new();
+        Up3::new(0).process(&x, &mut whole);
+        let mut u = Up3::new(0);
+        let (mut pieces, mut out) = (Vec::new(), Vec::new());
+        for block in x.chunks(7) {
+            u.process(block, &mut out);
+            pieces.extend_from_slice(&out);
+        }
+        assert_eq!(whole, pieces);
+        // Output 3i + p is 3 * sum over j of h[p + 3j] * x[i - j], history zero.
+        let h = prototype(CUTOFF);
+        assert_eq!(whole.len(), 3 * x.len());
+        for (n, &y) in whole.iter().enumerate() {
+            let (i, p) = (n / 3, n % 3);
+            let want: f64 = (0..)
+                .map(|j| (p + 3 * j, j))
+                .take_while(|&(k, _)| k < h.len())
+                .filter_map(|(k, j)| {
+                    i.checked_sub(j)
+                        .map(|at| f64::from(h[k]) * f64::from(x[at]))
+                })
+                .sum::<f64>()
+                * 3.0;
+            assert!(
+                (f64::from(y) - want).abs() < 1e-5,
+                "output {n}: {y} vs {want}"
             );
         }
     }

@@ -6,7 +6,7 @@ use plugin_guard::{Guarded, input_sample, no_unwind};
 use silero_vad::VoiceGate;
 use std::{
     ffi::{c_char, c_int, c_ulong, c_void},
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
 };
 
 const PORT_INPUT: c_int = 0x1;
@@ -354,9 +354,36 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
         }
     });
 }
+
+/// LADSPA host entry point: the plugin on the host's thread, then as
+/// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
+/// input's delayed copy appended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    if index == 0 { &DESC } else { std::ptr::null() }
+    static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();
+    match index {
+        0 => &raw const DESC,
+        1 => {
+            // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s
+            // too, and `DESC` is static.
+            let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
+            DEFERRED
+                .get_or_init(|| {
+                    // SAFETY: this library's own LADSPA descriptor, static.
+                    unsafe {
+                        plugin_deferred::wrap(
+                            inner,
+                            c"dpdfnet_native_48hr_deferred",
+                            0xE256,
+                            plugin_deferred::Pacing::PER_BLOCK,
+                        )
+                    }
+                })
+                .descriptor()
+                .cast()
+        }
+        _ => std::ptr::null(),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -521,6 +548,28 @@ mod tests {
                 cleanup(h);
             }
         }
+    }
+
+    /// Hosts get the plugin on their own thread, and under a label of its
+    /// own the deferred one: the same ports, then the input's delayed copy.
+    #[test]
+    fn published_deferred_with_delayed_input() {
+        assert!(std::ptr::eq(ladspa_descriptor(0), &raw const DESC));
+        // SAFETY: the entry point hands out a static descriptor.
+        let desc = unsafe { &*ladspa_descriptor(1) };
+        assert_eq!(desc.port_count as usize, PORT_COUNT + 1);
+        // SAFETY: as above, `port_count` names.
+        let (label, last) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(desc.label),
+                std::ffi::CStr::from_ptr(*desc.port_names.add(PORT_COUNT)),
+            )
+        };
+        assert_eq!(
+            (label, last),
+            (c"dpdfnet_native_48hr_deferred", c"Input (delayed)")
+        );
+        assert!(ladspa_descriptor(2).is_null());
     }
 
     fn plugin() -> Plugin {

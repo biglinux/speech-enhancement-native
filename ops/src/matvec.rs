@@ -1,7 +1,8 @@
 //! Transposed f32 matrix-vector product `y = Aᵀ·x` (`A` row-major `[m][n]`) and
 //! the grouped linear built on it. Every path sums each output column over
 //! `i = 0..m` in order, starting from zero, so the SSE, AVX and scalar results are
-//! bit-identical; AVX2 differs only by the single rounding of FMA.
+//! bit-identical; AVX2 differs only by the single rounding of FMA, which
+//! [`matvec_t`] applies in its 8-wide tiles and not in its scalar tail.
 
 use crate::simd_tier;
 
@@ -61,7 +62,12 @@ fn matmul_on(
     if rows == 0 {
         return;
     }
-    assert!(y.len() >= rows * n && x.len() >= (rows - 1) * xs + m && a.len() >= m * n);
+    const OVERFLOW: &str = "matmul_t dimensions overflow";
+    let y_len = rows.checked_mul(n).expect(OVERFLOW);
+    let last_row = (rows - 1).checked_mul(xs).expect(OVERFLOW);
+    let x_len = last_row.checked_add(m).expect(OVERFLOW);
+    let a_len = m.checked_mul(n).expect(OVERFLOW);
+    assert!(y.len() >= y_len && x.len() >= x_len && a.len() >= a_len);
     #[cfg(target_arch = "x86_64")]
     if tier == 3 {
         // SAFETY: tier 3 means AVX2+FMA; the assert above gives the lengths.
@@ -323,22 +329,18 @@ unsafe fn matvec_sse(y: &mut [f32], a: &[f32], x: &[f32], m: usize, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn values(n: usize, seed: usize) -> Vec<f32> {
-        (0..n)
-            .map(|i| ((i * 71 + seed) % 257) as f32 / 128.0 - 1.0)
-            .collect()
-    }
+    use crate::tests::Lcg;
 
     // Every row count of a tile, every column tail and overlapping input rows,
     // onto existing values.
     #[test]
     fn matmul_matches_reference_bits() {
+        let mut values = Lcg(0x6d61_746d_756c);
         for rows in [1usize, 2, 3, 4, 5, 6, 7, 11, 13] {
             for (m, n) in [(1usize, 16usize), (7, 32), (64, 48), (130, 21), (33, 192)] {
                 for xs in [m, m + 3, m.div_ceil(2)] {
-                    let (a, x) = (values(m * n, 1), values((rows - 1) * xs + m, 5));
-                    let start = values(rows * n, 9);
+                    let (a, x) = (values.vec(m * n), values.vec((rows - 1) * xs + m));
+                    let start = values.vec(rows * n);
                     for tier in 0..=simd_tier() {
                         let mut y = start.clone();
                         matmul_on(tier, &mut y, &a, &x, xs, rows, m, n);
@@ -366,14 +368,36 @@ mod tests {
         }
     }
 
+    // One case per product and sum of the length check.
+    #[test]
+    fn matmul_refuses_wrapping_dimensions() {
+        let half = usize::MAX / 2 + 1;
+        for (xs, rows, m, n) in [
+            (0, 2, 1, half),
+            (half, 3, 1, 1),
+            (usize::MAX, 2, 2, 1),
+            (0, 1, 2, half),
+        ] {
+            let call = move || matmul_t(&mut [0.0; 4], &[0.0; 4], &[0.0; 4], xs, rows, m, n);
+            let panic = std::thread::spawn(call).join().unwrap_err();
+            let message = panic.downcast_ref::<String>().map(String::as_str);
+            assert_eq!(
+                message.or_else(|| panic.downcast_ref::<&str>().copied()),
+                Some("matmul_t dimensions overflow"),
+                "stride {xs}, {rows}x{m}x{n}"
+            );
+        }
+    }
+
     // Covers every tile boundary of both widths, and checks that nothing past `n`
     // is written.
     #[test]
     fn every_tier_matches_reference_bits() {
+        let mut values = Lcg(0x6d61_7476_6563);
         for m in [0usize, 1, 3, 16, 64, 128, 256] {
             for n in [0usize, 1, 4, 7, 8, 15, 31, 32, 33, 63, 64, 65, 96, 130, 192] {
-                let a = values(m * n, 0);
-                let x = values(m, 3);
+                let a = values.vec(m * n);
+                let x = values.vec(m);
                 let mut plain = vec![0.0f32; n];
                 let mut fused = vec![0.0f32; n];
                 for j in 0..n {
@@ -385,7 +409,9 @@ mod tests {
                 for tier in 0..=simd_tier() {
                     let mut y = vec![7.0f32; n + 1];
                     matvec_on(tier, &mut y, &a, &x, m, n);
-                    let want = if tier == 3 { &fused } else { &plain };
+                    // Tier 3 fuses in its 8-wide tiles; its scalar tail does not.
+                    let tiled = if tier == 3 { n / 8 * 8 } else { 0 };
+                    let want = fused[..tiled].iter().chain(&plain[tiled..]);
                     let same = y[..n]
                         .iter()
                         .zip(want)

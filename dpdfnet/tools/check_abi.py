@@ -2,11 +2,13 @@
 """C ABI and LADSPA smoke tests after native compilation; use --bundle for weights."""
 
 from __future__ import annotations
+
 import argparse
 import ctypes as C
 import json
 import os
 from pathlib import Path
+
 import numpy as np
 from native_api import Native, P
 
@@ -68,10 +70,33 @@ def main() -> None:
     lib = C.CDLL(str(args.lib.resolve()))
     lib.ladspa_descriptor.argtypes = [C.c_ulong]
     lib.ladspa_descriptor.restype = C.POINTER(Descriptor)
-    assert not lib.ladspa_descriptor(1)
+    assert lib.ladspa_descriptor(1).contents.label == b"dpdfnet_native_48hr_deferred"
+    assert not lib.ladspa_descriptor(2)
     desc = lib.ladspa_descriptor(0)
     d = desc.contents
-    assert d.port_count == 5 and d.label == b"dpdfnet_native_48hr"
+    assert d.label == b"dpdfnet_native_48hr"
+    assert d.port_count == 8
+    audio_in, audio_out, control_in, control_out = 0x9, 0xA, 0x5, 0x6
+    assert [d.ports[i] for i in range(8)] == [
+        audio_in,
+        audio_out,
+        control_in,
+        control_out,
+        control_out,
+        control_in,
+        control_in,
+        control_in,
+    ]
+    assert [d.names[i] for i in range(8)] == [
+        b"Input",
+        b"Output",
+        b"Attenuation Limit (dB)",
+        b"latency",
+        b"Processing fault",
+        b"Voice gate depth (dB)",
+        b"Voice detector (0 Silero, 1 FireRedVAD)",
+        b"Voice sensitivity (1 sensitive, 3 normal, 5 strict)",
+    ]
     assert not d.instantiate(desc, 44100)
     h = d.instantiate(desc, 48000)
     assert h, "LADSPA instantiate failed"
@@ -97,9 +122,9 @@ def main() -> None:
         np.testing.assert_array_equal(z, normal)
     finally:
         d.cleanup(h)
-    report = dict(
-        passed=True,
-        tests=[
+    report = {
+        "passed": True,
+        "tests": [
             "C ABI in-place",
             "descriptor layout",
             "unsupported rate rejection",
@@ -108,9 +133,9 @@ def main() -> None:
             "LADSPA in-place",
             "activate resets stream",
         ],
-        descriptor_size=C.sizeof(Descriptor),
-        unsigned_long_size=C.sizeof(C.c_ulong),
-    )
+        "descriptor_size": C.sizeof(Descriptor),
+        "unsigned_long_size": C.sizeof(C.c_ulong),
+    }
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

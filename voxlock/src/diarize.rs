@@ -165,11 +165,14 @@ pub fn diarize(
     // As pyannote does: the frame's speakers are the rounded mean count of them,
     // those with the most activation.
     let mut talks = vec![vec![false; frames]; speakers];
+    // How many speakers each frame hears, the unnamed ones included.
+    let mut heard = vec![0usize; frames];
     for g in 0..frames {
         if cover[g] == 0 {
             continue;
         }
         let k = (f64::from(count[g]) / f64::from(cover[g])).round() as usize;
+        heard[g] = k;
         let row = &score[g * speakers..(g + 1) * speakers];
         let mut order: Vec<usize> = (0..speakers).collect();
         order.sort_by(|&i, &j| row[j].total_cmp(&row[i]));
@@ -179,9 +182,9 @@ pub fn diarize(
             }
         }
     }
-    let overlap: Vec<bool> = (0..frames)
-        .map(|g| talks.iter().filter(|t| t[g]).count() >= 2)
-        .collect();
+    // Overlapped wherever two speakers talk, named or not: VoxLock then
+    // extracts the named one instead of the mixture being copied.
+    let overlap: Vec<bool> = heard.iter().map(|&k| k >= 2).collect();
 
     let mut tracks = Vec::with_capacity(speakers);
     for s in 0..speakers {
@@ -232,11 +235,12 @@ fn cos(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Names each embedding by the known voice it is nearest to, or `None` where it
-/// is nearer someone unknown. The embeddings are clustered first; each known
-/// voice claims the big cluster most like it, and every other big cluster stands
-/// for an unknown speaker, however close to a known voice: with each window
-/// taking its nearest known voice, an AMI speaker not enrolled passed in a track
-/// at 0 dB.
+/// is nearer someone unknown, or, with no big cluster to stand for anyone
+/// unknown (a recording too short), less like the voice than [`CLAIM`]. The
+/// embeddings are clustered first; each known voice claims the big cluster
+/// most like it, and every other big cluster stands for an unknown speaker,
+/// however close to a known voice: with each window taking its nearest known
+/// voice, an AMI speaker not enrolled passed in a track at 0 dB.
 fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usize>> {
     let present: Vec<&Embedding> = embeddings.iter().flatten().collect();
     let clusters = cluster(&present);
@@ -267,7 +271,8 @@ fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usi
                 .enumerate()
                 .map(|(i, v)| (i, cos(e, v)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))?;
-            let stranger = unknown.iter().map(|u| cos(e, u)).fold(f32::MIN, f32::max);
+            let floor = if big.is_empty() { CLAIM } else { f32::MIN };
+            let stranger = unknown.iter().map(|u| cos(e, u)).fold(floor, f32::max);
             (sim >= stranger).then_some(best)
         })
         .collect()
@@ -344,6 +349,20 @@ fn smooth(g: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{skipped, synthetic_embedder, synthetic_speech};
+
+    /// A recording too short for any big cluster names a window only as like
+    /// the enrolled voice as a claimed cluster must be: another speaker's stays
+    /// unnamed, the enrolled one's is named.
+    #[test]
+    fn short_recording_names_only_the_voice() {
+        let mut voice = [0.0f32; crate::EMBEDDING];
+        voice[0] = 1.0;
+        let mut other = [0.0f32; crate::EMBEDDING];
+        other[1] = 1.0;
+        let named = name(&[voice], &[Some(voice), Some(other), None]);
+        assert_eq!(named, [Some(0), None, None]);
+    }
 
     /// `n` unit vectors scattered around axis `axis`, deterministically.
     fn around(axis: usize, n: usize, seed: u32) -> Vec<Embedding> {
@@ -360,6 +379,81 @@ mod tests {
                 v.map(|x| x / norm)
             })
             .collect()
+    }
+
+    /// `seconds` of silence, the test speech at 16 kHz, and that silence again.
+    fn speech_between_silences(seconds: usize) -> Vec<f32> {
+        let high = crate::tests::recorded_speech();
+        let mut audio = vec![0.0; seconds * crate::SAMPLE_RATE];
+        let mut speech = Vec::new();
+        ops::resample::Down3::new(high.len()).process(&high, &mut speech);
+        audio.extend_from_slice(&speech);
+        audio.resize(audio.len() + seconds * crate::SAMPLE_RATE, 0.0);
+        audio
+    }
+
+    // A recording shorter than a window, with one enrolled speaker who talks
+    // between silences: the track is the recording where they talk and silence
+    // elsewhere, past the fade at each change.
+    #[test]
+    fn lone_speaker_keeps_the_recording() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let sample = synthetic_speech(crate::VOICE_LEN);
+        let voice = model.enroll(&sample).unwrap();
+        let audio = speech_between_silences(1);
+        let found = diarize(&model, &[voice], &[&sample], &audio, 2).unwrap();
+        let (talks, track) = (&found.talks[0], &found.tracks[0]);
+        assert_eq!(
+            (
+                found.talks.len(),
+                talks.len(),
+                found.tracks.len(),
+                track.len()
+            ),
+            (1, audio.len().div_ceil(FRAME), 1, audio.len())
+        );
+        let second = crate::SAMPLE_RATE / FRAME;
+        let spoken = talks[second..talks.len() - second].iter().filter(|&&t| t);
+        assert!(spoken.count() > 2 * second, "{talks:?}");
+        assert!(!talks[..second / 2].contains(&true), "{talks:?}");
+        for (i, (&kept, &heard)) in track.iter().zip(&audio).enumerate() {
+            let around = i.saturating_sub(FADE) / FRAME..=((i + FADE) / FRAME).min(talks.len() - 1);
+            if talks[around.clone()].iter().all(|&t| t) {
+                assert_eq!(kept, heard, "sample {i}, talking");
+            } else if !talks[around].contains(&true) {
+                assert_eq!(kept, 0.0, "sample {i}, silent");
+            }
+        }
+    }
+
+    // Nobody talks in silence: no frame is anyone's, and every track is silent.
+    #[test]
+    fn silence_has_no_speaker() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let sample = synthetic_speech(crate::VOICE_LEN);
+        let voices = [
+            model.enroll(&sample).unwrap(),
+            model.enroll(&sample).unwrap(),
+        ];
+        let audio = vec![0.0; 12 * crate::SAMPLE_RATE + 100];
+        let found = diarize(&model, &voices, &[&sample, &sample], &audio, 2).unwrap();
+        assert_eq!(
+            found.talks,
+            [
+                vec![false; audio.len().div_ceil(FRAME)],
+                vec![false; audio.len().div_ceil(FRAME)]
+            ]
+        );
+        assert_eq!(
+            found.tracks,
+            [vec![0.0; audio.len()], vec![0.0; audio.len()]]
+        );
     }
 
     // A speaker nobody enrolled keeps no name, even beside the enrolled ones.

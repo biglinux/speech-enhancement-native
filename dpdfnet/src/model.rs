@@ -492,6 +492,8 @@ pub(crate) struct Frame {
     /// The analysis spectrum on the way in, the enhanced spectrum on the way out.
     pub(crate) spec: Vec<f32>,
     pub(crate) dry_mix: f32,
+    /// The model rests on this frame: the stages skip it and `spec` is silence.
+    pub(crate) rest: bool,
     scaled: Vec<f32>,
     e: [Vec<f32>; 4],
     d0: Vec<f32>,
@@ -508,6 +510,7 @@ impl Default for Frame {
         Self {
             spec: vec![0.0; BINS * 2],
             dry_mix: 0.0,
+            rest: false,
             scaled: vec![0.0; BINS * 2],
             e: [
                 vec![0.0; 480 * C],

@@ -138,7 +138,56 @@ pub struct AudioProcessor {
     /// The next control applies at once instead of ramping: set by `new` and `reset`.
     snap: bool,
     fault: bool,
+    silence: Silence,
+    /// All zeros: the spectrum synthesis gets while the model rests.
+    rest: Vec<f32>,
 }
+
+/// Silent hops the model still runs before it rests (2 s): its recurrent state
+/// has settled on silence by then, and freezes there until sound returns.
+const SILENCE_SKIP_AFTER: u32 = 200;
+/// Hops the model then runs on silence, so the analysis window and its delay
+/// lines let out the quiet sound they hold on time instead of freezing it
+/// until the next sound: the deep filter's five frames, each masked two hops
+/// late.
+const SILENCE_DRAIN: u32 = 7;
+/// The input hop the model drains on.
+pub(crate) const DRAIN_HOP: [f32; HOP] = [0.0; HOP];
+
+/// What the model does with one input hop.
+pub(crate) enum Step {
+    Run,
+    /// Runs on [`DRAIN_HOP`] in place of the input.
+    Drain,
+    /// Skipped; the output is silence.
+    Rest,
+}
+
+/// Decides, hop by hop, when the model rests on a muted input; the plugin and
+/// the offline pipeline share it so their outputs stay identical.
+#[derive(Default)]
+pub(crate) struct Silence {
+    /// Consecutive silent input hops ([`ops::is_silent`]).
+    hops: u32,
+}
+
+impl Silence {
+    pub(crate) fn step(&mut self, hop: &[f32]) -> Step {
+        self.hops = if ops::is_silent(hop) {
+            self.hops.saturating_add(1)
+        } else {
+            0
+        };
+        if self.hops <= SILENCE_SKIP_AFTER {
+            Step::Run
+        } else if self.hops <= SILENCE_SKIP_AFTER + SILENCE_DRAIN {
+            Step::Drain
+        } else {
+            Step::Rest
+        }
+    }
+}
+
 impl AudioProcessor {
     pub fn new(bundle: Arc<Bundle>) -> Result<Self> {
         let model = Model::new(&bundle)?;
@@ -158,6 +207,8 @@ impl AudioProcessor {
             mix_step: 1.0 / 5.0,
             snap: true,
             fault: false,
+            silence: Silence::default(),
+            rest: vec![0.0; BINS * 2],
         })
     }
     /// The parts of a processor fresh from `reset`, for the offline pipeline.
@@ -165,9 +216,10 @@ impl AudioProcessor {
     pub(crate) fn into_parts(self) -> (Analysis, Model, Synthesis, f32) {
         (self.analysis, self.model, self.synthesis, self.dry_mix)
     }
-    /// Noise attenuation in dB: 0 keeps the input, 100 or a non-finite value is
-    /// full enhancement. A change ramps over at most five hops, except the first
-    /// control after `new` or `reset`, which applies at once.
+    /// Noise attenuation in dB: 0 keeps the input, 100 or a non-finite value
+    /// is full enhancement. A change ramps over at most five hops, except the
+    /// first control after `new` or `reset`, which applies at once. While the
+    /// model rests the output is silence, whatever the attenuation.
     pub fn set_attenuation_db(&mut self, db: f32) {
         let db = if db.is_finite() {
             db.clamp(0.0, 100.0)
@@ -192,6 +244,7 @@ impl AudioProcessor {
         self.dry_mix = self.target_mix;
         self.snap = true;
         self.fault = false;
+        self.silence = Silence::default();
     }
     /// Forgets the model's state and the transforms' overlap, as at the start of a
     /// stream, without allocating.
@@ -248,10 +301,20 @@ impl AudioProcessor {
         }
     }
     fn enhance_hop(&mut self) -> bool {
-        let Some(spectrum) = self.analysis.run(&self.pending_in) else {
+        let step = self.silence.step(&self.pending_in);
+        let heard: &[f32] = match step {
+            Step::Drain => &DRAIN_HOP,
+            Step::Run | Step::Rest => &self.pending_in,
+        };
+        // Analysis and synthesis keep their history while the model rests, so
+        // sound resumes in step.
+        let Some(spectrum) = self.analysis.run(heard) else {
             return false;
         };
         self.dry_mix += (self.target_mix - self.dry_mix).clamp(-self.mix_step, self.mix_step);
+        if matches!(step, Step::Rest) {
+            return self.synthesis.run(&self.rest, &mut self.pending_out);
+        }
         let spec = self.model.process_spectrum(spectrum, self.dry_mix);
         self.synthesis.run(spec, &mut self.pending_out)
     }
@@ -260,6 +323,96 @@ impl AudioProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After 2 s of a muted microphone the model rests and the output is
+    /// silence; sound after it comes out as from a model that never rested,
+    /// within the residue its frozen state leaves.
+    #[test]
+    fn model_rests_in_silence_and_resumes() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");
+        let open = || {
+            let mut p = AudioProcessor::new(Bundle::open(dir).unwrap()).unwrap();
+            p.set_attenuation_db(48.0);
+            p
+        };
+        let (mut rested, mut awake) = (open(), open());
+        let quiet = vec![0.0f32; 3 * 48_000];
+        let mut out = vec![1.0f32; quiet.len()];
+        rested.process(&quiet, &mut out);
+        assert!(rested.silence.hops > SILENCE_SKIP_AFTER + SILENCE_DRAIN);
+        let resting = (SILENCE_SKIP_AFTER + SILENCE_DRAIN + 1) as usize * HOP + LATENCY;
+        assert!(out[resting..].iter().all(|&v| v == 0.0));
+        // The same 3 s through a model that never rests: silence in, near
+        // silence out, its state settled as the rested one's froze.
+        for chunk in quiet.chunks(HOP) {
+            awake.silence = Silence::default();
+            awake.process(chunk, &mut vec![0.0; chunk.len()]);
+        }
+        let tone: Vec<f32> = (0..48_000).map(|i| 0.3 * (i as f32 * 0.07).sin()).collect();
+        let (mut a, mut b) = (vec![0.0f32; tone.len()], vec![0.0f32; tone.len()]);
+        rested.process(&tone, &mut a);
+        awake.process(&tone, &mut b);
+        assert_eq!(rested.silence.hops, 0);
+        let error: f32 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
+        let power: f32 = b.iter().map(|y| y * y).sum();
+        assert!(
+            power > 0.0 && error < 1e-4 * power,
+            "error {error} power {power}"
+        );
+    }
+
+    /// A sound too quiet to keep the model awake, heard just before it rests,
+    /// comes out on time and never again: the rest leaves no delay line
+    /// holding it for the next sound.
+    #[test]
+    fn rest_leaves_no_sound_behind() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");
+        // A click at the end of the last hop the model runs before resting,
+        // below the silence threshold, then a loud click 1 s into the rest.
+        let mut input = vec![0.0f32; 4 * 48_000];
+        input[SILENCE_SKIP_AFTER as usize * HOP - 1] = 0.005;
+        input[3 * 48_000] = 0.5;
+        // Through a model that rests and one that never does, at `db`.
+        let outputs = |db: f32| {
+            let open = || {
+                let mut p = AudioProcessor::new(Bundle::open(dir).unwrap()).unwrap();
+                p.set_attenuation_db(db);
+                p
+            };
+            let (mut rested, mut awake) = (open(), open());
+            let (mut a, mut b) = (vec![0.0f32; input.len()], vec![0.0f32; input.len()]);
+            for ((chunk, a), b) in input
+                .chunks(HOP)
+                .zip(a.chunks_mut(HOP))
+                .zip(b.chunks_mut(HOP))
+            {
+                rested.process(chunk, a);
+                awake.silence = Silence::default();
+                awake.process(chunk, b);
+            }
+            (a, b)
+        };
+        let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+        let diff =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
+        let (quiet, wake) = (0..3 * 48_000, 3 * 48_000..input.len());
+        // Fully enhanced, the drain lets out every filter tap that heard the
+        // click, so the rested model's output matches exactly until it wakes.
+        let (a, b) = outputs(100.0);
+        let late = diff(&a[quiet.clone()], &b[quiet.clone()]);
+        assert!(late == 0.0, "late {late} at 100 dB");
+        // On the dry path the click comes out on time, and after the wake the
+        // outputs match: no delay line kept it.
+        let (a, b) = outputs(0.0);
+        let click = energy(&b[quiet.clone()]);
+        let late = diff(&a[quiet.clone()], &b[quiet]);
+        let replay = diff(&a[wake.clone()], &b[wake]);
+        assert!(
+            click > 0.0 && late < 1e-2 * click,
+            "late {late} click {click}"
+        );
+        assert!(replay < 1e-2 * click, "replay {replay} click {click}");
+    }
 
     // The plugin's order: activate resets, then run reads the control. The mix
     // must land on the control exactly, as in the offline pipeline, rather than

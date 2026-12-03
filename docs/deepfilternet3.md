@@ -50,9 +50,12 @@ but it already spends under 2% of a core on DeepFilterNet3.
 - Skips the network after 2 s of digital silence (mean square below 1e-7,
   about -70 dBFS) and outputs zeros until the input returns, so a muted
   microphone costs almost nothing. The first 2 s still run the network to let
-  its recurrent state settle where continuous processing would leave it.
-  Freezing it after five frames changed the first 1.5 s of speech after a
-  mute, by up to -1.3 dB SI-SDR on DeepFilterNet3 at 20 dB SNR.
+  its recurrent state settle where continuous processing would leave it:
+  freezing the state after five frames changed the first 1.5 s of speech
+  after a mute, by up to -1.3 dB SI-SDR on DeepFilterNet3 at 20 dB SNR. Six
+  more hops then run on zero input, so the quiet sound held in the analysis
+  window, the deep filter's taps and the synthesis overlap comes out on time
+  instead of with the next sound.
 - Reports its current delay in samples on the `latency` output port, which
   PipeWire's filter-chain adds to the node's latency.
 - Shares the decoded weights between instances in one process and allocates
@@ -76,7 +79,7 @@ only appended, so existing indices stay valid.
 | Startup mute (ms) | 1000 | Output muted while the model state settles. Set 0 for file processing. |
 | Silence floor 60 Hz … 16 kHz (dB) | -200 | Optional per-band floor the output must exceed to leave silence; -200 disables it. |
 | Voice gate depth (dB) | 40 | Attenuation while the detector hears no speech ([voice gate](#voice-gate)); 0 is off, 60 or more mutes. On, it raises the latency to 66 ms. Read when the plugin starts running; switching it on or off takes effect at the next activation. |
-| latency (output) | | The current input-to-output delay in samples: 1919 or 959 without the voice gate, 3168 with it. |
+| latency (output) | | The current input-to-output delay in samples: 1919 without the voice gate, 3168 with it. |
 | Voice detector (0 Silero, 1 FireRedVAD) | 0 | The voice gate's detector. Read when the plugin starts running, like the gate. |
 | Voice sensitivity (1 sensitive, 3 normal, 5 strict) | 3 | The speech probability that opens the voice gate ([voice gate](#voice-gate)): 1 opens on the faintest voice and lets more noise through, 5 only on a clear voice. Follows live changes. |
 
@@ -120,8 +123,12 @@ is the same for both, and so is the latency.
   ago takes steady room noise for speech: restarting every 4.1 s let 64 noise
   bursts through on the recording below, where 32.8 s lets the same 3 as a
   single model.
-- Digital silence skips inference; after about 1 s of it the detector state
-  is reset.
+- Digital silence is never speech. Silero still hears its first second, so
+  after a mute that short the room noise does not reopen the gate on the
+  speech before it; FireRedVAD skips the silence and restarts when sound
+  returns, which opens the gate at once on the next words. After a second
+  of silence both detectors restart and run no inference until sound
+  returns.
 - Cost, measured as in [performance](performance.md) on one minute of noisy
   speech through FFmpeg, on the i5-13400: Silero +0.33 s of CPU
   per minute (2.5 G instructions), FireRedVAD +0.55 s (1.6 G instructions; it
@@ -168,7 +175,7 @@ the same recording, without the gate, its residual is a constant floor near
 
 ## PipeWire example
 
-A virtual microphone with DeepFilterNet3, in
+A virtual microphone with DeepFilterNet3 on a worker thread (README), in
 `~/.config/pipewire/pipewire.conf.d/99-deepfilternet.conf`:
 
 ```ini
@@ -179,9 +186,10 @@ context.modules = [
         filter.graph = {
             nodes = [
                 { type = ladspa name = dfn plugin = "libdfn3_ladspa"
-                  label = "deep_filter_net3_rs_mono"
+                  label = "deep_filter_net3_rs_mono_deferred"
                   control = { "Attenuation Limit (dB)" = 100.0 } }
             ]
+            outputs = [ "dfn:Audio Out" ]
         }
         capture.props = {
             node.name = "capture.dfn3" node.passive = true
@@ -196,7 +204,11 @@ context.modules = [
 ]
 ```
 
-For DPDFNet use `libdpdfnet_native` / `dpdfnet_native_48hr`.
+The `_deferred` labels also output their input delayed, so the graph names
+the processed output. For DPDFNet use `libdpdfnet_native` /
+`dpdfnet_native_48hr_deferred` and `outputs = [ "dfn:Output" ]`. The
+plain labels run on the host's thread, for hosts that process files faster
+than real time, such as ffmpeg.
 
 ## Tools
 

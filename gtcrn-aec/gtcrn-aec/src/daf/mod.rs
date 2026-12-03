@@ -216,7 +216,10 @@ impl Daf {
                 };
             }
             self.ref_dpos = (self.ref_dpos + M) % dl;
-            self.block(&mic[o..o + M], &xs, &mut e_out[o..o + M]);
+            // A muted microphone holds no echo to learn from: adapting on it
+            // would unlearn the echo path the voice needs when it returns.
+            let d = &mic[o..o + M];
+            self.block(d, &xs, &mut e_out[o..o + M], !ops::is_silent(d));
             o += M;
         }
         for i in 0..hop {

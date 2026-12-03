@@ -51,6 +51,7 @@ pub struct HbAec {
     ei: Vec<f32>,
     hcr: Vec<f32>,
     hci: Vec<f32>,
+    step: Vec<f32>,
 }
 
 impl HbAec {
@@ -103,6 +104,7 @@ impl HbAec {
             ei: vec![0.0; bins],
             hcr: vec![0.0; bins],
             hci: vec![0.0; bins],
+            step: vec![0.0; bins],
         }
     }
 
@@ -116,6 +118,38 @@ impl HbAec {
         self.norm_pw.fill(1e-6);
         self.prev_ref.fill(0.0);
         self.p_idx = 0;
+    }
+
+    /// Tracks the reference power per bin, also while coefficient updates are
+    /// frozen, and returns its mean over the bins. On an onset the average alone
+    /// is about a tenth of the current power and would multiply the normalized
+    /// step by almost ten, so the step's power never falls below the current
+    /// one. A non-finite power resets the filter and returns `None`.
+    fn track_render_power(&mut self) -> Option<f32> {
+        let bins = self.bins;
+        // Partition-outer so the bin loop is contiguous; each bin still sums
+        // its partitions in order.
+        self.norm_pw.fill(0.0);
+        for pi in 0..self.p {
+            let base = pi * bins;
+            let (xr, xi) = (&self.xr[base..base + bins], &self.xi[base..base + bins]);
+            for ((sum, &r), &i) in self.norm_pw.iter_mut().zip(xr).zip(xi) {
+                *sum += r * r + i * i;
+            }
+        }
+        let mut mean_pw = 0.0f32;
+        for (norm, average) in self.norm_pw.iter_mut().zip(&mut self.pw) {
+            let pw = *norm;
+            *average = 0.9 * *average + 0.1 * pw;
+            *norm = pw.max(*average);
+            mean_pw += *norm;
+        }
+        mean_pw /= bins as f32;
+        if !mean_pw.is_finite() || self.norm_pw.iter().any(|v| !v.is_finite()) {
+            self.reset();
+            return None;
+        }
+        Some(mean_pw)
     }
 
     /// Cancel the high-band echo in one block: `mic`, `refb` and `out` hold
@@ -143,6 +177,15 @@ impl HbAec {
             &self.twc_h,
             &self.tws_h,
         );
+        // The guard below hands back an all-zero microphone block whatever
+        // the prediction, so without adaptation the prediction is not computed.
+        if !adapt && mic.iter().all(|&v| v == 0.0) {
+            out.copy_from_slice(mic);
+            if self.track_render_power().is_none() {
+                out.fill(0.0);
+            }
+            return;
+        }
         // Predict echo spectrum Y = Σ_p H_p * X_p.
         self.yr.fill(0.0);
         self.yi.fill(0.0);
@@ -184,27 +227,10 @@ impl HbAec {
         if energy(out) > 4.0 * energy(mic) {
             out.copy_from_slice(mic);
         }
-        // Track render statistics even while coefficient updates are frozen.
-        // On an onset, EMA alone is about 0.1*current power and can multiply
-        // the intended normalized step by almost ten. Cap that amplification
-        // without increasing the chosen mu or changing the FIR constraints.
-        let mut mean_pw = 0.0f32;
-        for k in 0..bins {
-            let mut pw = 0.0f32;
-            for pi in 0..p {
-                let base = pi * bins;
-                pw += self.xr[base + k] * self.xr[base + k] + self.xi[base + k] * self.xi[base + k];
-            }
-            self.pw[k] = 0.9 * self.pw[k] + 0.1 * pw;
-            self.norm_pw[k] = pw.max(self.pw[k]);
-            mean_pw += self.norm_pw[k];
-        }
-        mean_pw /= bins as f32;
-        if !mean_pw.is_finite() || self.norm_pw.iter().any(|v| !v.is_finite()) {
-            self.reset();
+        let Some(mean_pw) = self.track_render_power() else {
             out.fill(0.0);
             return;
-        }
+        };
         if !adapt {
             return;
         }
@@ -226,16 +252,21 @@ impl HbAec {
         // 8 kHz carries little energy, and a fixed floor lets near-empty bins
         // take huge NLMS steps and diverge.
         let eps = (1e-2 * mean_pw).max(1e-6);
-        // H_p = LEAK*H_p + MU * conj(X_p) * E / power.
+        for (step, &power) in self.step.iter_mut().zip(&self.norm_pw) {
+            *step = MU / (power + eps);
+        }
+        // H_p = LEAK*H_p + MU * conj(X_p) * E / power. Every slice is cut to
+        // `bins` so the bin loop carries no bounds check and vectorizes.
+        let (er, ei, step) = (&self.er[..bins], &self.ei[..bins], &self.step[..bins]);
         for pi in 0..p {
-            let base = pi * bins;
+            let span = pi * bins..(pi + 1) * bins;
+            let (hr, hi) = (&mut self.hr[span.clone()], &mut self.hi[span.clone()]);
+            let (xr, xi) = (&self.xr[span.clone()], &self.xi[span]);
             for k in 0..bins {
-                let norm = MU / (self.norm_pw[k] + eps);
-                let (xr, xi) = (self.xr[base + k], self.xi[base + k]);
-                let gr = xr * self.er[k] + xi * self.ei[k];
-                let gi = xr * self.ei[k] - xi * self.er[k];
-                self.hr[base + k] = LEAK * self.hr[base + k] + norm * gr;
-                self.hi[base + k] = LEAK * self.hi[base + k] + norm * gi;
+                let gr = xr[k] * er[k] + xi[k] * ei[k];
+                let gi = xr[k] * ei[k] - xi[k] * er[k];
+                hr[k] = LEAK * hr[k] + step[k] * gr;
+                hi[k] = LEAK * hi[k] + step[k] * gi;
             }
         }
         // Overlap-save gradient constraint (first b taps only), one partition
