@@ -75,12 +75,27 @@ def main() -> None:
     desc = lib.ladspa_descriptor(0)
     d = desc.contents
     assert d.label == b"dpdfnet_native_48hr"
-    assert [d.names[i] for i in range(5)] == [
+    assert d.port_count == 8
+    audio_in, audio_out, control_in, control_out = 0x9, 0xA, 0x5, 0x6
+    assert [d.ports[i] for i in range(8)] == [
+        audio_in,
+        audio_out,
+        control_in,
+        control_out,
+        control_out,
+        control_in,
+        control_in,
+        control_in,
+    ]
+    assert [d.names[i] for i in range(8)] == [
         b"Input",
         b"Output",
         b"Attenuation Limit (dB)",
         b"latency",
         b"Processing fault",
+        b"Voice gate depth (dB)",
+        b"Voice detector (0 Silero, 1 FireRedVAD)",
+        b"Voice sensitivity (1 sensitive, 3 normal, 5 strict)",
     ]
     assert not d.instantiate(desc, 44100)
     h = d.instantiate(desc, 48000)

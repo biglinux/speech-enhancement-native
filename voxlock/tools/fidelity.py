@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import multiprocessing
 import os
@@ -98,9 +99,10 @@ def score(job: tuple[str, str, float, list[str], bool]) -> dict:
     # another snapshot does not read this one's outputs.
     onnx = _state["snapshot"] / "onnx" / "v2"
     model = max((f.stat().st_mtime_ns, f.stat().st_size) for f in onnx.glob("*.onnx"))
+    # A digest of the identity, as a long path would pass the name limit.
+    identity = f"{Path(path).resolve()}\0{seconds:g}\0{model[0]}\0{model[1]}"
     ref_path = Path(cache) / (
-        str(Path(path).resolve()).strip("/").replace("/", "_")
-        + f"_{seconds:g}_{model[0]}_{model[1]}.npy"
+        hashlib.sha256(identity.encode(errors="surrogateescape")).hexdigest() + ".npy"
     )
     if ref_path.exists():
         ref = np.load(ref_path)
