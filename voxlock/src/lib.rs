@@ -104,7 +104,7 @@ impl Model {
             EnrollWeights::Resident(Box::new(weights))
         } else {
             drop(weights);
-            release_freed();
+            plugin_deferred::release_freed();
             EnrollWeights::OnDemand(t)
         };
         let mut planner = RealFftPlanner::new();
@@ -144,7 +144,7 @@ impl Model {
                 let w = enroll::Weights::load(t, false)?;
                 let voice = Voice::enroll(&w, &self.fft, &self.hann, sample);
                 drop(w);
-                release_freed();
+                plugin_deferred::release_freed();
                 voice
             }
         }
@@ -161,13 +161,6 @@ impl Model {
             }
         }
     }
-}
-
-/// Returns freed heap to the system: glibc keeps the pages of the enrollment
-/// weights mapped after they are dropped, and the plugin would hold them for good.
-fn release_freed() {
-    // SAFETY: malloc_trim only releases free memory and is thread-safe.
-    unsafe { libc::malloc_trim(0) };
 }
 
 /// The separator is compiled for AVX2 and FMA and has no other path.
