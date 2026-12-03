@@ -1,4 +1,5 @@
 msrv = "1.98.1"
 disallowed-methods = [
     { path = "std::panic::catch_unwind", reason = "catch a panic through plugin_guard::no_unwind or Guarded (plugin-guard/src/lib.rs)" },
+    { path = "libc::malloc_trim", reason = "return freed memory through plugin_deferred::release_freed (plugin-deferred/src/lib.rs)" },
 ]

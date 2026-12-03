@@ -536,21 +536,30 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
     };
     let n = n as usize;
     let mut start = 0;
+    // A run of no frames says nothing of the host's block size.
+    let mut queued = n > 0;
     while start < n {
         let len = MAX_BLOCK.min(n - start);
         // SAFETY: the host connects audio buffers of at least `n` samples.
-        unsafe { instance.block(start, len) };
+        queued &= unsafe { instance.block(start, len) };
         start += len;
+    }
+    // The whole run's size, once all of it is queued, so a worker that sees
+    // a new size sees its frames too.
+    let s = &*instance.shared;
+    if queued && n != s.host_block.load(Ordering::Relaxed) {
+        s.host_block.store(n, Ordering::Release);
     }
 }
 
 impl Instance {
-    /// Frames `start..start + n` of the host's buffers.
+    /// Frames `start..start + n` of the host's buffers; whether the inbox
+    /// took them.
     ///
     /// # Safety
     /// The host's connected audio buffers hold `start + n` samples, its
     /// control ports one each.
-    unsafe fn block(&mut self, start: usize, n: usize) {
+    unsafe fn block(&mut self, start: usize, n: usize) -> bool {
         let w = self.w;
         let s = &*self.shared;
         // The outbox must hold a whole host block of output before the worker
@@ -563,9 +572,6 @@ impl Instance {
         } else if slack > self.slack {
             self.lead_in += slack - self.slack;
             self.slack = slack;
-        }
-        if n != s.host_block.load(Ordering::Relaxed) {
-            s.host_block.store(n, Ordering::Relaxed);
         }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];
@@ -589,7 +595,7 @@ impl Instance {
             }
         }
         // A full inbox means a worker seconds behind: what does not fit is lost.
-        s.inbox.push(&self.frames_in[..n * channels_in]);
+        let queued = s.inbox.push(&self.frames_in[..n * channels_in]);
         if s.inbox.len() >= w.least * channels_in {
             s.wake();
         }
@@ -653,7 +659,7 @@ impl Instance {
         }
 
         if !self.synced {
-            return;
+            return queued;
         }
         let behind = s.inbox.len() / channels_in + s.outbox.len() / channels_out + self.lead_in;
         // Behind by more than the slack and the hop in the worker's hands.
@@ -667,6 +673,7 @@ impl Instance {
                 s.outbox.skip(k * channels_out);
             }
         }
+        queued
     }
 }
 
@@ -779,7 +786,6 @@ fn work(s: &Shared, mut worker: Worker) {
             w.least,
             WORK_BLOCK,
         );
-        let overdue = waiting.saturating_sub(w.least + s.host_block.load(Ordering::Relaxed));
         // A batch runs longer than a block: it starts after a rest, so its run
         // alone is all the computing between two.
         if (n > w.least && !rested) || busy_since.elapsed() > guard.rest_every() {
@@ -787,6 +793,12 @@ fn work(s: &Shared, mut worker: Worker) {
             busy_since = Instant::now();
         }
         rested = false;
+        // Read after the rest, which a host block may have arrived in. The
+        // block size first: a new one never comes without its frames, and an
+        // old one is off by the change in size, for this run alone.
+        let host_block = s.host_block.load(Ordering::Acquire);
+        let queued = s.inbox.len() / channels_in;
+        let overdue = queued.saturating_sub(w.least + host_block);
         let frames_in = &mut frames_in[..n * channels_in];
         let frames_out = &mut frames_out[..n * channels_out];
         s.inbox.peek(frames_in);
@@ -876,6 +888,20 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     if let Some(inner_cleanup) = instance.w.inner.cleanup {
         // SAFETY: the worker that used the inner instance has ended.
         unsafe { inner_cleanup(instance.inner_handle) };
+    }
+    drop(instance);
+    release_freed();
+}
+
+/// Returns the heap freed so far to the system. glibc raises its mmap
+/// threshold after a large free, so a model's weights and buffers freed by
+/// a plugin would otherwise stay in its host for good. It walks the whole
+/// heap: call it on the host's main thread, after a model goes.
+pub fn release_freed() {
+    // SAFETY: malloc_trim only releases free memory and is thread-safe.
+    #[expect(clippy::disallowed_methods, reason = "the owner of the call")]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
