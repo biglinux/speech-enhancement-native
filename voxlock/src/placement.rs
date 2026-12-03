@@ -46,7 +46,8 @@ impl Placement {
     }
 
     /// Keeps the worker off the caller's core; false when no other core is left,
-    /// and the caller runs the call alone.
+    /// or the worker could not be moved off it, and the caller runs the call
+    /// alone.
     pub(crate) fn place(&mut self, worker: &JoinHandle<()>) -> bool {
         use std::os::unix::thread::JoinHandleExt;
         // SAFETY: no preconditions; it reads the CPU from the vDSO.
@@ -59,12 +60,17 @@ impl Placement {
         if self.last != Some(cpu) {
             // SAFETY: the worker's handle is live while its `JoinHandle` exists,
             // and `set` is a valid `cpu_set_t` of the size passed.
-            unsafe {
+            let placed = unsafe {
                 libc::pthread_setaffinity_np(
                     worker.as_pthread_t(),
                     std::mem::size_of::<libc::cpu_set_t>(),
                     set,
-                );
+                )
+            };
+            // A refusal is tried again on the next call; under a cpuset that
+            // no longer holds these cores it lasts, and the caller runs alone.
+            if placed != 0 {
+                return false;
             }
             self.last = Some(cpu);
         }
