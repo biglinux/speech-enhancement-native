@@ -147,9 +147,10 @@ pub struct AudioProcessor {
 /// has settled on silence by then, and freezes there until sound returns.
 const SILENCE_SKIP_AFTER: u32 = 200;
 /// Hops the model then runs on silence, so the analysis window and its delay
-/// lines (the deep filter keeps five frames) let out the quiet sound they hold
-/// on time instead of freezing it until the next sound.
-const SILENCE_DRAIN: u32 = 5;
+/// lines let out the quiet sound they hold on time instead of freezing it
+/// until the next sound: the deep filter's five frames, each masked two hops
+/// late.
+const SILENCE_DRAIN: u32 = 7;
 /// The input hop the model drains on.
 pub(crate) const DRAIN_HOP: [f32; HOP] = [0.0; HOP];
 
@@ -366,40 +367,46 @@ mod tests {
     #[test]
     fn rest_leaves_no_sound_behind() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");
-        let open = || {
-            let mut p = AudioProcessor::new(Bundle::open(dir).unwrap()).unwrap();
-            p.set_attenuation_db(0.0);
-            p
-        };
-        let (mut rested, mut awake) = (open(), open());
         // A click at the end of the last hop the model runs before resting,
         // below the silence threshold, then a loud click 1 s into the rest.
         let mut input = vec![0.0f32; 4 * 48_000];
         input[SILENCE_SKIP_AFTER as usize * HOP - 1] = 0.005;
         input[3 * 48_000] = 0.5;
-        let (mut a, mut b) = (vec![0.0f32; input.len()], vec![0.0f32; input.len()]);
-        for ((chunk, a), b) in input
-            .chunks(HOP)
-            .zip(a.chunks_mut(HOP))
-            .zip(b.chunks_mut(HOP))
-        {
-            rested.process(chunk, a);
-            awake.silence = Silence::default();
-            awake.process(chunk, b);
-        }
-        let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
-        let diff = |r: std::ops::Range<usize>| -> f32 {
-            a[r.clone()]
-                .iter()
-                .zip(&b[r])
-                .map(|(x, y)| (x - y) * (x - y))
-                .sum()
+        // Through a model that rests and one that never does, at `db`.
+        let outputs = |db: f32| {
+            let open = || {
+                let mut p = AudioProcessor::new(Bundle::open(dir).unwrap()).unwrap();
+                p.set_attenuation_db(db);
+                p
+            };
+            let (mut rested, mut awake) = (open(), open());
+            let (mut a, mut b) = (vec![0.0f32; input.len()], vec![0.0f32; input.len()]);
+            for ((chunk, a), b) in input
+                .chunks(HOP)
+                .zip(a.chunks_mut(HOP))
+                .zip(b.chunks_mut(HOP))
+            {
+                rested.process(chunk, a);
+                awake.silence = Silence::default();
+                awake.process(chunk, b);
+            }
+            (a, b)
         };
-        // The click comes out on time, as from the model that never rests, and
-        // after the wake the outputs match: no delay line kept the click.
+        let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+        let diff =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
         let (quiet, wake) = (0..3 * 48_000, 3 * 48_000..input.len());
+        // Fully enhanced, the drain lets out every filter tap that heard the
+        // click, so the rested model's output matches exactly until it wakes.
+        let (a, b) = outputs(100.0);
+        let late = diff(&a[quiet.clone()], &b[quiet.clone()]);
+        assert!(late == 0.0, "late {late} at 100 dB");
+        // On the dry path the click comes out on time, and after the wake the
+        // outputs match: no delay line kept it.
+        let (a, b) = outputs(0.0);
         let click = energy(&b[quiet.clone()]);
-        let (late, replay) = (diff(quiet), diff(wake));
+        let late = diff(&a[quiet.clone()], &b[quiet]);
+        let replay = diff(&a[wake.clone()], &b[wake]);
         assert!(
             click > 0.0 && late < 1e-2 * click,
             "late {late} click {click}"

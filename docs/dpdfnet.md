@@ -119,7 +119,7 @@ Splitting the same input into blocks of 1, 7, 64, 128, 256, 480, 512, 960, 1024
 or 8192 samples gives identical output. Attenuation 0 dB is the aligned dry
 signal, 100 dB full enhancement; changes are smoothed over up to five hops,
 and the model runs at every attenuation, 0 dB included. After 2 s of input
-below about -70 dBFS (a muted microphone) the model runs five hops on silence,
+below about -70 dBFS (a muted microphone) the model runs seven hops on silence,
 so the quiet sound in its analysis window and delay lines comes out on time,
 then rests and the output is silence until sound returns; its state stays
 where the silence settled it, and the offline pipeline rests on the same hops.
