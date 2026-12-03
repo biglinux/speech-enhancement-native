@@ -1,8 +1,7 @@
-//! The behavior every DeepFilterNet3 plugin shows, through its LADSPA descriptor as
-//! a host drives it, and of its bare engine. Each plugin crate's
+//! The behavior of the DeepFilterNet3 plugin through its LADSPA descriptor as a
+//! host drives it, and of its bare engine. The plugin crate's
 //! `tests/conformance.rs` includes this module next to its `Net`, `DESCRIPTOR` and
-//! `ENGINE_DELAY`. (Both plugins cannot share one test binary: each exports
-//! `ladspa_descriptor`.)
+//! `ENGINE_DELAY`.
 use std::ffi::CStr;
 use std::os::raw::c_ulong;
 
@@ -410,6 +409,26 @@ fn the_engine_suppresses_stationary_noise() {
         }
     }
     assert!(out_e < in_e * 0.5, "in {in_e:.3}, out {out_e:.3}");
+}
+
+/// A fresh engine is the oracle of `Denoiser::reset`.
+#[test]
+fn reset_engine_matches_a_fresh_one() {
+    let input = noisy_speech();
+    let (before, after) = input.as_chunks::<HOP>().0.split_at(250);
+    let mut used = Denoiser::<Net>::new();
+    let mut out = [0.0; HOP];
+    for hop in before {
+        used.process(hop, &mut out);
+    }
+    used.reset();
+    let mut fresh = Denoiser::<Net>::new();
+    let mut expected = [0.0; HOP];
+    for (k, hop) in after.iter().enumerate() {
+        used.process(hop, &mut out);
+        fresh.process(hop, &mut expected);
+        assert!(out == expected, "hop {k} after the reset");
+    }
 }
 
 #[test]

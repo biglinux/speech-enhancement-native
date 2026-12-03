@@ -10,5 +10,8 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+[dependencies]
+plugin-guard = { path = "../plugin-guard" }
+
 [lints]
 workspace = true

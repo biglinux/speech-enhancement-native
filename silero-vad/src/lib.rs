@@ -300,8 +300,19 @@ impl Detector {
         self.chunks = 0;
     }
 
-    /// Speech probability of the next `CHUNK` samples.
+    /// Speech probability of the next `CHUNK` samples. A chunk that leaves a model's
+    /// state non-finite resets both models and hears no speech.
     pub fn process(&mut self, chunk: &[f32; CHUNK]) -> f32 {
+        let p = self.probability(chunk);
+        if p.is_finite() {
+            p
+        } else {
+            self.reset();
+            0.0
+        }
+    }
+
+    fn probability(&mut self, chunk: &[f32; CHUNK]) -> f32 {
         let age = self.chunks % self.restart;
         if age == 0 {
             self.models[0].reset();
@@ -386,7 +397,7 @@ impl Listener {
 }
 
 /// Opens at `open_at`; closes after `HOLD_CHUNKS` chunks in a row below half of it.
-struct Hysteresis {
+pub struct Hysteresis {
     open_at: f32,
     is_open: bool,
     quiet: u32,
@@ -401,7 +412,14 @@ impl Hysteresis {
         }
     }
 
-    fn step(&mut self, probability: f32) -> bool {
+    /// The voice gate's decision at its normal sensitivity, for Silero.
+    #[must_use]
+    pub const fn normal() -> Self {
+        Self::new(OPEN_AT[2])
+    }
+
+    /// Whether speech is on after a chunk of this probability.
+    pub fn step(&mut self, probability: f32) -> bool {
         if probability >= self.open_at {
             self.is_open = true;
             self.quiet = 0;
@@ -516,25 +534,37 @@ impl VoiceGate {
         });
     }
 
-    /// The decisions `gain(t)` combines: the chunk holding `t` through the first one
-    /// that ends 32 ms past it.
-    fn chunks(t: i64) -> (i64, i64) {
-        let u = t + LPF_DELAY as i64;
+    /// The decisions `open_over(t0, t1)` combines: the chunk holding `t0` through
+    /// the first one that ends 32 ms past `t1`.
+    fn chunks(t0: i64, t1: i64) -> (i64, i64) {
         let len = CHUNK_48K as i64;
-        (u.div_euclid(len).max(0), (u + len - 1).div_euclid(len))
+        let first = (t0 + LPF_DELAY as i64).div_euclid(len).max(0);
+        (first, (t1 + LPF_DELAY as i64 + len - 1).div_euclid(len))
     }
 
-    /// Gain for the output standing for input sample `t` (negative before the stream).
-    pub fn gain(&mut self, t: i64) -> f32 {
-        let (first, last) = Self::chunks(t);
-        let open = if last < first {
+    /// Whether the gate opens for any output standing for input samples `t0..=t1`:
+    /// a decision from the chunk holding `t0` through the first that ends 32 ms
+    /// past `t1` heard speech. Decisions not made yet, or forgotten, give way to
+    /// the newest.
+    #[must_use]
+    pub fn open_over(&self, t0: i64, t1: i64) -> bool {
+        let (first, last) = Self::chunks(t0, t1);
+        if last < first {
             false
         } else if (last as u64) < self.decided && self.decided - (first as u64) <= HISTORY as u64 {
             (first..=last).any(|k| self.open[(k as u64 % HISTORY as u64) as usize])
         } else {
             self.hysteresis.is_open
+        }
+    }
+
+    /// Gain for the output standing for input sample `t` (negative before the stream).
+    pub fn gain(&mut self, t: i64) -> f32 {
+        let target = if self.open_over(t, t) {
+            1.0
+        } else {
+            self.floor
         };
-        let target = if open { 1.0 } else { self.floor };
         let rate = if target > self.gain {
             self.attack
         } else {
@@ -548,6 +578,32 @@ impl VoiceGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh detector is the oracle of the one a poisoned state resets.
+    #[test]
+    fn poisoned_detector_starts_over() {
+        let pcm = include_bytes!("../../testdata/speech.pcm");
+        let speech: Vec<f32> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .step_by(3)
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect();
+        let chunks = speech.as_chunks::<CHUNK>().0;
+        let mut detector = Detector::new(GATE_RESTART_CHUNKS);
+        for chunk in &chunks[..10] {
+            detector.process(chunk);
+        }
+        for model in &mut detector.models {
+            model.h.fill(f32::NAN);
+        }
+        assert_eq!(detector.process(&chunks[10]), 0.0);
+        let mut fresh = Detector::new(GATE_RESTART_CHUNKS);
+        for chunk in &chunks[11..] {
+            assert_eq!(detector.process(chunk), fresh.process(chunk));
+        }
+    }
 
     #[test]
     fn silence_skips_network_and_stays_closed() {
@@ -566,7 +622,7 @@ mod tests {
             let Some(t) = fed.checked_sub(VoiceGate::LAG) else {
                 continue;
             };
-            let (first, last) = VoiceGate::chunks(t as i64);
+            let (first, last) = VoiceGate::chunks(t as i64, t as i64);
             assert!(
                 (last as u64) < gate.decided,
                 "input {t} undecided after {fed} fed"
@@ -579,7 +635,7 @@ mod tests {
     fn chunks_span_32_ms_from_sample() {
         let len = CHUNK_48K as i64;
         for t in 0..len * 4 {
-            let (first, last) = VoiceGate::chunks(t);
+            let (first, last) = VoiceGate::chunks(t, t);
             let u = t + LPF_DELAY as i64;
             assert!(first * len <= u && u < (first + 1) * len, "t {t}");
             // The last chunk ends at least one chunk past `t`, by less than one chunk

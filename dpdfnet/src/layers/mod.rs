@@ -531,6 +531,10 @@ impl Squeezed {
             h.fill(0.0);
         }
     }
+    /// Whether the recurrent states are finite.
+    pub fn is_finite(&self) -> bool {
+        self.states.iter().flatten().all(|v| v.is_finite())
+    }
 }
 
 pub struct DprnnBlock {
@@ -823,6 +827,14 @@ impl Dprnn {
     }
     pub fn output(&self) -> &[f32] {
         &self.blocks[self.blocks.len() - 1].out
+    }
+    /// Whether the time-direction state, the only one carried across hops, is
+    /// finite.
+    pub fn is_finite(&self) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.ht)
+            .all(|v| v.is_finite())
     }
     pub fn reset(&mut self) {
         for b in &mut self.blocks {

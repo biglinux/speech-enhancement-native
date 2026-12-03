@@ -1,10 +1,11 @@
-//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC and Silero
-//! engines: f32 and W8A16 matrix products, GRU cells, convolutions on the
-//! frequency axis, activation quantization and the 48/16 kHz resamplers.
+//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC, Silero and
+//! VoxLock engines: f32, W8A16 and W8A8 matrix products, GRU cells, convolutions on
+//! the frequency axis, activation quantization and the 48/16 kHz resamplers.
 //!
-//! [`simd_tier`] picks each kernel once per CPU: scalar, SSE4.1, AVX or AVX2+FMA.
-//! The scalar fallbacks use exact libm math; the SIMD GRU gates and `log10` use
-//! range-reduced polynomials. Each kernel's docs say which tiers give the same bits.
+//! [`simd_tier`] picks each kernel once per CPU: scalar, SSE4.1, AVX or AVX2+FMA;
+//! the batched integer products also take AVX-VNNI where it exists. The scalar
+//! fallbacks use exact libm math; the SIMD GRU gates and `log10` use range-reduced
+//! polynomials. Each kernel's docs say which tiers give the same bits.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 #![allow(clippy::too_many_arguments)] // kernels take weights, bias and dimensions explicitly
@@ -24,16 +25,22 @@ macro_rules! fma_sel {
 }
 
 mod conv;
+pub mod cpus;
 mod gru;
 mod matvec;
 pub mod pack_format;
 mod packed;
+mod quad;
 mod quant;
 pub mod resample;
 
 pub use conv::{depthwise_1x3, dw_row_k3s1_accum, dw_row_k3s2_accum, pointwise_conv2d};
+#[cfg(target_arch = "x86_64")]
+pub use gru::{exp8, sigmoid8, tanh8};
 pub use gru::{gru_cell_packed, gru_update, gru8};
-pub use matvec::{grouped_linear, matvec_t};
+pub use matvec::{grouped_linear, matmul_t, matvec_t};
+pub use packed::{matmul as matmul_w8a16, matvec as matvec_w8a16};
+pub use quad::{matmul_w8a8, pack_quads, quantize_u8};
 pub use quant::quantize_i16;
 
 /// Sets flush-to-zero and denormals-are-zero on the calling thread and restores

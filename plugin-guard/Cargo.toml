@@ -1,0 +1,11 @@
+[package]
+name = "plugin-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The panic, fault-file and input contract of the plugins' C entry points"
+publish.workspace = true
+
+[lints]
+workspace = true

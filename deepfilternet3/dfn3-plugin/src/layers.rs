@@ -1,4 +1,4 @@
-//! Layers both networks have in the same shape. Activations are `[CH][width]`.
+//! Layers of the DeepFilterNet3 network. Activations are `[CH][width]`.
 
 use crate::{CH, NB_DF, NB_ERB};
 use ops::{dw_row_k3s1_accum, pointwise_conv2d, relu_inplace};
@@ -143,6 +143,20 @@ impl DfConvp {
             dw_out: vec![0.0; CONVP_OUT * NB_DF],
             pw_out: vec![0.0; CONVP_OUT * NB_DF],
         }
+    }
+
+    /// Forgets the previous frames without allocating.
+    pub fn reset(&mut self) {
+        let Self {
+            pad,
+            head,
+            dw_out,
+            pw_out,
+        } = self;
+        pad.fill(0.0);
+        *head = 0;
+        dw_out.fill(0.0);
+        pw_out.fill(0.0);
     }
 
     /// Adds the layer's output on `c0` to `coefs` (`[NB_DF][CONVP_OUT]`).

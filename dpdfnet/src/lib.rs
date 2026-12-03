@@ -1,6 +1,7 @@
 //! Streaming DPDFNet-2 48 kHz HR engine, its LADSPA plugin and a C API.
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
+//! the model runs and checks the fault contract through the C ABI.
 pub mod audio;
 mod ffi;
 mod kernels;
@@ -18,9 +19,7 @@ pub use weights::{Bundle, Error, Result};
 #[path = "../../testdata/heap_calls.rs"]
 mod heap_calls;
 #[cfg(test)]
+#[path = "../../testdata/plugin_faults.rs"]
+mod plugin_faults;
+#[cfg(test)]
 mod test_support;
-
-/// Runs the body of an `extern "C"` entry: a panic must not unwind into the host.
-fn no_unwind<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
-    catch_unwind(AssertUnwindSafe(body)).unwrap_or(on_panic)
-}

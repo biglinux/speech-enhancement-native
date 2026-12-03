@@ -1,4 +1,4 @@
-//! The part of the DeepFilterNet3 streaming pipeline both models share, and the
+//! The DeepFilterNet3 streaming pipeline around the model's network, and the
 //! LADSPA plugin built on it.
 //!
 //! An independent Rust implementation of the published libDF design: STFT, ERB and
@@ -29,7 +29,7 @@ pub const NB_DF: usize = 96;
 pub const DF_ORDER: usize = 5;
 /// Deep-filter coefficients per hop, laid out `[NB_DF][DF_ORDER][re, im]`.
 pub const DF_COEFS: usize = NB_DF * DF_ORDER * 2;
-/// Convolution channels of both networks.
+/// Convolution channels of the network.
 pub const CH: usize = 64;
 pub const ERB_WIDTHS: [usize; NB_ERB] = [
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 5, 7, 7, 8, 10, 12, 13, 15, 18, 20, 24, 28, 31, 37,
@@ -55,6 +55,8 @@ pub trait Network {
     const LOOKAHEAD: usize;
     /// A fresh network over the weights embedded in the plugin.
     fn embedded() -> Self;
+    /// Returns the network's state to what `embedded` gives, without allocating.
+    fn reset(&mut self);
     /// Runs the encoder and both decoders on one hop's features: fills the ERB mask
     /// and the deep-filter coefficients and returns the local SNR estimate in dB.
     fn infer(
@@ -155,13 +157,8 @@ impl<N: Network> Denoiser<N> {
         let wnorm = 2.0 * HOP as f32 / (FFT as f32 * FFT as f32);
 
         let mut erb_norm = vec![0.0f32; NB_ERB];
-        for (i, v) in erb_norm.iter_mut().enumerate() {
-            *v = -60.0 + i as f32 * (-90.0 - (-60.0)) / (NB_ERB - 1) as f32;
-        }
         let mut unit_norm = vec![0.0f32; NB_DF];
-        for (i, v) in unit_norm.iter_mut().enumerate() {
-            *v = 0.001 + i as f32 * (0.0001 - 0.001) / (NB_DF - 1) as f32;
-        }
+        initial_norms(&mut erb_norm, &mut unit_norm);
         let alpha = (-(HOP as f32) / (SR as f32 * 1.0)).exp();
 
         Self {
@@ -201,6 +198,70 @@ impl<N: Network> Denoiser<N> {
             max_db_erb: 40.0,
             max_db_df: 40.0,
         }
+    }
+
+    /// Forgets the stream, as `new` leaves the engine, without allocating; the
+    /// controls stay.
+    pub fn reset(&mut self) {
+        // Every field is named, so a new one cannot be left out.
+        let Self {
+            net,
+            r2c: _,
+            c2r: _,
+            fft_r,
+            fft_c,
+            r2c_scratch,
+            c2r_scratch,
+            window: _,
+            wnorm: _,
+            analysis_mem,
+            synthesis_mem,
+            spec_re,
+            spec_im,
+            roll_y,
+            roll_x,
+            y_head,
+            x_head,
+            erb_norm,
+            unit_norm,
+            alpha: _,
+            feat_erb,
+            feat_spec,
+            erb_mask,
+            coefs,
+            coefs_t,
+            enh_re,
+            enh_im,
+            silence,
+            lsnr,
+            band_db,
+            atten_lim: _,
+            post_filter_beta: _,
+            min_db: _,
+            max_db_erb: _,
+            max_db_df: _,
+        } = self;
+        net.reset();
+        for buffer in [fft_r, analysis_mem, synthesis_mem, spec_re, spec_im] {
+            buffer.fill(0.0);
+        }
+        for buffer in [fft_c, r2c_scratch, c2r_scratch] {
+            buffer.fill(Complex32::ZERO);
+        }
+        roll_y.fill([0.0; 2 * FREQ]);
+        roll_x.fill([0.0; 2 * FREQ]);
+        (*y_head, *x_head) = (0, 0);
+        initial_norms(erb_norm, unit_norm);
+        feat_erb.fill(0.0);
+        feat_spec.fill(0.0);
+        erb_mask.fill(0.0);
+        coefs.fill(0.0);
+        for buffer in [coefs_t, enh_re, enh_im] {
+            buffer.fill(0.0);
+        }
+        *silence = 0;
+        *lsnr = 0.0;
+        *band_db = [BAND_DB_FLOOR; NB_ERB];
     }
 
     #[inline]
@@ -294,8 +355,21 @@ impl<N: Network> Denoiser<N> {
     }
 
     /// Denoises one hop. The output lags the input by `FFT - HOP` samples plus
-    /// `N::LOOKAHEAD` hops.
+    /// `N::LOOKAHEAD` hops. A hop the state turns non-finite resets the engine and
+    /// passes `input` through [`plugin_guard::input_sample`], with the LSNR of
+    /// speech, so the output is always finite.
     pub fn process(&mut self, input: &[f32; HOP], out: &mut [f32; HOP]) {
+        self.enhance(input, out);
+        if !self.lsnr.is_finite() || out.iter().any(|v| !v.is_finite()) {
+            self.reset();
+            for (y, &x) in out.iter_mut().zip(input) {
+                *y = plugin_guard::input_sample(x);
+            }
+            self.lsnr = LSNR_MAX;
+        }
+    }
+
+    fn enhance(&mut self, input: &[f32; HOP], out: &mut [f32; HOP]) {
         let e: f32 = input.iter().map(|v| v * v).sum();
         if e / (HOP as f32) < SILENCE_MEAN_SQUARE {
             self.silence = self.silence.saturating_add(1);
@@ -429,6 +503,17 @@ impl<N: Network> Denoiser<N> {
             self.band_db[b] = 10.0 * (peak + 1e-12).log10();
             off += width;
         }
+    }
+}
+
+/// The feature normalizations' starting values: per ERB band from -60 to -90 dB,
+/// per deep-filter bin from 0.001 to 0.0001.
+fn initial_norms(erb_norm: &mut [f32], unit_norm: &mut [f32]) {
+    for (i, v) in erb_norm.iter_mut().enumerate() {
+        *v = -60.0 + i as f32 * (-90.0 - (-60.0)) / (NB_ERB - 1) as f32;
+    }
+    for (i, v) in unit_norm.iter_mut().enumerate() {
+        *v = 0.001 + i as f32 * (0.0001 - 0.001) / (NB_DF - 1) as f32;
     }
 }
 

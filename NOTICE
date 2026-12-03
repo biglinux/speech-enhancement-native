@@ -7,12 +7,11 @@ gtcrn-aec crates, which are Apache-2.0 (see each Cargo.toml). The model weights
 are derived from the upstream releases and keep their upstream licenses. This
 project is not affiliated with or endorsed by the upstream authors.
 
-1. DeepFilterNet3 and DeepFilterNet3-LL
+1. DeepFilterNet3
    Hendrik Schröter, Tobias Rosenkranz, Alberto N. Escalante-B., Andreas Maier.
    https://github.com/Rikorose/DeepFilterNet
    License: MIT OR Apache-2.0 (deepfilternet3/LICENSE-DeepFilterNet-MIT).
-   Files: deepfilternet3/dfn3-ladspa/dfn3_weights.bin,
-          deepfilternet3/dfn3ll-ladspa/dfn3ll_weights.bin
+   Files: deepfilternet3/dfn3-ladspa/dfn3_weights.bin
    Changes: GRU projection matrices quantized to int8 with per-row scales
    (deepfilternet3/scripts/quantize_int8.py); other tensors kept in f32 and
    repacked into the layout the engines load.
@@ -65,6 +64,35 @@ project is not affiliated with or endorsed by the upstream authors.
    Changes: the CMVN statistics turned into means and inverse deviations, linear
    weights transposed and memory filters reordered by tap, written as raw
    little-endian f32 (firered-vad/tools/export_weights.py), values unchanged.
+
+6. VoxLock
+   Arbaz Siddiqui. https://github.com/arbazsiddiqui/voxlock
+   License: Apache-2.0.
+   Checkpoint model.safetensors from https://huggingface.co/arbazsiddiqui/voxlock,
+   revision 2413b292bc2c337bfc19a9802aaf3e011e68e9c4, sha256
+   c90815e7cdd1a859029d2a7e8e9b30616b23d3abb183cbd38e4f79daab98ac42.
+   Not in the repository: the package build downloads the checkpoint, and
+   voxlock-native installs the file voxlock-bundle writes from it,
+   /usr/share/voxlock-native/model.safetensors.
+   Changes: the matrices of the separator and of the speaker embedding head
+   stored as int8 rows with per-row f32 scales, the batch-norm step counters
+   dropped, every other tensor unchanged (voxlock/src/bundle.rs). The engine
+   also reads the checkpoint itself and quantizes it the same way as it loads.
+   Architecture: BSRNN target-speaker extraction from WeSep and the ECAPA-TDNN
+   speaker encoder from WeSpeaker (both Apache-2.0).
+
+7. pyannote segmentation-3.0
+   Hervé Bredin and contributors (CNRS). https://github.com/pyannote/pyannote-audio
+   License: MIT (pyannote-segmentation/model/LICENSE-pyannote).
+   Source: onnx/model.onnx from
+   https://huggingface.co/onnx-community/pyannote-segmentation-3.0, an ONNX
+   export of https://huggingface.co/pyannote/segmentation-3.0, revision
+   733a93b6473d019a773298e08cefa686894b1854, sha256
+   057ee564753071c0b09b5b611648b50ac188d50846bff5f01e9f7bbf1591ea25.
+   File: pyannote-segmentation/model/segmentation-3.0.bin
+   Changes: the ONNX initializers written as raw little-endian f32, transposed
+   to `[in][out]` and with each LSTM direction's two biases summed
+   (pyannote-segmentation/tools/export_weights.py), values otherwise unchanged.
 
 Rust dependencies keep their own licenses; `cargo deny check licenses` lists
 them.

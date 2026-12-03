@@ -1,7 +1,8 @@
 //! C API for reference comparison and embedding. No Rust references are formed
 //! over simultaneous input/output memory: exact in-place operation is supported.
-use crate::{AudioProcessor, Bundle, model::BINS, no_unwind};
+use crate::{AudioProcessor, Bundle, model::BINS};
 use ops::DenormalGuard;
+use plugin_guard::no_unwind;
 use std::ffi::{CStr, c_char, c_void};
 
 /// # Safety

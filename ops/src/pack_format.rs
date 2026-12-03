@@ -1,4 +1,4 @@
-//! `DFNPAIR1` container for the two embedded DeepFilterNet3 weight sets: the int8
+//! `DFNPAIR1` container for the embedded DeepFilterNet3 weights: the int8
 //! GRU matrices reordered into 8-row, 2-column tiles for the packed GEMV. Only
 //! bytes move; floats, scales, gate rows and biases are unchanged. `build.rs` and
 //! the runtime share this parser.
@@ -17,12 +17,6 @@ impl Geometry {
         floats: 168561,
         integers: 1966080,
         scales: 7680,
-    };
-    pub const DFN3LL: Self = Self {
-        hidden: 512,
-        floats: 302064,
-        integers: 9437184,
-        scales: 18432,
     };
     pub fn raw_len(self) -> usize {
         4 * self.floats + self.integers + 4 * self.scales
@@ -183,7 +177,7 @@ mod tests {
 
     #[test]
     fn roundtrip_and_header_validation() {
-        for g in [Geometry::DFN3, Geometry::DFN3LL] {
+        for g in [Geometry::DFN3] {
             let raw: Vec<u8> = (0..g.raw_len()).map(|i| (i * 79 % 256) as u8).collect();
             let packed = convert(&raw, g).unwrap();
             let s = sections(&packed, g).unwrap();

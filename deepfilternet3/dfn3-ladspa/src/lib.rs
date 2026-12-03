@@ -1,9 +1,15 @@
 //! DeepFilterNet3 as a mono LADSPA plugin: the network (GRU hidden size 256, two
 //! frames of lookahead) over the shared pipeline in `dfn3-plugin`. The weights are
 //! derived from the upstream DeepFilterNet3 ONNX and embedded in the `.so`.
+//!
+//! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
+//! the model runs and checks the fault contract through the C ABI.
 
 #![allow(clippy::needless_range_loop)] // numeric kernels index by design
 
+#[cfg(test)]
+#[path = "../../../testdata/plugin_faults.rs"]
+mod plugin_faults;
 mod weights;
 
 use dfn3_plugin::ladspa::{Descriptor, descriptor};
@@ -120,6 +126,67 @@ impl dfn3_plugin::Network for Dfn3Network {
         }
     }
 
+    fn reset(&mut self) {
+        // Every field is named, so a new one cannot be left out.
+        let Self {
+            w: _,
+            erb0_pad,
+            df0_pad,
+            e0,
+            e1,
+            e2,
+            e3,
+            c0,
+            emb,
+            enc_h,
+            erb0_h,
+            erb1_h,
+            df0_h,
+            df1_h,
+            gru_scratch,
+            i16q,
+            convp,
+            s1,
+            s2,
+            sc_hid,
+            sc_dfcomb,
+            sc_skip,
+            sc_emb,
+            sc_flat,
+            sc_emb2d,
+            sc_trans,
+        } = self;
+        for buffer in [
+            erb0_pad,
+            df0_pad,
+            e0,
+            e1,
+            e2,
+            e3,
+            c0,
+            emb,
+            enc_h,
+            erb0_h,
+            erb1_h,
+            df0_h,
+            df1_h,
+            gru_scratch,
+            s1,
+            s2,
+            sc_hid,
+            sc_dfcomb,
+            sc_skip,
+            sc_emb,
+            sc_flat,
+            sc_emb2d,
+            sc_trans,
+        ] {
+            buffer.fill(0.0);
+        }
+        i16q.fill(0);
+        convp.reset();
+    }
+
     fn infer(
         &mut self,
         feat_erb: &[f32; NB_ERB],
@@ -127,6 +194,8 @@ impl dfn3_plugin::Network for Dfn3Network {
         erb_mask: &mut [f32; NB_ERB],
         coefs: &mut [f32; DF_COEFS],
     ) -> f32 {
+        #[cfg(test)]
+        crate::plugin_faults::hit(&mut self.enc_h);
         let lsnr = self.encoder(feat_erb, feat_spec);
         self.erb_decoder(erb_mask);
         self.df_decoder(coefs);
@@ -485,4 +554,46 @@ fn convt_dw_pw(sio: &mut [f32], scr: &mut [f32], dw: &[f32], pw: &[f32], pb: &[f
     }
     pointwise_conv2d(sio, scr, pw, pb, CH, CH, w_io);
     relu_inplace(&mut sio[..CH * w_io]);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::DESCRIPTOR;
+    use crate::plugin_faults::{self, Plugin};
+
+    const STARTUP_MS: std::ffi::c_ulong = 8;
+
+    fn plugin() -> Plugin {
+        Plugin {
+            descriptor: (&raw const DESCRIPTOR).cast(),
+            instantiate: None,
+            controls: &[(STARTUP_MS, 0.0)],
+            env: &[],
+            recovery_blocks: 100,
+        }
+    }
+
+    #[test]
+    fn panic_in_run_passes_input_through() {
+        plugin_faults::panic_passes_input_through(
+            &plugin(),
+            concat!(module_path!(), "::panic_in_run_passes_input_through"),
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite() {
+        plugin_faults::hostile_input_stays_finite(
+            &plugin(),
+            concat!(module_path!(), "::hostile_input_stays_finite"),
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers() {
+        plugin_faults::poisoned_state_recovers(
+            &plugin(),
+            concat!(module_path!(), "::poisoned_state_recovers"),
+        );
+    }
 }

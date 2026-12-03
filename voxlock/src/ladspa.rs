@@ -1,0 +1,1289 @@
+//! LADSPA 1.1 plugins: 48 kHz mono in, the enrolled speaker out. The ABI uses int
+//! for bitfields and unsigned long for indices. No initialization, locks, files,
+//! logging, worker waits or allocations in run().
+//!
+//! The model is `VOXLOCK_NATIVE_MODEL`, else `/usr/share/voxlock-native/model.safetensors`.
+//! The voice is `VOXLOCK_NATIVE_VOICE`, else `$XDG_DATA_HOME/voxlock-native/voice.f32`:
+//! 3 to 30 s of the speaker, raw f32 little-endian 16 kHz mono. Without the default
+//! file the plugin enrolls the first speech it hears, on a worker thread, saves
+//! that voice as the default file, and passes the input through, as late as the
+//! separated output, until then. With the speech gate on, it also passes the input
+//! through, without running the separator, while Silero VAD hears no speech.
+//! `voxlock_native_raw`, fed the microphone ahead of a denoiser on `Raw`, applies
+//! the denoisers' voice gate to its own output instead, the look-ahead it needs
+//! coming from the denoiser's delay and its own. `voxlock_native_media` learns the
+//! voice from the audio, keeps it for the process and touches no voice file.
+use crate::stream::{DELAY, Separate, Stream};
+use crate::{HOP, MAX_FRAMES, Model, SAMPLE_RATE, VOICE_LEN, Voice};
+use ops::resample::{Down3, LPF_DELAY, Up3};
+use plugin_guard::{Guarded, input_sample, no_unwind};
+use silero_vad::{CHUNK, Detector, Hysteresis, VoiceGate};
+use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::thread::JoinHandle;
+
+const PORT_INPUT: c_int = 0x1;
+const PORT_OUTPUT: c_int = 0x2;
+const PORT_CONTROL: c_int = 0x4;
+const PORT_AUDIO: c_int = 0x8;
+const HINT_BOUNDED_BELOW: c_int = 0x1;
+const HINT_BOUNDED_ABOVE: c_int = 0x2;
+const HINT_TOGGLED: c_int = 0x4;
+const HINT_INTEGER: c_int = 0x20;
+const HINT_DEFAULT_MINIMUM: c_int = 0x40;
+const HINT_DEFAULT_MIDDLE: c_int = 0xC0;
+const HINT_DEFAULT_1: c_int = 0x240;
+// Port indices are public contract: hosts address controls by index, so new ports
+// are only appended.
+const PORT_COUNT: usize = 11;
+/// 48 kHz input to output: the low-pass of each resampler and the stream's delay.
+const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;
+/// Host samples handled at once, the separator's batch of hops; longer runs go
+/// in slices.
+const SLICE: usize = 3 * MAX_FRAMES * HOP;
+/// The cross-fade between the separated output and the passed-through input
+/// (8 ms).
+const FADE: f32 = 384.0;
+/// Speech the automatic enrollment collects; `Model::enroll` keeps its loudest 3 s.
+const ENROLL_LEN: usize = 2 * VOICE_LEN;
+/// A hop of this mean square or more (-60 dBFS) is audible after a denoiser: a
+/// voice it leaves, a distant one included; what it leaves of noise is quieter.
+const LOUD: f32 = 1e-6;
+/// The probability a chunk needs to join the enrollment: Silero's usual
+/// threshold, stricter than the gate's, so the voice sample holds clear speech.
+const SPEECH: f32 = 0.5;
+/// A voice file holds at most this many samples.
+const VOICE_LIMIT: usize = 30 * SAMPLE_RATE;
+
+#[repr(C)]
+struct Hint {
+    descriptor: c_int,
+    lower: f32,
+    upper: f32,
+}
+#[repr(C)]
+pub struct Descriptor {
+    unique_id: c_ulong,
+    label: *const c_char,
+    properties: c_int,
+    name: *const c_char,
+    maker: *const c_char,
+    copyright: *const c_char,
+    port_count: c_ulong,
+    port_descriptors: *const c_int,
+    port_names: *const *const c_char,
+    port_range_hints: *const Hint,
+    implementation_data: *mut c_void,
+    instantiate: Option<unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void>,
+    connect_port: Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut f32)>,
+    activate: Option<unsafe extern "C" fn(*mut c_void)>,
+    run: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
+    run_adding: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
+    set_run_adding_gain: Option<unsafe extern "C" fn(*mut c_void, f32)>,
+    deactivate: Option<unsafe extern "C" fn(*mut c_void)>,
+    cleanup: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+// SAFETY: descriptor and all pointed-to metadata are immutable statics. Host may not mutate them.
+unsafe impl Sync for Descriptor {}
+struct Names([*const c_char; PORT_COUNT]);
+// SAFETY: the names point to immutable C string literals.
+unsafe impl Sync for Names {}
+static PORTS: [c_int; PORT_COUNT] = [
+    PORT_INPUT | PORT_AUDIO,
+    PORT_OUTPUT | PORT_AUDIO,
+    PORT_OUTPUT | PORT_CONTROL,
+    PORT_OUTPUT | PORT_CONTROL,
+    PORT_OUTPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_AUDIO,
+    PORT_INPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
+];
+static NAMES: Names = Names([
+    c"Input".as_ptr(),
+    c"Output".as_ptr(),
+    c"latency".as_ptr(),
+    c"Processing fault".as_ptr(),
+    c"Isolating".as_ptr(),
+    c"Speech gate".as_ptr(),
+    c"Raw".as_ptr(),
+    c"Raw lead (samples)".as_ptr(),
+    c"Voice gate depth (dB)".as_ptr(),
+    c"Voice detector (0 Silero, 1 FireRedVAD)".as_ptr(),
+    c"Voice sensitivity (1 sensitive, 3 normal, 5 strict)".as_ptr(),
+]);
+static HINTS: [Hint; PORT_COUNT] = [
+    Hint {
+        descriptor: 0,
+        lower: 0.0,
+        upper: 0.0,
+    },
+    Hint {
+        descriptor: 0,
+        lower: 0.0,
+        upper: 0.0,
+    },
+    Hint {
+        descriptor: HINT_BOUNDED_BELOW | HINT_INTEGER,
+        lower: 0.0,
+        upper: 0.0,
+    },
+    Hint {
+        descriptor: HINT_TOGGLED,
+        lower: 0.0,
+        upper: 1.0,
+    },
+    // 1 once a voice is enrolled; 0 while the input passes through.
+    Hint {
+        descriptor: HINT_TOGGLED,
+        lower: 0.0,
+        upper: 1.0,
+    },
+    // On: the separator rests while no one speaks, for a denoiser placed before
+    // the plugin. Off: it also works on the pauses, where it lowers the noise.
+    Hint {
+        descriptor: HINT_TOGGLED | HINT_DEFAULT_1,
+        lower: 0.0,
+        upper: 1.0,
+    },
+    Hint {
+        descriptor: 0,
+        lower: 0.0,
+        upper: 0.0,
+    },
+    // How many samples `Input` lags `Raw`: the latency the denoiser between them
+    // reports. Read once per activation.
+    Hint {
+        descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_INTEGER | HINT_DEFAULT_MINIMUM,
+        lower: 0.0,
+        upper: 48000.0,
+    },
+    // Off. Above 0, with `Raw` connected, it attenuates the output by that many dB
+    // while the detector hears no speech in `Raw`, and the separator rests;
+    // whether it is on is read once per activation.
+    Hint {
+        descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_DEFAULT_MINIMUM,
+        lower: 0.0,
+        upper: 80.0,
+    },
+    // Silero, read once per activation.
+    Hint {
+        descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_INTEGER | HINT_DEFAULT_MINIMUM,
+        lower: 0.0,
+        upper: 1.0,
+    },
+    // 3, the normal level; read every run.
+    Hint {
+        descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_INTEGER | HINT_DEFAULT_MIDDLE,
+        lower: 1.0,
+        upper: 5.0,
+    },
+];
+const RAW_PORT: usize = 6;
+const LEAD_PORT: usize = 7;
+const DEPTH_PORT: usize = 8;
+const DETECTOR_PORT: usize = 9;
+const SENSITIVITY_PORT: usize = 10;
+/// The ports of the plugins without `Raw`: the first ones of the table.
+const MONO_PORTS: usize = RAW_PORT;
+
+const fn descriptor(
+    unique_id: c_ulong,
+    label: &'static CStr,
+    name: &'static CStr,
+    port_count: usize,
+) -> Descriptor {
+    Descriptor {
+        unique_id,
+        label: label.as_ptr(),
+        // Not HARD_RT_CAPABLE: the run that completes a hop runs the whole network.
+        properties: 0,
+        name: name.as_ptr(),
+        maker: c"BigLinux".as_ptr(),
+        copyright: c"MIT OR Apache-2.0; VoxLock weights Apache-2.0".as_ptr(),
+        port_count: port_count as c_ulong,
+        port_descriptors: PORTS.as_ptr(),
+        port_names: NAMES.0.as_ptr(),
+        port_range_hints: HINTS.as_ptr(),
+        implementation_data: std::ptr::null_mut(),
+        instantiate: Some(instantiate),
+        connect_port: Some(connect),
+        activate: Some(activate),
+        run: Some(run),
+        run_adding: None,
+        set_run_adding_gain: None,
+        deactivate: None,
+        cleanup: Some(cleanup),
+    }
+}
+
+/// The microphone's speaker, with the saved voice. One audio input, so hosts that
+/// map channels to inputs (ffmpeg, mpv) run it on mono.
+static DESC: Descriptor = descriptor(
+    0x00B6_564C,
+    c"voxlock_native",
+    c"VoxLock native speaker isolation",
+    MONO_PORTS,
+);
+/// As `voxlock_native`, gated by the voice gate on `Raw`.
+static RAW_DESC: Descriptor = descriptor(
+    0x00B6_564D,
+    c"voxlock_native_raw",
+    c"VoxLock native speaker isolation, gated on the raw microphone",
+    PORT_COUNT,
+);
+/// The first speaker it hears in the audio, a recording or a film, kept for the
+/// rest of the process and never saved.
+static MEDIA_DESC: Descriptor = descriptor(
+    0x00B6_564E,
+    c"voxlock_native_media",
+    c"VoxLock native speaker isolation, voice learned from the audio",
+    MONO_PORTS,
+);
+
+#[cfg(test)]
+#[path = "../../testdata/plugin_faults.rs"]
+mod plugin_faults;
+
+// Weak cache: share a live model, release it when the last instance is destroyed.
+// Only instantiate and cleanup take this mutex.
+static CACHE: Mutex<Option<(PathBuf, Weak<Model>)>> = Mutex::new(None);
+
+const COLLECTING: u8 = 0;
+const FULL: u8 = 1;
+const DONE: u8 = 2;
+
+/// The voice, and the speech the automatic enrollment hands to its worker.
+///
+/// `state` says who owns `speech`: run() fills it while `COLLECTING` and stores
+/// `FULL` with Release; the worker reads it after an Acquire load of `FULL` and
+/// gives it back by storing `COLLECTING`, or sets `voice` and stores `DONE`.
+struct Enrollment {
+    voice: OnceLock<Voice>,
+    state: AtomicU8,
+    stop: AtomicBool,
+    speech: Box<[AtomicU32]>,
+    /// Where the worker keeps the voice it enrolled.
+    keep: Keep,
+}
+
+impl Enrollment {
+    fn worker(&self, model: &Model) {
+        loop {
+            while self.state.load(Ordering::Acquire) != FULL {
+                if self.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::park();
+            }
+            let speech: Vec<f32> = self
+                .speech
+                .iter()
+                .map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
+                .collect();
+            let sample = crate::loud_sample(&speech, 30);
+            match no_unwind(Err(String::new()), || model.enroll(sample)) {
+                Ok(voice) => {
+                    let _ = self.voice.set(voice);
+                    self.state.store(DONE, Ordering::Release);
+                    match &self.keep {
+                        Keep::Nowhere => {}
+                        // A failed save only leaves the next stream to enroll again.
+                        Keep::File(path) => {
+                            let _ = save_voice(path, sample);
+                        }
+                        Keep::Process => {
+                            *LEARNED.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(sample.to_vec());
+                        }
+                    }
+                    return;
+                }
+                // Hear more speech and try again.
+                Err(_) => self.state.store(COLLECTING, Ordering::Release),
+            }
+        }
+    }
+}
+
+/// Where a voice the plugin enrolls from what it hears is kept.
+enum Keep {
+    Nowhere,
+    /// Saved to this file, for the next stream.
+    File(PathBuf),
+    /// In [`LEARNED`], for the next instance in this process.
+    Process,
+}
+
+/// The voice sample `voxlock_native_media` last learned in this process: an
+/// instance the host makes again, as mpv does on each seek, starts with it.
+static LEARNED: Mutex<Option<Vec<f32>>> = Mutex::new(None);
+
+/// Silero VAD over the 16 kHz input, in chunks: it opens the speech gate and
+/// feeds the automatic enrollment.
+struct Listener {
+    detector: Box<Detector>,
+    chunk: [f32; CHUNK],
+    in_chunk: usize,
+    gate: Hysteresis,
+    /// The gate's decision after the last complete chunk.
+    speech: bool,
+    /// Speech handed to the enrollment so far.
+    filled: usize,
+}
+
+struct Instance {
+    model: Arc<Model>,
+    enrollment: Arc<Enrollment>,
+    worker: Option<JoinHandle<()>>,
+    listener: Listener,
+    /// The speech gate control, read at each run.
+    gated: bool,
+    /// The voice gate on `Raw`, and whether it runs: chosen at the first run after
+    /// an activation, with the lead of `Input` behind `Raw`.
+    voice_gate: VoiceGate,
+    raw_gated: bool,
+    lead: usize,
+    /// The voice gate's gain on the last output sample.
+    gain: f32,
+    first_run: bool,
+    /// 16 kHz input and 48 kHz output samples since the activation.
+    low_at: i64,
+    out_at: i64,
+    stream: Stream,
+    down: Down3,
+    up: Up3,
+    low: Vec<f32>,
+    separated: Vec<f32>,
+    from_separator: Vec<bool>,
+    high: Vec<f32>,
+    /// 48 kHz output not yet handed to the host: the resamplers work in 16 kHz
+    /// samples, so a run can produce up to two samples ahead.
+    queue: [f32; 2 * SLICE],
+    /// Whether each queued sample stands for a separated one.
+    queue_separated: [bool; 2 * SLICE],
+    head: usize,
+    len: usize,
+    /// The 16 kHz separation flags, the newest in bit 0: `Up3` delays its input
+    /// by `LPF_DELAY`, 32 samples at 16 kHz.
+    flags: u64,
+    /// The 48 kHz input, [`LATENCY`] samples late: what the plugin passes through
+    /// while it does not separate, at full bandwidth.
+    dry: Box<[f32; LATENCY]>,
+    dry_at: usize,
+    /// The separated output's share of the output, sliding over [`FADE`] samples.
+    wet: f32,
+    ports: [*mut f32; PORT_COUNT],
+}
+
+impl Instance {
+    /// With `voice`, isolates it from the first sample; without, enrolls the first
+    /// speech it hears and keeps that voice as `keep` says. With `threads`, it
+    /// separates as for whole recordings.
+    fn new(model: Arc<Model>, voice: Option<Voice>, keep: Keep, threads: Option<usize>) -> Self {
+        let auto = voice.is_none();
+        let enrollment = Arc::new(Enrollment {
+            voice: OnceLock::new(),
+            state: AtomicU8::new(if auto { COLLECTING } else { DONE }),
+            stop: AtomicBool::new(false),
+            speech: (0..if auto { ENROLL_LEN } else { 0 })
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            keep,
+        });
+        let mut worker = None;
+        match voice {
+            Some(v) => {
+                let _ = enrollment.voice.set(v);
+            }
+            None => {
+                let (m, e) = (Arc::clone(&model), Arc::clone(&enrollment));
+                worker = Some(std::thread::spawn(move || e.worker(&m)));
+            }
+        }
+        let listener = Listener {
+            detector: Box::new(Detector::new(1024)),
+            chunk: [0.0; CHUNK],
+            in_chunk: 0,
+            gate: Hysteresis::normal(),
+            speech: false,
+            filled: 0,
+        };
+        let low_max = SLICE / 3 + 1;
+        Self {
+            stream: threads
+                .map_or_else(|| Stream::new(&model), |n| Stream::with_threads(&model, n)),
+            model,
+            enrollment,
+            worker,
+            listener,
+            gated: true,
+            voice_gate: VoiceGate::new(0.0, SLICE),
+            raw_gated: false,
+            lead: 0,
+            gain: 0.0,
+            first_run: true,
+            low_at: 0,
+            out_at: 0,
+            down: Down3::new(SLICE),
+            up: Up3::new(low_max),
+            low: Vec::with_capacity(low_max),
+            separated: vec![0.0; low_max],
+            from_separator: vec![false; low_max],
+            high: Vec::with_capacity(3 * low_max),
+            queue: [0.0; 2 * SLICE],
+            queue_separated: [false; 2 * SLICE],
+            head: 0,
+            len: 0,
+            flags: 0,
+            dry: Box::new([0.0; LATENCY]),
+            dry_at: 0,
+            wet: 0.0,
+            ports: [std::ptr::null_mut(); PORT_COUNT],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stream.reset();
+        let low_max = SLICE / 3 + 1;
+        self.down = Down3::new(SLICE);
+        self.up = Up3::new(low_max);
+        self.head = 0;
+        self.len = 0;
+        self.flags = 0;
+        self.dry.fill(0.0);
+        self.dry_at = 0;
+        self.wet = 0.0;
+        self.voice_gate = VoiceGate::new(0.0, SLICE);
+        self.raw_gated = false;
+        self.gain = 0.0;
+        self.first_run = true;
+        self.low_at = 0;
+        self.out_at = 0;
+        let l = &mut self.listener;
+        l.detector.reset();
+        l.in_chunk = 0;
+        l.gate = Hysteresis::normal();
+        l.speech = false;
+        if self.enrollment.state.load(Ordering::Acquire) == COLLECTING {
+            l.filled = 0;
+        }
+    }
+
+    /// Hears `low[at..at + n]`, which ends at or before the end of a chunk: a
+    /// complete chunk updates the gate and, while the enrollment collects, joins it
+    /// if it is clear speech. With the speech gate off or gated by `Raw`, only the
+    /// enrollment needs it.
+    fn listen(&mut self, at: usize, n: usize) {
+        let l = &mut self.listener;
+        l.chunk[l.in_chunk..l.in_chunk + n].copy_from_slice(&self.low[at..at + n]);
+        l.in_chunk += n;
+        if l.in_chunk < CHUNK {
+            return;
+        }
+        l.in_chunk = 0;
+        let e = &self.enrollment;
+        let collecting = e.state.load(Ordering::Acquire) == COLLECTING;
+        if (self.raw_gated || !self.gated) && !collecting {
+            return;
+        }
+        let p = l.detector.process(&l.chunk);
+        l.speech = l.gate.step(p);
+        if p < SPEECH || !collecting {
+            return;
+        }
+        let take = CHUNK.min(ENROLL_LEN - l.filled);
+        for (d, &v) in e.speech[l.filled..l.filled + take].iter().zip(&l.chunk) {
+            d.store(v.to_bits(), Ordering::Relaxed);
+        }
+        l.filled += take;
+        if l.filled == ENROLL_LEN {
+            l.filled = 0;
+            e.state.store(FULL, Ordering::Release);
+            if let Some(w) = &self.worker {
+                w.thread().unpark();
+            }
+        }
+    }
+
+    /// Which frames the segment `low[at..at + len]` completes are separated.
+    fn decide(&self, at: usize, len: usize) -> Separate {
+        if self.raw_gated {
+            // The frames this segment completes stand for 16 kHz input
+            // `start - 512..end - 384`, and 16 kHz input `i` for `Raw` sample
+            // `3·i - LPF_DELAY - lead`.
+            let start = self.low_at + at as i64;
+            let raw = |i: i64| 3 * i - LPF_DELAY as i64 - self.lead as i64;
+            let span = (raw(start - 512), raw(start + len as i64 - 384));
+            if self.voice_gate.open_over(span.0, span.1) {
+                Separate::Always
+            } else {
+                // Loud after the gain the gate applies now, as the denoiser's own
+                // gate would have let it reach this plugin.
+                Separate::Loud(LOUD / (self.gain * self.gain))
+            }
+        } else if !self.gated || self.listener.speech {
+            Separate::Always
+        } else {
+            Separate::Loud(LOUD)
+        }
+    }
+
+    /// Streams `low[r]` with the decision `which`.
+    fn separate(&mut self, r: std::ops::Range<usize>, which: Separate) {
+        let voice = self.enrollment.voice.get();
+        let (x, y) = (&self.low[r.clone()], &mut self.separated[r.clone()]);
+        let sep = &mut self.from_separator[r];
+        self.stream.process(&self.model, voice, which, x, y, sep);
+    }
+
+    /// Processes `n` samples.
+    ///
+    /// # Safety
+    /// The audio ports are connected to at least `n` samples, each connected
+    /// control port to one.
+    unsafe fn run(&mut self, n: usize) {
+        let [input, output, latency, fault, isolating, gate, ..] = self.ports;
+        let raw = self.ports[RAW_PORT];
+        // A control's value; unconnected and non-finite both read as `None`.
+        let control = |p: *mut f32| {
+            // SAFETY: a connected control port points to one float.
+            (!p.is_null())
+                .then(|| unsafe { *p })
+                .filter(|v| v.is_finite())
+        };
+        self.gated = control(gate).is_none_or(|v| v >= 0.5);
+        let depth = control(self.ports[DEPTH_PORT]).map_or(0.0, |v| v.max(0.0));
+        // Read once, so a live control change never moves the gate against the output.
+        if self.first_run && n > 0 {
+            self.raw_gated = !raw.is_null() && depth > 0.0;
+            self.lead = control(self.ports[LEAD_PORT])
+                .map_or(0.0, |v| v.clamp(0.0, 48000.0).round()) as usize;
+            let firered = control(self.ports[DETECTOR_PORT]).is_some_and(|v| v >= 0.5);
+            self.voice_gate.use_firered(firered);
+            self.first_run = false;
+        }
+        if self.raw_gated {
+            self.voice_gate.set_depth(depth);
+            if let Some(level) = control(self.ports[SENSITIVITY_PORT]) {
+                self.voice_gate
+                    .set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
+            }
+        }
+        for start in (0..n).step_by(SLICE) {
+            // SAFETY: the host connects audio buffers of at least `n` samples;
+            // `raw` is only offset when connected.
+            let (x, y) = unsafe { (input.add(start), output.add(start)) };
+            let r = if raw.is_null() {
+                raw
+            } else {
+                // SAFETY: as above, for the connected `Raw`.
+                unsafe { raw.add(start) }
+            };
+            self.slice(x, r, y, SLICE.min(n - start));
+        }
+        let isolating_now = f32::from(u8::from(self.enrollment.voice.get().is_some()));
+        for (port, value) in [
+            (latency, LATENCY as f32),
+            (fault, 0.0),
+            (isolating, isolating_now),
+        ] {
+            if !port.is_null() {
+                // SAFETY: connected control ports point to one float each.
+                unsafe { *port = value };
+            }
+        }
+    }
+
+    /// Up to [`SLICE`] samples from `input`, and `raw` if it is connected, to
+    /// `output`, which may be either.
+    fn slice(&mut self, input: *const f32, raw: *const f32, output: *mut f32, n: usize) {
+        let read = |p: *const f32| -> [f32; SLICE] {
+            let mut x = [0.0f32; SLICE];
+            for (k, s) in x[..n].iter_mut().enumerate() {
+                // SAFETY: the caller passes buffers of at least `n` samples.
+                *s = input_sample(unsafe { p.add(k).read() });
+            }
+            x
+        };
+        let x = read(input);
+        if self.raw_gated {
+            self.voice_gate.feed(&read(raw)[..n]);
+        }
+        self.down.process(&x[..n], &mut self.low);
+        let m = self.low.len();
+        // Decided up to each chunk's end, so the decision a hop is separated by, the
+        // one after the chunk before its own, does not depend on the block size; a
+        // run of one decision goes to the stream at once, so that it batches frames.
+        let (mut at, mut start) = (0, 0);
+        let mut which = None;
+        while at < m {
+            let len = (CHUNK - self.listener.in_chunk).min(m - at);
+            let next = self.decide(at, len);
+            if let Some(w) = which.filter(|&w| w != next) {
+                self.separate(start..at, w);
+                start = at;
+            }
+            which = Some(next);
+            self.listen(at, len);
+            at += len;
+        }
+        if let Some(w) = which {
+            self.separate(start..m, w);
+        }
+        self.low_at += m as i64;
+        #[cfg(test)]
+        plugin_faults::hit(&mut self.separated[..m]);
+        if !self.separated[..m].iter().all(|v| v.is_finite()) {
+            // A poisoned separator starts over, and the output fades to the input.
+            self.stream.reset();
+            self.separated[..m].fill(0.0);
+            self.from_separator[..m].fill(false);
+        }
+        self.up.process(&self.separated[..m], &mut self.high);
+        for (j, three) in self.high.as_chunks::<3>().0.iter().enumerate() {
+            self.flags = (self.flags << 1) | u64::from(self.from_separator[j]);
+            let separated = self.flags >> (LPF_DELAY / 3) & 1 == 1;
+            for &v in three {
+                let at = (self.head + self.len) % self.queue.len();
+                (self.queue[at], self.queue_separated[at]) = (v, separated);
+                self.len += 1;
+            }
+        }
+        for k in 0..n {
+            let dry = std::mem::replace(&mut self.dry[self.dry_at], x[k]);
+            self.dry_at = (self.dry_at + 1) % LATENCY;
+            let target = if self.queue_separated[self.head] {
+                1.0
+            } else {
+                0.0
+            };
+            let step = (target - self.wet).clamp(-1.0 / FADE, 1.0 / FADE);
+            self.wet = (self.wet + step).clamp(0.0, 1.0);
+            let mut v = self.wet * self.queue[self.head] + (1.0 - self.wet) * dry;
+            if self.raw_gated {
+                // Output `out_at` stands for `Raw` sample `out_at - lead - LATENCY`.
+                self.gain = self
+                    .voice_gate
+                    .gain(self.out_at - (self.lead + LATENCY) as i64);
+                v *= self.gain;
+            }
+            self.out_at += 1;
+            self.head = (self.head + 1) % self.queue.len();
+            self.len -= 1;
+            // SAFETY: as above.
+            unsafe { output.add(k).write(v) };
+        }
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if let Some(w) = self.worker.take() {
+            self.enrollment.stop.store(true, Ordering::Release);
+            w.thread().unpark();
+            let _ = w.join();
+        }
+    }
+}
+
+fn model_path() -> PathBuf {
+    std::env::var_os("VOXLOCK_NATIVE_MODEL").map_or_else(
+        || "/usr/share/voxlock-native/model.safetensors".into(),
+        Into::into,
+    )
+}
+
+/// `VOXLOCK_NATIVE_THREADS`, 1 to 32 threads as for whole recordings: for a
+/// converter, never live audio. Unset, the live two.
+fn threads() -> Result<Option<usize>, ()> {
+    std::env::var_os("VOXLOCK_NATIVE_THREADS").map_or(Ok(None), |v| {
+        v.to_str()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=32).contains(n))
+            .map(Some)
+            .ok_or(())
+    })
+}
+
+/// Where the voice comes from.
+enum VoiceSource {
+    /// A file's sample.
+    File(Vec<f32>),
+    /// The first speech heard, kept as said.
+    Heard(Keep),
+}
+
+fn voice_source() -> Result<VoiceSource, String> {
+    if let Some(path) = std::env::var_os("VOXLOCK_NATIVE_VOICE") {
+        return read_voice(Path::new(&path)).map(VoiceSource::File);
+    }
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")));
+    let Some(data) = data else {
+        return Ok(VoiceSource::Heard(Keep::Nowhere));
+    };
+    let path = data.join("voxlock-native/voice.f32");
+    match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(VoiceSource::Heard(Keep::File(path)))
+        }
+        _ => read_voice(&path).map(VoiceSource::File),
+    }
+}
+
+/// Replaces `path` with `sample`, readable by its owner only: a recording of a
+/// voice.
+fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static SAVES: AtomicU32 = AtomicU32::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_added_extension(format!("{}-{n}.tmp", std::process::id()));
+    let bytes: Vec<u8> = sample.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (samples, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() || samples.len() > VOICE_LIMIT {
+        return Err(format!(
+            "{}: not whole f32 samples, or longer than 30 s",
+            path.display()
+        ));
+    }
+    Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut c_void {
+    if rate != 48000 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the host passes one of this library's static descriptors, whose
+    // label is a static C string.
+    let label = unsafe { desc.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
+    plugin_guard::instantiate(label, || {
+        let path = model_path();
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let cached = cache
+            .as_ref()
+            .filter(|(p, _)| p == &path)
+            .and_then(|(_, weak)| weak.upgrade());
+        let model = match cached {
+            Some(m) => m,
+            None => {
+                let m = Arc::new(Model::load(&path).ok()?);
+                *cache = Some((path, Arc::downgrade(&m)));
+                m
+            }
+        };
+        drop(cache);
+        let threads = threads().ok()?;
+        let source = if std::ptr::eq(desc, &MEDIA_DESC) {
+            let learned = LEARNED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Ok(learned.map_or(VoiceSource::Heard(Keep::Process), VoiceSource::File))
+        } else {
+            voice_source()
+        };
+        match source.ok()? {
+            VoiceSource::File(sample) => {
+                let voice = model.enroll(&sample).ok()?;
+                Some(Instance::new(model, Some(voice), Keep::Nowhere, threads))
+            }
+            VoiceSource::Heard(keep) => Some(Instance::new(model, None, keep, threads)),
+        }
+    })
+}
+
+/// The instance behind a handle from `instantiate`.
+///
+/// # Safety
+/// `h` is null or a live handle from `instantiate`, not used concurrently (LADSPA
+/// 1.1 instance contract).
+unsafe fn instance<'a>(h: *mut c_void) -> Option<&'a mut Guarded<Instance>> {
+    // SAFETY: the caller's contract.
+    unsafe { plugin_guard::instance(h) }
+}
+
+unsafe extern "C" fn connect(h: *mut c_void, p: c_ulong, data: *mut f32) {
+    // SAFETY: the host passes null or a handle from instantiate().
+    if let Some(i) = unsafe { instance(h) }
+        && let Some(port) = i.plugin().ports.get_mut(p as usize)
+    {
+        *port = data;
+    }
+}
+
+unsafe extern "C" fn activate(h: *mut c_void) {
+    // SAFETY: the host passes null or a handle from instantiate().
+    if let Some(i) = unsafe { instance(h) } {
+        i.activate(Instance::reset);
+    }
+}
+
+unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
+    // SAFETY: the host passes null or a handle from instantiate().
+    let Some(i) = (unsafe { instance(h) }) else {
+        return;
+    };
+    let [input, output, latency, fault, isolating, ..] = i.plugin().ports;
+    if input.is_null() || output.is_null() {
+        return;
+    }
+    let n = n as usize;
+    i.run(
+        // SAFETY: the host connects audio buffers of at least `n` samples and
+        // control ports of one float.
+        |i| unsafe { i.run(n) },
+        |_| {
+            // SAFETY: as above.
+            unsafe { plugin_guard::pass_through(input, output, n) };
+            for (port, value) in [(latency, 0.0), (fault, 1.0), (isolating, 0.0)] {
+                if !port.is_null() {
+                    // SAFETY: as above.
+                    unsafe { *port = value };
+                }
+            }
+        },
+    );
+}
+
+unsafe extern "C" fn cleanup(h: *mut c_void) {
+    // SAFETY: the host calls cleanup once and never uses the handle afterwards.
+    unsafe { plugin_guard::cleanup::<Instance>(h) };
+    no_unwind((), || {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
+            *cache = None;
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
+    match index {
+        0 => &DESC,
+        1 => &RAW_DESC,
+        2 => &MEDIA_DESC,
+        _ => std::ptr::null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plugin_faults::{self, Plugin};
+    use super::*;
+    use crate::tests::{synthetic_model, synthetic_speech};
+
+    const LATENCY_PORT: usize = 2;
+    const FAULT_PORT: usize = 3;
+    const ISOLATING_PORT: usize = 4;
+    const GATE_PORT: usize = 5;
+
+    /// Runs `input` through `instance` in blocks of `block`, input and output in
+    /// one buffer as hosts may pass them; returns the output and the latency,
+    /// fault and isolating ports.
+    fn run_plugin(instance: Instance, input: &[f32], block: usize) -> (Vec<f32>, [f32; 3]) {
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
+        let mut ports = [-1.0f32; 3];
+        let mut buf = vec![0.0f32; block];
+        let mut out = Vec::with_capacity(input.len());
+        // SAFETY: `h` is live until cleanup below, and every connected buffer
+        // outlives the runs.
+        unsafe {
+            for (k, port) in [LATENCY_PORT, FAULT_PORT, ISOLATING_PORT]
+                .into_iter()
+                .enumerate()
+            {
+                connect(h, port as c_ulong, &raw mut ports[k]);
+            }
+            connect(h, 0, buf.as_mut_ptr());
+            connect(h, 1, buf.as_mut_ptr());
+            activate(h);
+            for piece in input.chunks(block) {
+                buf[..piece.len()].copy_from_slice(piece);
+                run(h, piece.len() as c_ulong);
+                out.extend_from_slice(&buf[..piece.len()]);
+            }
+            cleanup(h);
+        }
+        (out, ports)
+    }
+
+    /// Tones below the resamplers' cutoff at 48 kHz.
+    fn tones(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|n| {
+                let t = n as f32 / 48000.0;
+                [(300.0, 0.3), (1170.0, 0.2), (2930.0, 0.1), (5100.0, 0.05)]
+                    .iter()
+                    .map(|&(f, a)| a * (std::f32::consts::TAU * f * t).sin())
+                    .sum()
+            })
+            .collect()
+    }
+
+    fn with_voice() -> Instance {
+        let model = Arc::new(synthetic_model());
+        let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
+        Instance::new(model, Some(voice), Keep::Nowhere, None)
+    }
+
+    /// VoxLock with the test model and a voice, which the plugin's `instantiate`
+    /// would read from files.
+    fn plugin() -> Plugin {
+        Plugin {
+            descriptor: (&raw const DESC).cast(),
+            instantiate: Some(|| {
+                plugin_guard::instantiate(c"voxlock_native", || Some(with_voice()))
+            }),
+            controls: &[],
+            env: &[],
+            recovery_blocks: 10,
+        }
+    }
+
+    #[test]
+    fn panic_in_run_passes_input_through() {
+        plugin_faults::panic_passes_input_through(
+            &plugin(),
+            concat!(module_path!(), "::panic_in_run_passes_input_through"),
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite() {
+        plugin_faults::hostile_input_stays_finite(
+            &plugin(),
+            concat!(module_path!(), "::hostile_input_stays_finite"),
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers() {
+        plugin_faults::poisoned_state_recovers(
+            &plugin(),
+            concat!(module_path!(), "::poisoned_state_recovers"),
+        );
+    }
+
+    /// The test speech, 48 kHz, repeated `times`.
+    fn speech(times: usize) -> Vec<f32> {
+        let pcm = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/continuous-speech.pcm"
+        ));
+        let one: Vec<f32> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect();
+        one.repeat(times)
+    }
+
+    // Without a voice the output is the full-band input, `LATENCY` samples late.
+    #[test]
+    fn passthrough_reports_its_latency() {
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
+        // Never enrolls.
+        instance.enrollment.state.store(DONE, Ordering::Release);
+        let x = tones(24000);
+        let (y, ports) = run_plugin(instance, &x, 480);
+        assert_eq!(ports, [LATENCY as f32, 0.0, 0.0]);
+        assert_eq!(&y[LATENCY..], &x[..x.len() - LATENCY]);
+    }
+
+    // The 16 kHz round trip the separated output takes is `LATENCY` late too, so
+    // the cross-fade joins aligned signals: its best match, and a close one.
+    #[test]
+    fn round_trip_has_the_same_latency() {
+        let model = synthetic_model();
+        let x = tones(24000);
+        let (mut down, mut up, mut stream) =
+            (Down3::new(x.len()), Up3::new(x.len()), Stream::new(&model));
+        let (mut low, mut y) = (Vec::new(), Vec::new());
+        down.process(&x, &mut low);
+        let (mut mid, mut sep) = (vec![0.0; low.len()], vec![false; low.len()]);
+        stream.process(&model, None, Separate::Always, &low, &mut mid, &mut sep);
+        up.process(&mid, &mut y);
+        let err = |lag: usize| -> f32 {
+            let (a, b) = (&x[4000..x.len() - lag], &y[4000 + lag..x.len()]);
+            let e: f32 = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum();
+            e / a.iter().map(|v| v * v).sum::<f32>()
+        };
+        let best = (0..3000)
+            .min_by(|&a, &b| err(a).total_cmp(&err(b)))
+            .unwrap();
+        assert_eq!(best, LATENCY);
+        assert!(err(LATENCY) < 1e-4, "{}", err(LATENCY));
+    }
+
+    #[test]
+    fn output_ignores_block_size() {
+        let x = speech(1);
+        let (want, ports) = run_plugin(with_voice(), &x, 480);
+        assert_eq!(ports, [LATENCY as f32, 0.0, 1.0]);
+        for block in [1, 7, 4096] {
+            assert_eq!(run_plugin(with_voice(), &x, block).0, want, "block {block}");
+        }
+    }
+
+    /// Runs all of `buf` in varying blocks; returns the heap calls it made.
+    ///
+    /// # Safety
+    /// `h` must be a live instance.
+    unsafe fn heap_calls_running(h: *mut c_void, buf: &mut [f32]) -> usize {
+        let len = buf.len();
+        crate::heap_calls::heap_calls(|| {
+            let mut start = 0;
+            for block in [1, 7, 480, 4096].into_iter().cycle() {
+                let piece = &mut buf[start..(start + block).min(len)];
+                // SAFETY: `h` is live, and `piece` outlives the run.
+                unsafe {
+                    connect(h, 0, piece.as_mut_ptr());
+                    connect(h, 1, piece.as_mut_ptr());
+                    run(h, piece.len() as c_ulong);
+                }
+                start += piece.len();
+                if start == len {
+                    break;
+                }
+            }
+        })
+    }
+
+    // Isolating, collecting speech, handing it to the worker and isolating the
+    // voice it enrolled all stay off the heap.
+    #[test]
+    fn run_never_allocates() {
+        for instance in [
+            with_voice(),
+            Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
+        ] {
+            let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
+            let mut ports = [0.0f32; 3];
+            // SAFETY: `h` is live until cleanup below, and every connected buffer
+            // outlives the runs; input and output share one buffer, as hosts may.
+            unsafe {
+                for (k, port) in [LATENCY_PORT, FAULT_PORT, ISOLATING_PORT]
+                    .into_iter()
+                    .enumerate()
+                {
+                    connect(h, port as c_ulong, &raw mut ports[k]);
+                }
+                activate(h);
+                assert_eq!(heap_calls_running(h, &mut speech(4)), 0);
+                let enrollment = &h.cast::<Instance>().as_ref().unwrap().enrollment;
+                while enrollment.voice.get().is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert_eq!(heap_calls_running(h, &mut speech(1)), 0);
+                assert_eq!(ports[1..], [0.0, 1.0]);
+                cleanup(h);
+            }
+        }
+    }
+
+    // Without a voice file the plugin enrolls the speech it hears, isolates it,
+    // and saves the 3 s it enrolled, readable by its owner only.
+    #[test]
+    fn enrolls_from_speech_and_saves_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("voxlock-enroll-{}", std::process::id()));
+        let path = dir.join("voxlock-native/voice.f32");
+        let instance = Instance::new(
+            Arc::new(synthetic_model()),
+            None,
+            Keep::File(path.clone()),
+            None,
+        );
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
+        let mut isolating = -1.0f32;
+        let mut buf = speech(4);
+        // SAFETY: `h` is live until cleanup below, and every connected buffer
+        // outlives the runs.
+        unsafe {
+            connect(h, ISOLATING_PORT as c_ulong, &raw mut isolating);
+            connect(h, 0, buf.as_mut_ptr());
+            connect(h, 1, buf.as_mut_ptr());
+            activate(h);
+            run(h, 480);
+            assert_eq!(isolating, 0.0);
+            run(h, buf.len() as c_ulong);
+            for _ in 0..600 {
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            run(h, 480);
+            assert_eq!(isolating, 1.0);
+            cleanup(h);
+        }
+        let saved = read_voice(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((saved.len(), mode & 0o777), (VOICE_LEN, 0o600));
+    }
+
+    // The media plugin keeps the voice it learned for the next instance in the
+    // process, which the host makes on a seek.
+    #[test]
+    fn learned_voice_outlives_its_instance() {
+        let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Process, None);
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
+        let mut buf = speech(4);
+        // SAFETY: `h` is live until cleanup below, and every connected buffer
+        // outlives the runs.
+        unsafe {
+            connect(h, 0, buf.as_mut_ptr());
+            connect(h, 1, buf.as_mut_ptr());
+            activate(h);
+            run(h, buf.len() as c_ulong);
+            let enrollment = &h.cast::<Instance>().as_ref().unwrap().enrollment;
+            while enrollment.state.load(Ordering::Acquire) != DONE {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            cleanup(h);
+        }
+        let learned = LEARNED.lock().unwrap().clone().unwrap();
+        assert_eq!(learned.len(), VOICE_LEN);
+    }
+
+    // With the gate on, the separator rests through silence and starts again on
+    // speech; off, it runs throughout.
+    #[test]
+    fn gate_rests_without_speech() {
+        let mut input = speech(1);
+        let talk = input.len();
+        input.resize(talk + 3 * 48000, 0.0);
+        input.extend(speech(1));
+        for (gate, rests) in [(1.0f32, true), (0.0, false)] {
+            let h = plugin_guard::instantiate(c"voxlock_native", || Some(with_voice()));
+            let mut gate = gate;
+            let mut buf = input.clone();
+            // SAFETY: `h` is live until cleanup below, and every connected buffer
+            // outlives the runs.
+            unsafe {
+                connect(h, GATE_PORT as c_ulong, &raw mut gate);
+                activate(h);
+                let stream = &h.cast::<Instance>().as_ref().unwrap().stream;
+                let mut at = 0;
+                for (len, separating, part) in [
+                    (talk, true, "speech"),
+                    (3 * 48000, !rests, "silence"),
+                    (talk, true, "speech again"),
+                ] {
+                    let piece = buf[at..at + len].as_mut_ptr();
+                    connect(h, 0, piece);
+                    connect(h, 1, piece);
+                    run(h, len as c_ulong);
+                    assert_eq!(stream.separating(), separating, "gate {gate}, {part}");
+                    at += len;
+                }
+                cleanup(h);
+            }
+        }
+    }
+
+    /// Runs `main` through `instance` with `raw` on `Raw`, both in blocks of
+    /// `block`, and `controls` connected; returns the output.
+    fn run_with_raw(
+        instance: Instance,
+        main: &[f32],
+        raw: &[f32],
+        controls: &[(usize, f32)],
+        block: usize,
+    ) -> Vec<f32> {
+        let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
+        let mut values: Vec<f32> = controls.iter().map(|&(_, v)| v).collect();
+        let (mut buf, mut rbuf) = (vec![0.0f32; block], vec![0.0f32; block]);
+        let mut out = Vec::with_capacity(main.len());
+        // SAFETY: `h` is live until cleanup below, and every connected buffer
+        // outlives the runs.
+        unsafe {
+            for (k, &(port, _)) in controls.iter().enumerate() {
+                connect(h, port as c_ulong, &raw mut values[k]);
+            }
+            connect(h, 0, buf.as_mut_ptr());
+            connect(h, 1, buf.as_mut_ptr());
+            connect(h, RAW_PORT as c_ulong, rbuf.as_mut_ptr());
+            activate(h);
+            for (m, r) in main.chunks(block).zip(raw.chunks(block)) {
+                buf[..m.len()].copy_from_slice(m);
+                rbuf[..r.len()].copy_from_slice(r);
+                run(h, m.len() as c_ulong);
+                out.extend_from_slice(&buf[..m.len()]);
+            }
+            cleanup(h);
+        }
+        out
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    // Fed the microphone on `Raw`, ahead of a denoiser that delays it by `lead`,
+    // the plugin gates its output as the denoiser's voice gate would: the pauses
+    // fall by the depth, and the speech stays from its first word on.
+    #[test]
+    fn raw_gate_keeps_only_speech() {
+        let lead = 1919;
+        let talk = speech(1);
+        let mut state: u32 = 7;
+        let mut raw: Vec<f32> = (0..48_000 * 3 + talk.len())
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((f64::from(state >> 8) / 16_777_216.0 - 0.5) as f32) * 0.02
+            })
+            .collect();
+        for (r, s) in raw[96_000..].iter_mut().zip(&talk) {
+            *r += s;
+        }
+        let mut main = vec![0.0; lead];
+        main.extend_from_slice(&raw[..raw.len() - lead]);
+        let passing = || {
+            let instance = Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None);
+            instance.enrollment.state.store(DONE, Ordering::Release);
+            instance
+        };
+        let controls = [(LEAD_PORT, lead as f32), (DEPTH_PORT, 40.0)];
+        let on = run_with_raw(passing(), &main, &raw, &controls, 480);
+        let off = run_with_raw(passing(), &main, &raw, &[(LEAD_PORT, lead as f32)], 480);
+        // Raw sample `t` comes out at `t + lead + LATENCY`.
+        let at = |t: usize| t + lead + LATENCY;
+        let pause = at(24_000)..at(96_000 - 4_800);
+        assert!(rms(&on[pause.clone()]) <= rms(&off[pause]) * 0.05);
+        let onset = talk.iter().position(|v| v.abs() > 0.01).unwrap();
+        for (len, kept) in [(1_440, 0.8), (talk.len() - onset, 0.9)] {
+            let words = at(96_000 + onset)..at(96_000 + onset + len);
+            let ratio = rms(&on[words.clone()]) / rms(&off[words]);
+            assert!(ratio > kept, "{len} samples from the onset keep {ratio}");
+        }
+    }
+}

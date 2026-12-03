@@ -1,0 +1,242 @@
+//! VoxLock target-speaker extraction: given 3 s of a speaker's voice, keeps that
+//! speaker from a 16 kHz mixture and removes everyone and everything else.
+//!
+//! [`Model::load`] reads the release checkpoint (`model.safetensors` of
+//! `arbazsiddiqui/voxlock`) and quantizes its separator to W8A16 (see
+//! `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
+//! [`Separator`] runs the network a few frames at a time and [`isolate`] a whole
+//! call. The cdylib is also the LADSPA plugin, which streams 48 kHz audio
+//! through it.
+
+#![allow(clippy::needless_range_loop)] // numeric kernels index by design
+
+mod bundle;
+pub mod diarize;
+mod enroll;
+mod ladspa;
+mod linear;
+mod math;
+mod separator;
+mod stream;
+mod tensors;
+
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::path::Path;
+use std::sync::Arc;
+
+pub use bundle::write_bundle;
+pub use enroll::{EMBEDDING, MIN_EMBED, Voice};
+pub use separator::{MAX_FRAMES, Separator};
+
+pub const SAMPLE_RATE: usize = 16000;
+/// The voice sample the network takes: 3 s.
+pub const VOICE_LEN: usize = 3 * SAMPLE_RATE;
+pub const N_FFT: usize = 512;
+pub const HOP: usize = 128;
+/// Centre padding of the STFT, reflected at both ends of a call.
+const PAD: usize = N_FFT / 2;
+const N_FREQ: usize = N_FFT / 2 + 1;
+const BAND_WIDTHS: [usize; BANDS] = [
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 16, 16, 16, 16, 16,
+    64, 8,
+];
+const BANDS: usize = 32;
+const BLOCKS: usize = 6;
+const FEAT: usize = 128;
+const HIDDEN: usize = 256;
+const HEADS: usize = 2;
+/// The network returns the speaker at about -2x the input level (it was
+/// trained with a scale-invariant loss); this restores it.
+const GAIN: f32 = -0.5;
+
+pub(crate) struct Fft {
+    forward: Arc<dyn RealToComplex<f32>>,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+}
+
+pub struct Model {
+    sep: separator::Weights,
+    enroll: enroll::Weights,
+    fft: Fft,
+    /// Periodic Hann window of the STFT and the inverse STFT.
+    hann: Vec<f32>,
+}
+
+impl Model {
+    /// The separator and the voice enrollment.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        Self::read(path, false)
+    }
+
+    /// As [`Model::load`], with the speaker embedding head for [`Model::embed`]:
+    /// 15 MB more, which the separator does not use.
+    pub fn load_with_embeddings(path: &Path) -> Result<Self, String> {
+        Self::read(path, true)
+    }
+
+    fn read(path: &Path, head: bool) -> Result<Self, String> {
+        #[cfg(target_arch = "x86_64")]
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return Err("VoxLock needs a CPU with AVX2 and FMA".into());
+        }
+        Self::from_tensors(&tensors::Tensors::read(path)?, head)
+    }
+
+    fn from_tensors(t: &tensors::Tensors, head: bool) -> Result<Self, String> {
+        let mut planner = RealFftPlanner::new();
+        Ok(Self {
+            sep: separator::Weights::load(t)?,
+            enroll: enroll::Weights::load(t, head)?,
+            fft: Fft {
+                forward: planner.plan_fft_forward(N_FFT),
+                inverse: planner.plan_fft_inverse(N_FFT),
+            },
+            hann: (0..N_FFT)
+                .map(|n| {
+                    (0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / N_FFT as f64).cos())
+                        as f32
+                })
+                .collect(),
+        })
+    }
+
+    /// Enrolls a speaker from at least 3 s of their voice at 16 kHz; a longer
+    /// sample gives its loudest 3 s within the first 30 s.
+    pub fn enroll(&self, sample: &[f32]) -> Result<Voice, String> {
+        if sample.len() < VOICE_LEN {
+            return Err(format!(
+                "the voice sample must be at least 3 s long, got {:.2} s",
+                sample.len() as f32 / SAMPLE_RATE as f32
+            ));
+        }
+        let sample = if sample.len() == VOICE_LEN {
+            sample
+        } else {
+            &loud_sample(sample, 30)[..VOICE_LEN]
+        };
+        Voice::enroll(&self.enroll, &self.fft, &self.hann, sample)
+    }
+
+    /// The speaker embedding of `audio`, 16 kHz mono of at least [`MIN_EMBED`]
+    /// samples, unit length: two voices' cosine similarity is the dot product.
+    /// Needs a model from [`Model::load_with_embeddings`].
+    pub fn embed(&self, audio: &[f32]) -> Result<[f32; EMBEDDING], String> {
+        enroll::embed(&self.enroll, &self.fft, audio)
+    }
+}
+
+/// The loudest 3 s of `audio` in its first `within` seconds, in 10 ms steps:
+/// the voice sample VoxLock is benchmarked with (`within` = 15).
+pub fn loud_sample(audio: &[f32], within: usize) -> &[f32] {
+    let seg = &audio[..audio.len().min(within * SAMPLE_RATE)];
+    let step = SAMPLE_RATE / 100;
+    let n = seg.len() / step;
+    let w = VOICE_LEN / step;
+    if n <= w {
+        return seg;
+    }
+    let energy: Vec<f64> = seg[..n * step]
+        .chunks_exact(step)
+        .map(|c| f64::from(c.iter().map(|v| v * v).sum::<f32>() / step as f32))
+        .collect();
+    let mut best = (f64::NEG_INFINITY, 0);
+    for s in 0..=n - w {
+        let sum: f64 = energy[s..s + w].iter().sum();
+        if sum > best.0 {
+            best = (sum, s);
+        }
+    }
+    &seg[best.1 * step..best.1 * step + VOICE_LEN]
+}
+
+/// `x` with [`PAD`] samples reflected at both ends; needs more than `PAD` samples.
+fn reflect_pad(x: &[f32]) -> Vec<f32> {
+    let n = x.len();
+    let mut out = Vec::with_capacity(n + 2 * PAD);
+    out.extend((1..=PAD).rev().map(|i| x[i]));
+    out.extend_from_slice(x);
+    out.extend((n - 1 - PAD..n - 1).rev().map(|i| x[i]));
+    out
+}
+
+/// Threads a whole recording takes by default: one per core of the fastest kind,
+/// at most 8, the most measured.
+pub fn default_threads() -> usize {
+    match ops::cpus::by_speed().1 {
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        n => n,
+    }
+    .clamp(1, 8)
+}
+
+/// The whole call in, the speaker out, same length, on `threads` threads.
+pub fn isolate(
+    model: &Model,
+    voice: &Voice,
+    audio: &[f32],
+    threads: usize,
+) -> Result<Vec<f32>, String> {
+    if audio.len() <= PAD {
+        return Err(format!("the call must be longer than {PAD} samples"));
+    }
+    if !audio.iter().all(|v| v.is_finite()) {
+        return Err("the call holds a non-finite sample".into());
+    }
+    let x = reflect_pad(audio);
+    let frames = 1 + (x.len() - N_FFT) / HOP;
+    let mut sum = vec![0.0f32; x.len()];
+    let mut env = vec![0.0f32; x.len()];
+    let mut sep = Separator::with_threads(model, threads);
+    let mut out = vec![0.0; sep.capacity() * N_FFT];
+    let mut f = 0;
+    while f < frames {
+        let k = (frames - f).min(sep.capacity());
+        let at = f * HOP;
+        sep.frames(
+            model,
+            voice,
+            &x[at..at + (k - 1) * HOP + N_FFT],
+            &mut out[..k * N_FFT],
+        );
+        for (t, frame) in out[..k * N_FFT].as_chunks::<N_FFT>().0.iter().enumerate() {
+            let at = at + t * HOP;
+            for n in 0..N_FFT {
+                sum[at + n] += frame[n];
+                env[at + n] += model.hann[n] * model.hann[n];
+            }
+        }
+        f += k;
+    }
+    Ok((PAD..PAD + audio.len())
+        .map(|i| sum[i] / if env[i] > 1e-11 { env[i] } else { 1.0 } * GAIN)
+        .collect())
+}
+
+#[cfg(test)]
+#[path = "../../testdata/heap_calls.rs"]
+mod heap_calls;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model of deterministic weights the shape of the release checkpoint's.
+    pub fn synthetic_model() -> Model {
+        Model::from_tensors(&tensors::Tensors::synthetic(), false).unwrap()
+    }
+
+    /// A voiced tone with a slow envelope over a little noise.
+    pub fn synthetic_speech(len: usize) -> Vec<f32> {
+        let mut seed = 0x1234_5679_u32;
+        (0..len)
+            .map(|n| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = n as f32 / SAMPLE_RATE as f32;
+                let tau = std::f32::consts::TAU;
+                let voiced = (tau * 150.0 * t).sin() + 0.5 * (tau * 450.0 * t).sin();
+                0.2 * voiced * (0.6 + 0.4 * (tau * 3.0 * t).sin())
+                    + 0.01 * ((seed >> 8) as f32 / 16_777_216.0 - 0.5)
+            })
+            .collect()
+    }
+}

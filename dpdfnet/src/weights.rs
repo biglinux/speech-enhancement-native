@@ -126,6 +126,13 @@ pub struct Bundle {
     blob: Arc<AlignedBlob>,
     widened: Mutex<HashMap<usize, I16s>>,
 }
+/// The SHA-256 of `bytes` in lowercase hex, as a manifest's `weights_sha256`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let limit = limit as u64;
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -181,7 +188,7 @@ impl Bundle {
             string(&manifest, "architecture")? == "dpdfnet-48hr-v1",
             "wrong model architecture",
         )?;
-        let actual = format!("{:x}", Sha256::digest(bytes));
+        let actual = sha256_hex(bytes);
         require(
             string(&manifest, "weights_sha256")? == actual,
             "weights checksum mismatch",
@@ -259,7 +266,7 @@ mod tests {
     use super::*;
     fn bundle(bytes: &[u8]) -> Arc<Bundle> {
         let m = serde_json::json!({"schema":2,"architecture":"dpdfnet-48hr-v1",
-            "weights_sha256":format!("{:x}", Sha256::digest(bytes)), "weight_bytes":bytes.len()});
+            "weights_sha256":sha256_hex(bytes), "weight_bytes":bytes.len()});
         Bundle::from_bytes(&serde_json::to_vec(&m).unwrap(), bytes).unwrap()
     }
     #[test]

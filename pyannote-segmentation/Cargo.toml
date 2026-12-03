@@ -1,0 +1,14 @@
+[package]
+name = "pyannote-segmentation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native pyannote segmentation-3.0: which of up to three speakers talk, and when they overlap"
+publish.workspace = true
+
+[dependencies]
+ops = { path = "../ops" }
+
+[lints]
+workspace = true

@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 gtcrn-aec = { path = "../gtcrn-aec" }
 ops = { path = "../../ops" }
+plugin-guard = { path = "../../plugin-guard" }
 
 [lints]
 workspace = true
