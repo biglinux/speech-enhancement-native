@@ -174,7 +174,14 @@ impl Pacing {
 ///
 /// # Panics
 /// When a name holds a NUL byte, which no LADSPA name can.
-pub fn wrap(
+///
+/// # Safety
+/// `inner` is a LADSPA 1.1 descriptor: its port tables hold `port_count`
+/// entries, each name a C string, all valid for the process's life; its
+/// callbacks keep LADSPA's contract, except that `run` accepts a null port,
+/// which an input the host left unconnected or a control set to NaN gets; and
+/// `pacing.before_run` takes the handles its `instantiate` returns.
+pub unsafe fn wrap(
     inner: &'static Descriptor,
     label: &'static CStr,
     unique_id: c_ulong,
@@ -413,13 +420,17 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     let Some(w) = (unsafe { deferred_of(desc) }) else {
         return std::ptr::null_mut();
     };
-    // The worker connects and runs the inner plugin: one without either is
-    // refused here, not left to a worker that could only stop.
+    // The worker connects and runs the inner plugin, paced by the frames of
+    // its audio input: one without any is refused here, not left to a worker
+    // that could only stop or wait.
     let (Some(inner_instantiate), Some(_), Some(_)) =
         (w.inner.instantiate, w.inner.connect_port, w.inner.run)
     else {
         return std::ptr::null_mut();
     };
+    if w.audio_in.is_empty() {
+        return std::ptr::null_mut();
+    }
     // SAFETY: the inner descriptor's own entry point, with its descriptor.
     let handle = unsafe { inner_instantiate(w.inner, rate) };
     if handle.is_null() {
@@ -644,8 +655,7 @@ impl Instance {
         if !self.synced {
             return;
         }
-        let behind =
-            s.inbox.len() / channels_in.max(1) + s.outbox.len() / channels_out + self.lead_in;
+        let behind = s.inbox.len() / channels_in + s.outbox.len() / channels_out + self.lead_in;
         // Behind by more than the slack and the hop in the worker's hands.
         let over = behind.saturating_sub(self.slack + WORK_BLOCK);
         if over > MAX_DELAY {
@@ -737,7 +747,7 @@ fn work(s: &Shared, mut worker: Worker) {
         }
         // Hopelessly behind: the oldest goes unprocessed, so the delay
         // stays bounded.
-        let mut waiting = s.inbox.len() / channels_in.max(1);
+        let mut waiting = s.inbox.len() / channels_in;
         if waiting > MAX_DELAY {
             // An `activate` since the loop's top: the new stream's frames may
             // be among the oldest here, and its reset decides what goes.

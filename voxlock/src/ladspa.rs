@@ -914,7 +914,9 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
                 most_blocks: plugin_deferred::BATCH_BLOCKS,
                 before_run: Some(before_run),
             };
-            plugin_deferred::wrap(inner, label, id, pacing)
+            // SAFETY: this library's own LADSPA descriptor, static, and
+            // `before_run` takes the handles its `instantiate` makes.
+            unsafe { plugin_deferred::wrap(inner, label, id, pacing) }
         })
         .descriptor()
         .cast()
@@ -1224,7 +1226,13 @@ mod tests {
             run(h, 480);
             assert_eq!(isolating, 0.0);
             run(h, buf.len() as c_ulong);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while enrollment.voice.get().is_none() {
+                if std::time::Instant::now() > deadline {
+                    cleanup(h);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    panic!("no voice enrolled in 30 s");
+                }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             run(h, 480);

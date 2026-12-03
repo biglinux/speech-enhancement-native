@@ -140,7 +140,9 @@ fn wrapped() -> &'static Deferred {
             most_blocks: BATCH_BLOCKS,
             before_run: Some(note_overdue),
         };
-        wrap(&INNER.0, c"stand_in_deferred", 2, pacing)
+        // SAFETY: the stand-in's static descriptor, its `before_run` taking
+        // no handle.
+        unsafe { wrap(&INNER.0, c"stand_in_deferred", 2, pacing) }
     })
 }
 
@@ -513,7 +515,8 @@ fn least_run_sets_slack() {
             most_blocks: 4,
             before_run: None,
         };
-        wrap(&INNER.0, c"stand_in_long_deferred", 3, pacing)
+        // SAFETY: the stand-in's static descriptor.
+        unsafe { wrap(&INNER.0, c"stand_in_long_deferred", 3, pacing) }
     });
     let block = 256;
     let slack = block + 4 * WORK_BLOCK + WORK_BLOCK;
@@ -529,11 +532,11 @@ fn least_run_sets_slack() {
 }
 
 /// A process whose real-time CPU limit fits no run keeps its workers at
-/// ordinary priority; at real-time priority the kernel would kill it at the
-/// first tick.
+/// ordinary priority, a worker that inherits real time included; at real-time
+/// priority the kernel would kill it at the first tick.
 #[test]
 #[cfg_attr(miri, ignore = "starts a process")]
-fn zero_realtime_limit_stays_ordinary() {
+fn short_realtime_limit_stays_ordinary() {
     // Where the process cannot set real-time priority, workers stay ordinary
     // whatever the limit, and there is nothing to prove.
     let may = std::thread::spawn(|| {
@@ -545,52 +548,122 @@ fn zero_realtime_limit_stays_ordinary() {
         eprintln!("skipped: this account cannot set SCHED_FIFO");
         return;
     }
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::zero_realtime_limit_child", "--ignored"])
-        .env("DEFERRED_ZERO_RTTIME", "1")
-        .output()
-        .unwrap();
-    let report = String::from_utf8_lossy(&child.stdout);
-    assert!(
-        child.status.success() && report.contains("1 passed"),
-        "the child ended with {}: {report}",
-        child.status
-    );
+    for mode in ["zero", "inherit"] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::short_realtime_limit_child", "--ignored"])
+            .env("DEFERRED_SHORT_RTTIME", mode)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && report.contains("1 passed"),
+            "{mode}: the child ended with {}: {report}",
+            child.status
+        );
+    }
 }
 
 #[test]
-#[ignore = "run by zero_realtime_limit_stays_ordinary in a process of its own"]
-fn zero_realtime_limit_child() {
-    if std::env::var_os("DEFERRED_ZERO_RTTIME").is_none() {
+#[ignore = "run by short_realtime_limit_stays_ordinary in a process of its own"]
+fn short_realtime_limit_child() {
+    let Some(mode) = std::env::var_os("DEFERRED_SHORT_RTTIME") else {
         return;
-    }
-    let zero = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
+    };
+    // The instance is made on a real-time thread, whose worker inherits it,
+    // under a limit whose half is below the shortest the guard accepts.
+    let inherit = mode == "inherit";
+    let micros = if inherit { 10_000 } else { 0 };
+    let short = libc::rlimit {
+        rlim_cur: micros,
+        rlim_max: micros,
     };
     // SAFETY: a valid limit, for this process alone.
-    let set = unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &raw const zero) };
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &raw const short) };
     assert_eq!(set, 0);
     BURN_MS.store(20, Ordering::Relaxed);
-    let mut host = Host::new(1.0);
-    host.play(&vec![0.5; 4_800], 480, Pace::Drain);
-    LONGEST_RUN.store(0, Ordering::Relaxed);
-    STALL_MS.store(200, Ordering::Relaxed);
-    host.play(&vec![0.5; 5 * 480], 480, Pace::RealTime);
-    STALL_MS.store(0, Ordering::Relaxed);
-    let (rest, _) = host.play(&vec![0.5; 4_800], 480, Pace::Drain);
-    assert!(rest.iter().all(|&v| v == 0.5), "a frame was lost or late");
-    // Behind, and batching as no limit applies.
-    assert!(LONGEST_RUN.load(Ordering::Relaxed) > WORK_BLOCK);
-    for task in std::fs::read_dir("/proc/self/task").unwrap() {
-        let task = task.unwrap();
-        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap();
-        let tid: libc::pid_t = task.file_name().to_str().unwrap().parse().unwrap();
-        // SAFETY: plain value; a thread of this process.
-        let policy = unsafe { libc::sched_getscheduler(tid) } & !libc::SCHED_RESET_ON_FORK;
-        assert!(
-            comm.trim_end() != "deferred" || policy == libc::SCHED_OTHER,
-            "worker {tid} at policy {policy}"
-        );
-    }
+    let set_policy = |policy, priority| {
+        let param = libc::sched_param {
+            sched_priority: priority,
+        };
+        // SAFETY: plain values; 0 is the calling thread.
+        let set = unsafe { libc::sched_setscheduler(0, policy, &raw const param) };
+        assert_eq!(set, 0);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            if inherit {
+                set_policy(libc::SCHED_FIFO, 1);
+            }
+            let mut host = Host::new(1.0);
+            if inherit {
+                set_policy(libc::SCHED_OTHER, 0);
+            }
+            host.play(&vec![0.5; 4_800], 480, Pace::Drain);
+            LONGEST_RUN.store(0, Ordering::Relaxed);
+            STALL_MS.store(200, Ordering::Relaxed);
+            host.play(&vec![0.5; 5 * 480], 480, Pace::RealTime);
+            STALL_MS.store(0, Ordering::Relaxed);
+            let (rest, _) = host.play(&vec![0.5; 4_800], 480, Pace::Drain);
+            assert!(rest.iter().all(|&v| v == 0.5), "a frame was lost or late");
+            // Behind, and batching as no limit applies.
+            assert!(LONGEST_RUN.load(Ordering::Relaxed) > WORK_BLOCK);
+            // While the instance lives; a thread that ends meanwhile is not
+            // its worker.
+            for task in std::fs::read_dir("/proc/self/task").unwrap() {
+                let task = task.unwrap();
+                let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) else {
+                    continue;
+                };
+                let tid: libc::pid_t = task.file_name().to_str().unwrap().parse().unwrap();
+                // SAFETY: plain value; a thread of this process.
+                let policy = unsafe { libc::sched_getscheduler(tid) } & !libc::SCHED_RESET_ON_FORK;
+                assert!(
+                    comm.trim_end() != "deferred" || policy == libc::SCHED_OTHER,
+                    "worker {tid} at policy {policy}"
+                );
+            }
+        });
+    });
+}
+
+/// A plugin without audio input gives the worker no frames to pace it, so no
+/// instance of it is made.
+#[test]
+fn inputless_plugin_refused() {
+    static OUTPUT_ONLY: InnerDescriptor = InnerDescriptor(Descriptor {
+        unique_id: 4,
+        label: c"output_only".as_ptr(),
+        properties: 0,
+        name: c"output only".as_ptr(),
+        maker: c"".as_ptr(),
+        copyright: c"".as_ptr(),
+        port_count: (INNER_PORTS - 1) as c_ulong,
+        // SAFETY: the stand-in's ports past its audio input.
+        port_descriptors: unsafe { KINDS.as_ptr().add(1) },
+        // SAFETY: as above.
+        port_names: unsafe { NAMES.0.as_ptr().add(1) },
+        // SAFETY: as above.
+        port_range_hints: unsafe { HINTS.as_ptr().add(1) },
+        implementation_data: std::ptr::null_mut(),
+        instantiate: Some(inner_instantiate),
+        connect_port: Some(inner_connect),
+        activate: None,
+        run: Some(inner_run),
+        run_adding: None,
+        set_run_adding_gain: None,
+        deactivate: None,
+        cleanup: Some(inner_cleanup),
+    });
+    static WRAPPED: OnceLock<Deferred> = OnceLock::new();
+    // SAFETY: a static descriptor of the stand-in's own callbacks.
+    let w = WRAPPED.get_or_init(|| unsafe {
+        wrap(
+            &OUTPUT_ONLY.0,
+            c"output_only_deferred",
+            4,
+            Pacing::PER_BLOCK,
+        )
+    });
+    // SAFETY: the descriptor `wrap` made, as a host passes it.
+    assert!(unsafe { instantiate(w.descriptor(), 48_000) }.is_null());
 }

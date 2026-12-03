@@ -58,12 +58,15 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
             let inner = unsafe { &*(&raw const DESCRIPTOR).cast::<plugin_deferred::Descriptor>() };
             DEFERRED
                 .get_or_init(|| {
-                    plugin_deferred::wrap(
-                        inner,
-                        c"deep_filter_net3_rs_mono_deferred",
-                        0x00DF_3144,
-                        plugin_deferred::Pacing::PER_BLOCK,
-                    )
+                    // SAFETY: this library's own LADSPA descriptor, static.
+                    unsafe {
+                        plugin_deferred::wrap(
+                            inner,
+                            c"deep_filter_net3_rs_mono_deferred",
+                            0x00DF_3144,
+                            plugin_deferred::Pacing::PER_BLOCK,
+                        )
+                    }
                 })
                 .descriptor()
                 .cast()

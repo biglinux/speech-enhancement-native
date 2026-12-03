@@ -181,15 +181,19 @@ impl Guard {
     /// Real-time `priority` claimed for the calling thread, unless the limit
     /// already fits no run.
     pub(crate) fn claim(&mut self, priority: u32) -> Option<Realtime> {
+        // SAFETY: no preconditions.
+        let tid = unsafe { libc::gettid() };
+        // A new thread inherits its creator's policy. Once an inherited
+        // real-time one ends, nothing can raise the thread, so nothing is left
+        // to watch, and an ordinary thread runs under no limit.
         if self.half.is_some_and(|half| half < SHORTEST_HALF) {
-            // Nothing can raise the thread, so nothing is left to watch, and
-            // an ordinary thread runs under no limit.
-            self.reread = true;
-            self.half = None;
+            if ordinary(tid) {
+                self.reread = true;
+                self.half = None;
+            }
             return None;
         }
-        // SAFETY: no preconditions.
-        Some(Realtime::request(unsafe { libc::gettid() }, priority))
+        Some(Realtime::request(tid, priority))
     }
 
     /// Whether a run is worth timing: a limit applies.
@@ -379,16 +383,28 @@ fn rtkit_realtime(tid: libc::pid_t, priority: u32) {
     // short could still be a grant it would then not undo. A hung RTKit holds
     // the requests after it, whose threads work at ordinary priority.
     const RTKIT_TIMEOUT_MS: c_int = c_int::MAX;
-    // SAFETY: a terminated name; the library stays loaded for the process.
-    let lib = unsafe {
-        libc::dlopen(
-            c"libdbus-1.so.3".as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_NOLOAD,
-        )
+    // libdbus as PipeWire's real-time module loaded it, opened once by this
+    // library's broker, as each open takes a reference: the one taken keeps
+    // it loaded for the process.
+    static LIBDBUS: OnceLock<usize> = OnceLock::new();
+    let lib = match LIBDBUS.get() {
+        Some(&lib) => std::ptr::with_exposed_provenance_mut::<c_void>(lib),
+        None => {
+            // SAFETY: a terminated name.
+            let lib = unsafe {
+                libc::dlopen(
+                    c"libdbus-1.so.3".as_ptr(),
+                    libc::RTLD_NOW | libc::RTLD_NOLOAD,
+                )
+            };
+            if lib.is_null() {
+                return;
+            }
+            // Only the broker asks, so no other thread sets it first.
+            let _ = LIBDBUS.set(lib.expose_provenance());
+            lib
+        }
     };
-    if lib.is_null() {
-        return;
-    }
     let symbol = |name: &CStr| {
         // SAFETY: as above.
         let found = unsafe { libc::dlsym(lib, name.as_ptr()) };
