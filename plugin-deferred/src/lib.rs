@@ -542,6 +542,12 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
         unsafe { instance.block(start, len) };
         start += len;
     }
+    // The whole run's size, once all of it is queued, so a worker that sees
+    // a new size sees its frames too.
+    let s = &*instance.shared;
+    if n != s.host_block.load(Ordering::Relaxed) {
+        s.host_block.store(n, Ordering::Release);
+    }
 }
 
 impl Instance {
@@ -563,9 +569,6 @@ impl Instance {
         } else if slack > self.slack {
             self.lead_in += slack - self.slack;
             self.slack = slack;
-        }
-        if n != s.host_block.load(Ordering::Relaxed) {
-            s.host_block.store(n, Ordering::Relaxed);
         }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];
@@ -779,7 +782,6 @@ fn work(s: &Shared, mut worker: Worker) {
             w.least,
             WORK_BLOCK,
         );
-        let overdue = waiting.saturating_sub(w.least + s.host_block.load(Ordering::Relaxed));
         // A batch runs longer than a block: it starts after a rest, so its run
         // alone is all the computing between two.
         if (n > w.least && !rested) || busy_since.elapsed() > guard.rest_every() {
@@ -787,6 +789,12 @@ fn work(s: &Shared, mut worker: Worker) {
             busy_since = Instant::now();
         }
         rested = false;
+        // Read after the rest, which a host block may have arrived in. The
+        // block size first: a new one never comes without its frames, and an
+        // old one is off by the change in size, for this run alone.
+        let host_block = s.host_block.load(Ordering::Acquire);
+        let queued = s.inbox.len() / channels_in;
+        let overdue = queued.saturating_sub(w.least + host_block);
         let frames_in = &mut frames_in[..n * channels_in];
         let frames_out = &mut frames_out[..n * channels_out];
         s.inbox.peek(frames_in);
