@@ -151,8 +151,10 @@ impl Streamer {
             0
         };
         // The overlap-add still takes the resting hop's window, so the hops
-        // around it are scaled as before.
-        let ft = if self.resting() {
+        // around it are scaled as before. A fault in the adaptive filter or
+        // the level runs the network, so the output check below sees it.
+        let sound = self.pow.is_finite() && yh.iter().all(|v| v.is_finite());
+        let ft = if self.resting() && sound {
             [0.0; 512]
         } else {
             self.enhance_frame(m, gain)
@@ -675,15 +677,22 @@ mod tests {
                 .map(|(m_, r)| s.process_hop(&m, m_, r))
                 .collect()
         };
-        let mut faulted = Streamer::new(&m).unwrap();
-        hops(&mut faulted);
         let poison = [f32::NAN; Streamer::HOP];
-        assert_eq!(
-            faulted.process_hop(&m, &poison, &poison),
-            [0.0; Streamer::HOP]
-        );
-        let after = hops(&mut faulted);
-        assert_eq!(after, hops(&mut Streamer::new(&m).unwrap()));
+        let quiet = [0.0; Streamer::HOP];
+        // Poisoned while running, and while resting on silence.
+        for rest in [0, SILENCE_SKIP_AFTER + 1] {
+            let mut faulted = Streamer::new(&m).unwrap();
+            hops(&mut faulted);
+            for _ in 0..rest {
+                faulted.process_hop(&m, &quiet, &quiet);
+            }
+            assert_eq!(
+                faulted.process_hop(&m, &poison, &poison),
+                [0.0; Streamer::HOP]
+            );
+            let after = hops(&mut faulted);
+            assert_eq!(after, hops(&mut Streamer::new(&m).unwrap()), "rest {rest}");
+        }
     }
 
     fn schema_of(w: &Gguf) -> String {
