@@ -63,11 +63,14 @@ fn warm_daf_process_never_allocates() {
 fn warm_process_hop_never_allocates() {
     let m = test_model::model();
     let mut s = Streamer::new(&m).unwrap();
-    let (mic, reference) = fixed_io(HOP * 270);
+    let (mic, reference) = fixed_io(HOP * 550);
     let mut hops = mic.as_chunks().0.iter().zip(reference.as_chunks().0);
-    for (mic, reference) in hops.by_ref().take(120) {
+    // 400 hops lock the echo's delay, so the measured ones run the residual
+    // suppressor's whole path.
+    for (mic, reference) in hops.by_ref().take(400) {
         s.process_hop(&m, mic, reference);
     }
+    assert!(s.echo_delay().is_some(), "the delay did not lock");
     let calls = heap_calls(|| {
         for (mic, reference) in hops {
             s.process_hop(&m, mic, reference);
@@ -82,20 +85,21 @@ fn warm_process_hop_never_allocates() {
 fn other_thread_first_hops_never_allocate() {
     let m = test_model::model();
     let mut s = Streamer::new(&m).unwrap();
-    let (mic, reference) = fixed_io(HOP * 170);
+    let (mic, reference) = fixed_io(HOP * 450);
     for (mic, reference) in mic
         .as_chunks()
         .0
         .iter()
         .zip(reference.as_chunks().0)
-        .take(120)
+        .take(400)
     {
         s.process_hop(&m, mic, reference);
     }
+    assert!(s.echo_delay().is_some(), "the delay did not lock");
     let calls = std::thread::spawn(move || {
         let hops = mic.as_chunks().0.iter().zip(reference.as_chunks().0);
         heap_calls(|| {
-            for (mic, reference) in hops.skip(120) {
+            for (mic, reference) in hops.skip(400) {
                 s.process_hop(&m, mic, reference);
             }
         })

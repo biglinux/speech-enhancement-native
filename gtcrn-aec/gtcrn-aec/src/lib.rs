@@ -14,6 +14,7 @@ pub mod gguf;
 pub mod hbaec;
 pub mod model;
 pub mod stft;
+mod suppressor;
 #[cfg(test)]
 mod test_model;
 
@@ -68,6 +69,9 @@ pub struct Streamer {
     core: model::StreamCore,
     buf_e: [f32; 512],
     buf_y: [f32; 512],
+    /// The far end's last 512 samples, whose power the suppressor keeps.
+    buf_x: [f32; 512],
+    suppressor: suppressor::Suppressor,
     acc: [f32; 512],
     wenv: [f32; 512],
     pow: f32,
@@ -76,12 +80,38 @@ pub struct Streamer {
     win2: [f32; 512],
     /// Consecutive silent microphone hops ([`ops::is_silent`]).
     silent_hops: u32,
+    /// Frames left whose window holds a clipped microphone sample
+    /// ([`Streamer::mark_clipped`]).
+    clipped_hops: u32,
 }
 
 /// Silent microphone hops (2 s) after which the network rests and the output
 /// is silence: a muted microphone has no voice to keep, whatever the far end
 /// plays.
 const SILENCE_SKIP_AFTER: u32 = 125;
+
+/// Where `samples` clip: each sample that follows one at the same rail of
+/// full scale (0.999 or more, which a float capture of a clipped integer
+/// converter reaches), `previous` being the sample before the first. A
+/// converter driven past its range holds its limit, where a loud but whole
+/// waveform only touches it.
+pub fn clips(previous: f32, samples: &[f32]) -> impl Iterator<Item = usize> + '_ {
+    let rail = |v: f32| {
+        if v >= 0.999 {
+            1
+        } else if v <= -0.999 {
+            -1
+        } else {
+            0
+        }
+    };
+    std::iter::once(previous)
+        .chain(samples.iter().copied())
+        .zip(samples)
+        .enumerate()
+        .filter(move |&(_, (before, &now))| rail(now) != 0 && rail(now) == rail(before))
+        .map(|(at, _)| at)
+}
 
 impl Streamer {
     pub const HOP: usize = 256;
@@ -94,6 +124,8 @@ impl Streamer {
             core: model::StreamCore::prepared(&m.net),
             buf_e: [0.0; 512],
             buf_y: [0.0; 512],
+            buf_x: [0.0; 512],
+            suppressor: suppressor::Suppressor::new(),
             acc: [0.0; 512],
             wenv: [0.0; 512],
             pow: 0.0,
@@ -103,6 +135,7 @@ impl Streamer {
                 .try_into()
                 .map_err(|_| "stft.win2 is not 512 samples")?,
             silent_hops: 0,
+            clipped_hops: 0,
         })
     }
 
@@ -112,11 +145,14 @@ impl Streamer {
         self.core.reset();
         self.buf_e.fill(0.0);
         self.buf_y.fill(0.0);
+        self.buf_x.fill(0.0);
+        self.suppressor.reset();
         self.acc.fill(0.0);
         self.wenv.fill(0.0);
         self.pow = 0.0;
         self.pow_init = false;
         self.silent_hops = 0;
+        self.clipped_hops = 0;
     }
 
     /// Process one hop of mic + far-end reference. A non-finite intermediate
@@ -146,6 +182,11 @@ impl Streamer {
         self.buf_y.copy_within(H.., 0);
         self.buf_e[H..].copy_from_slice(&e);
         self.buf_y[H..].copy_from_slice(&yh);
+        self.buf_x.copy_within(H.., 0);
+        self.buf_x[H..].copy_from_slice(reference);
+        let (mut re_x, mut im_x) = ([0.0f32; 257], [0.0f32; 257]);
+        self.fft.analyze(&self.buf_x, &mut re_x, &mut im_x);
+        self.suppressor.push_reference(&re_x, &im_x);
         self.silent_hops = if ops::is_silent(mic) {
             self.silent_hops.saturating_add(1)
         } else {
@@ -160,6 +201,7 @@ impl Streamer {
         } else {
             self.enhance_frame(m, gain)
         };
+        self.clipped_hops = self.clipped_hops.saturating_sub(1);
         for ((acc, wenv), (&v, &w2)) in self
             .acc
             .iter_mut()
@@ -188,6 +230,13 @@ impl Streamer {
             return [0.0; H];
         }
         out
+    }
+
+    /// The microphone clipped within the next hop given to
+    /// [`Streamer::process_hop`] (see [`clips`]): that hop's frame and the
+    /// next, whose window still holds it, take the clip for echo.
+    pub fn mark_clipped(&mut self) {
+        self.clipped_hops = 2;
     }
 
     /// Where the echo's direct path arrives now, in 16 kHz samples after the
@@ -231,6 +280,13 @@ impl Streamer {
             ore[f] = osp[f * 2];
             oim[f] = osp[f * 2 + 1];
         }
+        self.suppressor.apply(
+            &mut ore,
+            &mut oim,
+            gain,
+            self.daf.echo_delay(),
+            self.clipped_hops > 0,
+        );
         let mut ft = [0.0f32; 512];
         self.fft.synthesize(&ore, &oim, &mut ft);
         let inv = 1.0 / gain;
@@ -253,7 +309,12 @@ pub fn run_aec_stream(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f
         .iter()
         .zip(reference[..n].as_chunks().0)
         .zip(out.as_chunks_mut().0);
+    let mut previous = 0.0;
     for ((mic, reference), out) in hops {
+        if clips(previous, mic).next().is_some() {
+            s.mark_clipped();
+        }
+        previous = mic[Streamer::HOP - 1];
         *out = s.process_hop(m, mic, reference);
     }
     Ok(out)
@@ -1089,36 +1150,83 @@ mod tests {
         assert!(erle > 25.0, "150-180 s: ERLE {erle:.1} dB");
     }
 
-    #[test]
-    fn probe_bursts() {
-        let m = test_model::model();
-        let n = 16000 * 180;
-        for (on, period, ppm, hiss_level) in [
-            (2400, 48000, -45.0, 0.0),
-            (2400, 48000, -45.0, 1e-4),
-            (3200, 16000, 45.0, 1e-4),
-            (6400, 32000, 45.0, 1e-4),
-            (2400, 48000, -45.0, 8e-4),
-        ] {
-            let reference: Vec<f32> = talker(n, 0xb3b3)
-                .iter()
-                .enumerate()
-                .map(|(i, v)| if i % period < on { 3.0 * v } else { 0.0 })
-                .collect();
-            let room = noise(n, 0xb4b4);
-            let mic: Vec<f32> = drifting_echo(&reference, |i| 4800.0 + ppm * 1e-6 * i as f64)
-                .iter()
-                .zip(&room)
-                .map(|(e, h)| e + hiss_level * h)
-                .collect();
-            let out = run_aec_stream(&m, &mic, &reference).unwrap();
-            eprintln!(
-                "PROBE {on}/{period} {ppm} {hiss_level}: {:.1} {:.1} {:.1}",
-                erle_over(&mic, &out, 20..60),
-                erle_over(&mic, &out, 60..120),
-                erle_over(&mic, &out, 120..180)
-            );
+    /// Noise in bursts of 100-400 ms with gaps of 50-300 ms, each burst at
+    /// its own level, as syllables come: unlike [`talker`], two seeds share
+    /// no rhythm, so one voice's envelope says nothing of another's.
+    fn speaker(n: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed ^ 0x9e37_79b9;
+        let mut uniform = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 9) as f32 / 8_388_608.0
+        };
+        let carrier = noise(n, seed);
+        let mut out = vec![0.0f32; n];
+        let mut i = 0;
+        while i < n {
+            let on = 1600 + (uniform() * 4800.0) as usize;
+            let level = 0.03 + 0.12 * uniform();
+            for (o, &c) in out[i..(i + on).min(n)].iter_mut().zip(&carrier[i..]) {
+                *o = level * c;
+            }
+            i += on + 800 + (uniform() * 4000.0) as usize;
         }
+        out
+    }
+
+    /// Bluetooth playout that moves the echo half a millisecond either way
+    /// once a second, as measured on headphones over AAC and SBC-XQ: too fast
+    /// for the linear filter, which cancels a few dB of it, while the
+    /// suppressor takes the far end alone, which is most of it, down by power.
+    #[test]
+    fn echo_with_moving_playout_is_suppressed() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = speaker(n, 0x5d5d).iter().map(|v| 3.0 * v).collect();
+        let mic = drifting_echo(&reference, |i| {
+            4800.0 + 8.0 * (std::f64::consts::TAU * i as f64 / 16000.0).sin()
+        });
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        // `erle_over` scores the second half of the span: 40-60 s.
+        let erle = erle_over(&mic, &out, 20..60);
+        assert!(erle > 30.0, "40-60 s: ERLE {erle:.1} dB");
+    }
+
+    /// Laptop speakers by the microphone drive it past full scale: the echo
+    /// clips, and its power stops following the reference's, so frames
+    /// where the microphone clips while the far end plays are taken for echo
+    /// alone.
+    #[test]
+    fn clipped_echo_is_suppressed() {
+        let m = test_model::model();
+        let n = 16000 * 40;
+        let reference: Vec<f32> = speaker(n, 0x8a8a).iter().map(|v| 3.0 * v).collect();
+        let mic: Vec<f32> = drifting_echo(&reference, |_| 4800.0)
+            .iter()
+            .map(|v| (40.0 * v).clamp(-1.0, 1.0))
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        // `erle_over` scores the second half of the span: 20-40 s.
+        let erle = erle_over(&mic, &out, 0..40);
+        assert!(erle > 30.0, "20-40 s: ERLE {erle:.1} dB");
+    }
+
+    /// Clipping is a converter held at one limit, two samples in a row; a
+    /// loud whole waveform that touches 0.96, a lone full-scale sample or a
+    /// swing from one rail to the other is not.
+    #[test]
+    fn clips_finds_held_full_scale() {
+        let sine: Vec<f32> = (0..480)
+            .map(|i| 0.96 * (std::f32::consts::TAU * i as f32 / 48.0).sin())
+            .collect();
+        assert_eq!(clips(0.0, &sine).count(), 0);
+        assert_eq!(clips(0.0, &[0.2, 1.0, 0.3, -1.0, 0.1]).count(), 0);
+        assert_eq!(clips(0.0, &[0.9995, -0.9995, 1.0, -1.0]).count(), 0);
+        assert_eq!(
+            clips(0.0, &[0.2, 1.0, 1.0, 0.4, -0.9995, -1.0]).collect::<Vec<_>>(),
+            [2, 5]
+        );
+        // The pair across a buffer's start counts.
+        assert_eq!(clips(1.0, &[1.0, 0.2]).collect::<Vec<_>>(), [0]);
     }
 
     /// After 2 s of a muted microphone the network rests and the output is

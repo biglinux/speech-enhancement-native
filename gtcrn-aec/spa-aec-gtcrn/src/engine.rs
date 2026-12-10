@@ -62,6 +62,12 @@ pub(crate) struct Engine {
     hb_delay: Option<f64>,
     delay_read: FractionalDelay,
     hops: usize, // neural hops processed
+    /// Per neural hop not processed yet (by its index modulo the length):
+    /// whether the microphone clipped within it.
+    clipped: [bool; 8],
+    /// The last microphone sample of the previous call, for a clip that
+    /// spans two.
+    last_sample: f32,
     previous_mic_energy: f64,
     hb_blk: Vec<f32>, // reused per-block output
 }
@@ -118,6 +124,8 @@ impl Engine {
             hb_delay: None,
             delay_read: FractionalDelay::new(),
             hops: 0,
+            clipped: [false; 8],
+            last_sample: 0.0,
             previous_mic_energy: 0.0,
             hb_blk: vec![0.0; HB_BLOCK],
         })
@@ -155,6 +163,8 @@ impl Engine {
             hb_delay,
             delay_read: _,
             hops,
+            clipped,
+            last_sample,
             previous_mic_energy,
             hb_blk,
         } = self;
@@ -177,6 +187,8 @@ impl Engine {
         *hb_delay = None;
         hb_blk.fill(0.0);
         (*in_count, *out_count, *hb_t, *hops) = (0, 0, 0, 0);
+        *clipped = [false; 8];
+        *last_sample = 0.0;
         *hb_gain = 1.0;
         *hop_gain = [1.0; 4];
         *previous_mic_energy = 0.0;
@@ -285,6 +297,17 @@ impl Engine {
 
     fn cancel(&mut self, rec: &[f32], play: &[f32], out: &mut [f32]) {
         assert!(rec.len() <= MAX_CHUNK && play.len() == rec.len() && out.len() == rec.len());
+        // A 48 kHz sample reaches the 16 kHz hops `LPF_DELAY` later; hops not
+        // processed yet are at most two chunks ahead, within the ring.
+        for at in gtcrn_aec::clips(self.last_sample, rec) {
+            let hop = (self.in_count + at + ops::resample::LPF_DELAY) / (3 * Streamer::HOP);
+            if hop >= self.hops && hop < self.hops + self.clipped.len() {
+                self.clipped[hop % self.clipped.len()] = true;
+            }
+        }
+        if let Some(&last) = rec.last() {
+            self.last_sample = last;
+        }
         for (&m, &r) in rec.iter().zip(play.iter()) {
             self.mic_hist[self.in_count % MIC_RING] = m;
             self.ref_hist[self.in_count % MIC_RING] = r;
@@ -299,6 +322,10 @@ impl Engine {
             self.fifo_mic[consumed..].first_chunk(),
             self.fifo_ref[consumed..].first_chunk(),
         ) {
+            let slot = self.hops % self.clipped.len();
+            if std::mem::take(&mut self.clipped[slot]) {
+                self.streamer.mark_clipped();
+            }
             let mut o16 = self.streamer.process_hop(&self.model, m, r);
             // Suppression ratio of this hop, which drives the high-band duck. The
             // output frame need not describe the same instant as the input.
@@ -465,6 +492,42 @@ mod split_band_tests {
                 .iter()
                 .zip(&expected)
                 .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(error < 1e-6, "quantum {quantum}: max sample error {error}");
+        }
+    }
+
+    /// The same with an echo that clips the microphone once the delay locks:
+    /// a clip straddling two host blocks is found as in one.
+    #[test]
+    fn host_block_size_leaves_clipped_echo_unchanged() {
+        let n: usize = 6 * 48_000;
+        let reference: Vec<f32> = (0..n)
+            .map(|i| 0.3 * (i as f32 * 0.021).sin() * (i as f32 * 0.00031).sin())
+            .collect();
+        let mic: Vec<f32> = (0..n)
+            .map(|i: usize| {
+                (12.0 * i.checked_sub(4800).map_or(0.0, |j| reference[j])).clamp(-1.0_f32, 1.0)
+            })
+            .collect();
+        let render = |mut engine: Engine, quantum: usize| {
+            let mut out = vec![0.0; n];
+            for ((rec, play), out) in mic
+                .chunks(quantum)
+                .zip(reference.chunks(quantum))
+                .zip(out.chunks_mut(quantum))
+            {
+                engine.run(rec, play, out);
+            }
+            out
+        };
+        let expected: Vec<f32> = render(test_engine(), 768);
+        for quantum in [1, 480, 767] {
+            let actual: Vec<f32> = render(test_engine(), quantum);
+            let error = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b): (&f32, &f32)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(error < 1e-6, "quantum {quantum}: max sample error {error}");
         }

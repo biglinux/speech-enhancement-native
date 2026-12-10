@@ -98,6 +98,36 @@ near-end quality matters.
   ones take the path back. Measured offline on speech with 45 ppm of drift, an
   echo that comes 150 ms earlier is cancelled by 30 dB from 5 to 15 s after
   the jump, and by 43 dB after that.
+- Residual echo suppression (`src/suppressor.rs`): Bluetooth headphones
+  and speakers move their playout by about a millisecond several times a
+  second, and a speaker close to the microphone clips it or plays distorted;
+  either leaves the linear filter, and the network it feeds, a few dB to
+  cancel. The network's output spectrum then goes through a suppressor that
+  works from power alone: per band (about a fifth of an octave), the echo
+  left is the reference's power around the echo's delay, with a 15 dB per
+  100 ms tail, times a coupling gain, the 85th percentile of the residual's
+  ratio to it. The coupling rises only while the residual's level follows
+  the far end's at the echo's delay over about 4 s, by a correlation 0.25
+  higher than 480 ms further back, so a near end talking over a far end the
+  microphone does not hear teaches it nothing and passes untouched; a
+  residual 10 dB under the echo expected lowers it anyway, so a speaker
+  turned down stops being suppressed. The correlation decides only after
+  2 s of frames and starts over when the echo's delay moves by more than a
+  hop. A frame where bands 11 dB over the echo expected carry 30% of the
+  power holds the near end, for 240 ms from that frame, and gets a Wiener
+  gain that subtracts half the estimate; any other frame subtracts one and
+  a half times it, which takes a band up to 2 dB over the echo expected to
+  -30 dB and leaves a near end as quiet as the echo in the bands where it
+  stands out.
+  A frame whose window holds two samples in a row at full scale at 48 kHz
+  while the far end plays is echo alone whatever the detector says, as in
+  WebRTC AEC3: speakers that clip the microphone compress the echo against
+  the reference, and a near end under that echo is lost already. Replayed
+  from headphones at full volume by the laptop's microphone, through this
+  plugin and the noise filter, the far end alone comes out 30-60 dB lower at
+  its loudest 1% (-59 to -87 dBFS against -28.5), a near end in double talk
+  keeps its SDR (15.1-15.5 dB against 15.1-15.8), and one as quiet as the
+  echo goes from -6 to +5 dB SDR.
 - Muted microphone: a 128-sample block below about -70 dBFS passes through
   the DAF unfiltered, and the Kalman filter and its controllers keep their
   state, so the echo path learned before a mute still cancels the first
