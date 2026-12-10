@@ -220,11 +220,12 @@ impl HbAec {
             return;
         }
         // Adapt from the true prediction error even when that prediction is
-        // rejected for playback. A stale echo path must not create sound from
-        // a silent microphone or amplify a quieter microphone after a gain change.
+        // rejected for playback. A stale echo path (a gain change, or a path
+        // that moved while double talk froze the weights) must not add sound
+        // to the microphone.
         self.ebuf[b..].copy_from_slice(out);
         let energy = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
-        if energy(out) > 4.0 * energy(mic) {
+        if energy(out) > energy(mic) {
             out.copy_from_slice(mic);
         }
         let Some(mean_pw) = self.track_render_power() else {

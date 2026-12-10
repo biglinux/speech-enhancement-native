@@ -1,4 +1,8 @@
-//! GCC-PHAT coarse delay estimate between the microphone and the reference.
+//! GCC-PHAT coarse delay estimate between the microphone and the reference,
+//! observed every `G_HOP` for as long as the stream runs: the phase-normalized
+//! cross spectrum forgets old windows (`FORGET`), so a path that changes (a
+//! Bluetooth stack resyncing, another output device) shows within seconds,
+//! and the normalization makes the estimate deaf to the echo's level.
 //!
 //! One observation costs three 32768-point real FFTs, too much for a single
 //! audio callback. To spread it, an observation is a job of `STEPS` steps of
@@ -8,13 +12,16 @@
 
 use std::ops::Range;
 
-use super::{G_CONF_THR, G_MAXLAG, G_NFFT, G_WIN, LOCK_AFTER, M};
+use super::{G_CONF_THR, G_MAXLAG, G_NFFT, G_WIN, LOCK_AFTER, M, REST};
 use crate::fft::{
     bit_reverse_part, butterflies, fill_twiddles, irfft_split, irfft_unpack, rfft_combine,
     rfft_pack, scale_inverse,
 };
 
 const G_GATE_DB: f32 = 26.0;
+/// Share of the accumulated cross spectrum kept at each observation: about
+/// five windows (2.5 s) of memory.
+const FORGET: f32 = 0.8;
 /// Butterfly stages of the packed `G_NFFT / 2`-point complex FFT.
 const STAGES: usize = (G_NFFT / 2).trailing_zeros() as usize;
 /// Linear passes run in this many steps.
@@ -46,12 +53,17 @@ fn part(n: usize, p: usize) -> Range<usize> {
 #[derive(Clone, Copy, Default)]
 pub(super) struct DelayEstimate {
     pub shift: i64,
+    /// The correlation peak's lag, where the echo's direct path arrives.
+    pub lag: i64,
+    /// The lag refined between lags by a parabola through its neighbours.
+    pub lag_fine: f64,
     pub confidence: f32,
     pub locked: bool,
 }
 
-/// Accumulates the phase-normalized cross spectrum over successive windows and
-/// picks the correlation peak. All buffers are sized at construction.
+/// Accumulates the phase-normalized cross spectrum over successive windows,
+/// forgetting old ones, and picks the correlation peak. All buffers are sized
+/// at construction.
 pub(super) struct GccEstimator {
     gcc_sr: Vec<f32>,
     gcc_si: Vec<f32>,
@@ -121,39 +133,48 @@ impl GccEstimator {
         self.next_step.is_some()
     }
 
-    /// Begin an observation of one `G_WIN` window of `mic`/`reference`. `seen`
-    /// is the stream position at which its result takes effect; the estimate
-    /// locks once that reaches `LOCK_AFTER`. Returns false, changing nothing
-    /// but the level tracker, when the reference is too quiet to be evidence.
-    pub fn start(&mut self, mic: &[f32], reference: &[f32], seen: i64) -> bool {
+    /// Begin an observation of one `G_WIN` window of `mic`/`reference`, each
+    /// given as its two parts around a ring's write position (oldest first).
+    /// `seen` is the stream position at which its result takes effect; the
+    /// estimate locks once that reaches `LOCK_AFTER`. Returns false, changing
+    /// nothing but the level tracker, when the reference is too quiet to be
+    /// evidence.
+    pub fn start(&mut self, mic: [&[f32]; 2], reference: [&[f32]; 2], seen: i64) -> bool {
         debug_assert!(!self.busy());
-        if self.estimate.locked {
-            return false;
-        }
         let w = G_WIN;
-        let mut rms = 0.0f32;
-        for i in 0..w {
-            rms += reference[i] * reference[i];
-        }
-        rms = (rms / w as f32).sqrt();
+        debug_assert!(
+            mic[0].len() + mic[1].len() == w && reference[0].len() + reference[1].len() == w
+        );
+        let rms = (reference
+            .iter()
+            .flat_map(|part| part.iter())
+            .map(|v| v * v)
+            .sum::<f32>()
+            / w as f32)
+            .sqrt();
         // A decaying peak lets the gate recover after a loud transient. The
         // time constant is per observation (~0.5 s), not per sample.
         self.gcc_maxrms = (0.98 * self.gcc_maxrms).max(rms);
         if !(rms > 1e-9 && rms > self.gcc_maxrms * 10f32.powf(-G_GATE_DB / 20.0)) {
             return false;
         }
-        // The window fills the first half of the zero-padded transform.
+        // A muted microphone holds no echo: its window would only fade the
+        // evidence the cross spectrum holds.
+        if mic.iter().all(|part| ops::is_silent(part)) {
+            return false;
+        }
+        // The window fills the first half of the zero-padded transform; the
+        // transform's input pairs straddle the ring's wrap only at an odd
+        // split, which `G_WIN` and the block size never make.
         let packed = w / 2;
-        rfft_pack(
-            &reference[..w],
-            &mut self.ref_re[..packed],
-            &mut self.ref_im[..packed],
-        );
-        rfft_pack(
-            &mic[..w],
-            &mut self.mic_re[..packed],
-            &mut self.mic_im[..packed],
-        );
+        for (signal, (re, im)) in [
+            (reference, (&mut self.ref_re, &mut self.ref_im)),
+            (mic, (&mut self.mic_re, &mut self.mic_im)),
+        ] {
+            let split = signal[0].len() / 2;
+            rfft_pack(signal[0], &mut re[..split], &mut im[..split]);
+            rfft_pack(signal[1], &mut re[split..packed], &mut im[split..packed]);
+        }
         self.ref_re[packed..].fill(0.0);
         self.ref_im[packed..].fill(0.0);
         self.mic_re[packed..].fill(0.0);
@@ -205,8 +226,8 @@ impl GccEstimator {
                     let sr = self.dr[k] * self.xr[k] + self.di[k] * self.xi[k];
                     let si = self.di[k] * self.xr[k] - self.dr[k] * self.xi[k];
                     let mag = (sr * sr + si * si).sqrt() + 1e-9;
-                    self.gcc_sr[k] += sr / mag;
-                    self.gcc_si[k] += si / mag;
+                    self.gcc_sr[k] = FORGET * self.gcc_sr[k] + sr / mag;
+                    self.gcc_si[k] = FORGET * self.gcc_si[k] + si / mag;
                 }
             }
             s if s < INV_REV => {
@@ -231,10 +252,20 @@ impl GccEstimator {
         }
         let conf = peak / (asum / G_MAXLAG as f32 + 1e-12);
         self.estimate.confidence = conf;
-        // Round down to whole blocks, one block short of the peak, so the
-        // filter keeps a causal margin.
+        self.estimate.lag = best as i64;
+        self.estimate.lag_fine = best as f64;
+        if (1..G_MAXLAG - 1).contains(&best) {
+            let (a, b, c) = (self.corr[best - 1], peak, self.corr[best + 1]);
+            let curve = a - 2.0 * b + c;
+            if curve < 0.0 {
+                self.estimate.lag_fine += f64::from(0.5 * (a - c) / curve);
+            }
+        }
+        // Round down to whole blocks, REST (or half the lag) short of the
+        // peak.
         self.estimate.shift = if conf > G_CONF_THR {
-            ((best as i64 - M as i64).max(0) / M as i64) * M as i64
+            let margin = REST.min(best as i64 / 2);
+            ((best as i64 - margin).max(0) / M as i64) * M as i64
         } else {
             0
         };
@@ -252,16 +283,16 @@ mod tests {
     #[test]
     fn a_stepped_observation_finds_the_delay() {
         let mut seed = 3u32;
-        let reference: Vec<f32> = (0..G_WIN + 1000)
+        let reference: Vec<f32> = (0..G_WIN + 5000)
             .map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 (seed >> 9) as f32 / 8_388_608.0 - 1.0
             })
             .collect();
         let mic = &reference[..G_WIN];
-        let reference = &reference[1000..];
+        let reference = &reference[5000..];
         let mut gcc = GccEstimator::new();
-        assert!(gcc.start(mic, reference, LOCK_AFTER));
+        assert!(gcc.start([mic, &[]], [&reference[..G_WIN], &[]], LOCK_AFTER));
         let steps = std::iter::repeat_with(|| gcc.advance(1))
             .position(|e| e.is_some())
             .unwrap();
@@ -269,8 +300,8 @@ mod tests {
         assert!(!gcc.busy());
         assert!(gcc.estimate.locked);
         assert_eq!(
-            gcc.estimate.shift, 768,
-            "1000 samples, one block short, whole blocks"
+            gcc.estimate.shift, 4480,
+            "5000 samples, 512 short, whole blocks"
         );
     }
 }

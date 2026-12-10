@@ -1,6 +1,7 @@
 //! The split-band canceller: the band up to 8 kHz through the neural model at
 //! 16 kHz, the band above through a linear adaptive filter, recombined at 48 kHz.
 
+use gtcrn_aec::fractional::{FractionalDelay, LOOKAHEAD};
 use gtcrn_aec::{Model, Streamer, hbaec::HbAec};
 use ops::resample::{Down3, Up3};
 
@@ -10,6 +11,20 @@ pub(crate) const MAX_CHUNK: usize = 768; // one 16 kHz neural hop at 48 kHz
 // up-sampling filters. 2 * 768 + 2 * 96 = 1728 samples, 36 ms.
 const AEC_LATENCY_48K: usize = 2 * MAX_CHUNK + 2 * ops::resample::LPF_DELAY;
 const MIC_RING: usize = 8192; // > 2·latency + LPF span + one bounded chunk
+/// The high band of the reference, kept for the longest alignment: the
+/// DAF's 1 s span at 48 kHz, plus the low-pass span and a bounded chunk.
+const REF_RING: usize = 65536;
+/// The high band's reference is read this far ahead of where the echo's
+/// direct path arrives (50 ms, in 16 kHz samples), so its filter's 341 ms
+/// start before the echo, reflections arriving a little earlier included,
+/// instead of at zero delay.
+const HB_MARGIN_16K: f64 = 800.0;
+/// The longest delay the high band's reference is read at, within its ring.
+const MAX_HB_DELAY: f64 = (REF_RING - 4 * MAX_CHUNK) as f64;
+/// A move of the high band's read between two blocks past one 16 kHz sample
+/// (in 48 kHz samples) is the DAF moving its alignment: drift moves it far
+/// less.
+const HB_READ_JUMP: f64 = 3.0;
 
 /// High-band filter block size and partition count (48 kHz): 64 partitions of
 /// 256 samples ≈ 341 ms of echo-tail coverage.
@@ -24,7 +39,7 @@ pub(crate) struct Engine {
     up_out: Up3,
     fifo_mic: Vec<f32>, // 16 kHz, awaiting a full hop
     fifo_ref: Vec<f32>,
-    fifo_out: Vec<f32>,     // 48 kHz, awaiting emit
+    fifo_out: Vec<f32>,      // 48 kHz, awaiting emit
     lpf_reversed: Vec<f32>, // 7.6 kHz low-pass prototype, last tap first (complement gives the hi band)
     mic_hist: Box<[f32]>,   // raw 48 kHz mic ring, indexed by absolute sample count
     in_count: usize,        // total mic samples pushed
@@ -34,13 +49,19 @@ pub(crate) struct Engine {
     gain_scratch: Vec<f32>, // reused per-emit gain buffer
     hb_gain: f32,           // smoothed high-band gain
     ref_hist: Box<[f32]>,   // raw 48 kHz reference ring
+    hb_ref_hist: Box<[f32]>, // high band of the reference, indexed by absolute sample count
     hb: HbAec,              // high-band linear echo canceller
     hb_mic: Vec<f32>,       // accumulating high-band mic block (HB_BLOCK)
     hb_ref: Vec<f32>,       // accumulating high-band reference block
     hbout: Box<[f32]>,      // echo-cancelled high band, indexed by absolute sample count
     hb_t: usize,            // next absolute sample fed into the high-band filter
     hop_gain: [f32; 4],     // low-band output/input amplitude ratio of recent hops
-    hops: usize,            // neural hops processed
+    // The high band's reference delay (48 kHz) after recent hops.
+    hop_delay: [Option<f64>; 4],
+    // Where the high band's reference was last read; None: the direct read.
+    hb_delay: Option<f64>,
+    delay_read: FractionalDelay,
+    hops: usize, // neural hops processed
     previous_mic_energy: f64,
     hb_blk: Vec<f32>, // reused per-block output
 }
@@ -86,12 +107,16 @@ impl Engine {
             gain_scratch: Vec::with_capacity(MAX_CHUNK),
             hb_gain: 1.0,
             ref_hist: vec![0.0; MIC_RING].into_boxed_slice(),
+            hb_ref_hist: vec![0.0; REF_RING].into_boxed_slice(),
             hb: HbAec::new(HB_BLOCK, HB_PARTS),
             hb_mic: Vec::with_capacity(HB_BLOCK),
             hb_ref: Vec::with_capacity(HB_BLOCK),
             hbout: vec![0.0; MIC_RING].into_boxed_slice(),
             hb_t: 0,
             hop_gain: [1.0; 4],
+            hop_delay: [None; 4],
+            hb_delay: None,
+            delay_read: FractionalDelay::new(),
             hops: 0,
             previous_mic_energy: 0.0,
             hb_blk: vec![0.0; HB_BLOCK],
@@ -119,12 +144,16 @@ impl Engine {
             gain_scratch,
             hb_gain,
             ref_hist,
+            hb_ref_hist,
             hb,
             hb_mic,
             hb_ref,
             hbout,
             hb_t,
             hop_gain,
+            hop_delay,
+            hb_delay,
+            delay_read: _,
             hops,
             previous_mic_energy,
             hb_blk,
@@ -141,9 +170,11 @@ impl Engine {
         fifo_out.resize(MAX_CHUNK, 0.0);
         fifo_gain.clear();
         fifo_gain.resize(MAX_CHUNK, 1.0);
-        for ring in [mic_hist, ref_hist, hbout] {
+        for ring in [mic_hist, ref_hist, hb_ref_hist, hbout] {
             ring.fill(0.0);
         }
+        *hop_delay = [None; 4];
+        *hb_delay = None;
         hb_blk.fill(0.0);
         (*in_count, *out_count, *hb_t, *hops) = (0, 0, 0, 0);
         *hb_gain = 1.0;
@@ -176,30 +207,59 @@ impl Engine {
     /// complete, filling `hbout`. The filter adapts only while the low band is
     /// strongly suppressed, a sign that echo dominates (see `hbaec`).
     ///
-    /// Each block reads the ratio of the newest hop whose input it has
-    /// entirely seen, a choice fixed by sample counts alone, so the output
-    /// does not depend on how the host splits the stream.
+    /// Each block reads the ratio and the echo delay of the newest hop whose
+    /// input it has entirely seen, a choice fixed by sample counts alone, so
+    /// the output does not depend on how the host splits the stream. Once the
+    /// delay locks, the reference is read that far back (less a margin), so
+    /// an echo past the filter's span from zero is still within its reach.
     fn feed_high_band(&mut self) {
         let d = ops::resample::LPF_DELAY;
         while (self.hb_t + d) < self.in_count {
             let t = self.hb_t as i64;
             self.hb_mic.push(self.band_hi(&self.mic_hist, t));
-            self.hb_ref.push(self.band_hi(&self.ref_hist, t));
+            self.hb_ref_hist[self.hb_t % REF_RING] = self.band_hi(&self.ref_hist, t);
             self.hb_t += 1;
             if self.hb_mic.len() == HB_BLOCK {
                 // The block needed `hb_t + d` input samples; hop k is complete
                 // once `(k + 1) * MAX_CHUNK` have arrived.
-                let g = match ((self.hb_t + d) / MAX_CHUNK).checked_sub(1) {
+                let (g, delay) = match ((self.hb_t + d) / MAX_CHUNK).checked_sub(1) {
                     Some(k) => {
                         debug_assert!(k < self.hops && k + self.hop_gain.len() >= self.hops);
-                        self.hop_gain[k % self.hop_gain.len()]
+                        let at = k % self.hop_gain.len();
+                        (self.hop_gain[at], self.hop_delay[at])
                     }
-                    None => 1.0,
+                    None => (1.0, None),
                 };
+                // The mode is chosen when the delay locks and kept while it
+                // stays locked: an echo too short for the margin keeps the
+                // direct read, and a delay drifting across that line does not
+                // flip it. Weights learned at one read mean nothing at
+                // another, a phase off at these frequencies: a mode change, or
+                // a move of the read faster than drift's, starts them afresh.
+                let aligned = delay.is_some_and(|d| self.hb_delay.is_some() || d >= LOOKAHEAD);
+                let delay = delay.filter(|_| aligned);
+                let moved = match (delay, self.hb_delay) {
+                    (Some(now), Some(before)) => (now - before).abs() > HB_READ_JUMP,
+                    (now, before) => now.is_some() != before.is_some(),
+                };
+                if moved {
+                    self.hb.reset();
+                }
+                self.hb_delay = delay;
+                let start = self.hb_t - HB_BLOCK;
+                for i in start..self.hb_t {
+                    self.hb_ref.push(match delay {
+                        Some(delay) => self.delay_read.read(
+                            &self.hb_ref_hist,
+                            i as i64,
+                            delay.clamp(LOOKAHEAD, MAX_HB_DELAY),
+                        ),
+                        None => self.hb_ref_hist[i % REF_RING],
+                    });
+                }
                 let adapt = g < 0.5;
                 self.hb
                     .process_block(&self.hb_mic, &self.hb_ref, adapt, &mut self.hb_blk);
-                let start = self.hb_t - HB_BLOCK;
                 for (i, &v) in self.hb_blk.iter().enumerate() {
                     self.hbout[(start + i) % MIC_RING] = v;
                 }
@@ -266,6 +326,10 @@ impl Engine {
                 1.0
             };
             self.hop_gain[self.hops % self.hop_gain.len()] = g;
+            self.hop_delay[self.hops % self.hop_delay.len()] = self
+                .streamer
+                .echo_delay()
+                .map(|delay| 3.0 * (delay - HB_MARGIN_16K));
             self.hops += 1;
             self.up_out.process(&o16, &mut self.rs);
             self.fifo_out.extend_from_slice(&self.rs);
@@ -544,6 +608,106 @@ mod split_band_tests {
         eprintln!("per-band ERLE: <8kHz = {erle_lo:.1} dB, >8kHz = {erle_hi:.1} dB");
         assert!(erle_lo > 12.0, "low band not cancelled: {erle_lo:.1} dB");
         assert!(erle_hi > 12.0, "high band not cancelled: {erle_hi:.1} dB");
+    }
+
+    // An echo 400 ms late, past the high-band filter's 341 ms from zero delay
+    // (Bluetooth speakers and a room), is within its reach once the reference
+    // is aligned to the locked delay: while the near end talks, which opens
+    // the duck, its high band is cancelled.
+    #[test]
+    fn late_high_band_echo_is_cancelled() {
+        let n: usize = 12 * 48_000;
+        let mut seed = 0x2468u32;
+        let mut rng = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 9) as f32 / 8_388_608.0 - 1.0
+        };
+        let far: Vec<f32> = (0..n).map(|_| 0.1 * rng()).collect();
+        let delay = 19_200usize;
+        let echo: Vec<f32> = (0..n)
+            .map(|i| i.checked_sub(delay).map_or(0.0, |j| 0.4 * far[j]))
+            .collect();
+        // The near end, a low tone with nothing above 8 kHz, from the 8th second.
+        let near = sine(300.0, 0.3, n);
+        let mic: Vec<f32> = (0..n)
+            .map(|i| echo[i] + if i >= 8 * 48_000 { near[i] } else { 0.0 })
+            .collect();
+        let out = drive(&mut test_engine(), &mic, &far);
+        let tail = 10 * 48_000;
+        let (_, echo_hi) = band_energies(&echo[tail..]);
+        let (_, out_hi) = band_energies(&out[tail..]);
+        let erle = 10.0 * (echo_hi / out_hi.max(1e-12)).log10();
+        eprintln!("late high-band echo: {erle:.1} dB cancelled");
+        assert!(erle > 10.0, "late high-band echo: {erle:.1} dB cancelled");
+    }
+
+    /// The high band's weights belong to the read they were learned at: after
+    /// the echo jumps, double talk freezes them, and stale ones must not add
+    /// echo.
+    #[test]
+    fn high_band_echo_after_a_jump_is_not_amplified() {
+        let n: usize = 24 * 48_000;
+        let mut seed = 0x1357u32;
+        let mut rng = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 9) as f32 / 8_388_608.0 - 1.0
+        };
+        let far: Vec<f32> = (0..n).map(|_| 0.1 * rng()).collect();
+        let jump = 10 * 48_000;
+        let echo: Vec<f32> = (0..n)
+            .map(|i| {
+                let delay = if i < jump { 19_200 } else { 25_003 };
+                i.checked_sub(delay).map_or(0.0, |j| 0.4 * far[j])
+            })
+            .collect();
+        // Double talk from the jump on: a low tone with nothing above 8 kHz.
+        let near = sine(300.0, 0.3, n);
+        let mic: Vec<f32> = (0..n)
+            .map(|i| echo[i] + if i >= jump { near[i] } else { 0.0 })
+            .collect();
+        let out = drive(&mut test_engine(), &mic, &far);
+        let tail = 18 * 48_000;
+        let (_, echo_hi) = band_energies(&echo[tail..]);
+        let (_, out_hi) = band_energies(&out[tail..]);
+        let erle = 10.0 * (echo_hi / out_hi.max(1e-12)).log10();
+        eprintln!("high-band echo after a jump: {erle:.1} dB cancelled");
+        assert!(
+            erle > -1.0,
+            "high-band echo after a jump: {erle:.1} dB cancelled"
+        );
+    }
+
+    /// A 2 ms jump, under what moves the alignment, while the near end
+    /// talks: the high band's frozen weights must not add echo.
+    #[test]
+    fn high_band_echo_after_a_small_jump_is_not_amplified() {
+        let n: usize = 24 * 48_000;
+        let mut seed = 0x2468u32;
+        let mut rng = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 9) as f32 / 8_388_608.0 - 1.0
+        };
+        let far: Vec<f32> = (0..n).map(|_| 0.1 * rng()).collect();
+        let jump = 10 * 48_000;
+        let echo: Vec<f32> = (0..n)
+            .map(|i| {
+                let delay = if i < jump { 19_200 } else { 19_296 };
+                i.checked_sub(delay).map_or(0.0, |j| 0.4 * far[j])
+            })
+            .collect();
+        let near = sine(300.0, 0.3, n);
+        let mic: Vec<f32> = (0..n)
+            .map(|i| echo[i] + if i >= jump { near[i] } else { 0.0 })
+            .collect();
+        let out = drive(&mut test_engine(), &mic, &far);
+        let tail = 12 * 48_000;
+        let (_, echo_hi) = band_energies(&echo[tail..]);
+        let (_, out_hi) = band_energies(&out[tail..]);
+        let erle = 10.0 * (echo_hi / out_hi.max(1e-12)).log10();
+        assert!(
+            erle > -1.0,
+            "high-band echo after a small jump: {erle:.1} dB cancelled"
+        );
     }
 
     // A 12 kHz tone, above the network's band, must reach the output.
