@@ -2,10 +2,10 @@
 """Expected Silero probabilities for `tests/parity.rs`, from the official model.
 
 The input is rebuilt by the test from the shared `testdata` speech, so only the
-probabilities are committed. Needs the silero-vad 6.2.3 package (its ONNX model
+probabilities are committed. Needs the silero-vad 6.3 package (its ONNX model
 and `OnnxWrapper`), torch, onnxruntime and scipy:
 
-    python3 reference.py /path/to/silero_vad-6.2.3-package-dir ../tests/fixtures
+    python3 reference.py /path/to/silero_vad-6.3-package-dir ../tests/fixtures
 """
 
 import sys
