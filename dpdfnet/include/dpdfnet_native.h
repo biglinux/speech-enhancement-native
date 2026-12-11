@@ -23,6 +23,7 @@ int32_t dpdfnet_native_process(void *handle, const float *input, float *output,
                               size_t samples, float attenuation_db);
 /* 481 complex bins as [real,imag] => 962 floats. Unnormalized real-FFT convention.
  * Do not mix this diagnostic interface with PCM processing without reset().
+ * It runs the model as Ceva's, without the -80 dBFS floor PCM processing hears.
  * Returns 0 on success, -1 for null argument, -2 when the result is not finite.
  * An internal failure also returns -2, zeroes the output and latches the fault
  * that dpdfnet_native_process reports until reset().

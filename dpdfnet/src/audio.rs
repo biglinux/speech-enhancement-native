@@ -19,7 +19,7 @@ pub(crate) struct Analysis {
     spectrum: Vec<f32>,
 }
 impl Analysis {
-    fn new(window: &[f32]) -> Result<Self> {
+    pub(crate) fn new(window: &[f32]) -> Result<Self> {
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
         let mut s = Self {
             scratch: fft.make_scratch_vec(),
@@ -37,6 +37,10 @@ impl Analysis {
         s.real.fill(0.0);
         s.complex.fill(Complex32::new(0.0, 0.0));
         Ok(s)
+    }
+    /// Forgets the previous hop, as at the start of a stream.
+    pub(crate) fn reset(&mut self) {
+        self.history.fill(0.0);
     }
     /// The interleaved spectrum, or `None` if the transform failed.
     pub(crate) fn run(&mut self, hop: &[f32]) -> Option<&[f32]> {
@@ -144,7 +148,7 @@ pub struct AudioProcessor {
 }
 
 /// Silent hops the model still runs before it rests (2 s): its recurrent state
-/// has settled on silence by then, and freezes there until sound returns.
+/// has settled on the input floor by then, and freezes there until sound returns.
 const SILENCE_SKIP_AFTER: u32 = 200;
 /// Hops the model then runs on silence, so the analysis window and its delay
 /// lines let out the quiet sound they hold on time instead of freezing it
@@ -190,7 +194,8 @@ impl Silence {
 
 impl AudioProcessor {
     pub fn new(bundle: Arc<Bundle>) -> Result<Self> {
-        let model = Model::new(&bundle)?;
+        let mut model = Model::new(&bundle)?;
+        model.set_input_floor(true);
         let analysis = Analysis::new(&model.window)?;
         let synthesis = Synthesis::new(&model.window)?;
         Ok(Self {
@@ -237,6 +242,8 @@ impl AudioProcessor {
     }
     /// Clears the stream state and a latched fault, as LADSPA `activate` does.
     pub fn reset(&mut self) {
+        // The spectrum test interface turns the floor off.
+        self.model.set_input_floor(true);
         self.restart_model();
         self.pending_in.fill(0.0);
         self.pending_out.fill(0.0);
@@ -250,7 +257,7 @@ impl AudioProcessor {
     /// stream, without allocating.
     fn restart_model(&mut self) {
         self.model.reset();
-        self.analysis.history.fill(0.0);
+        self.analysis.reset();
         self.synthesis.ola.fill(0.0);
     }
     /// Whether a panic silenced the output until the next `reset`.

@@ -32,6 +32,22 @@ feat_cplx = spectrum / sqrt(s_next + eps)    first 96 bins
 it in f32 gives a different constant. The initial states `mu0` and `s0` come from
 `initial_state()`, not zeros. There is no adaptive variance normalization.
 
+The streaming engines (plugin, C API, `dpdfnet-enhance`) add white noise at -80
+dBFS to the spectrum the features read, generated from a fixed seed per stream
+and passed through the input's own window and transform. The mask and the deep
+filter still apply to the input's spectrum, so the noise never reaches the
+output and 0 dB attenuation stays the dry signal. Over digital silence between
+words, which a gated microphone or the echo canceller delivers, the model
+otherwise cuts the soft parts of speech. Wideband PESQ at 48 dB on one clip,
+speech at -30 / -40 / -50 / -60 dBFS: clean 3.13 / 3.01 / 2.55 / 2.05 without
+the floor, 3.95 / 3.91 / 3.83 / 3.60 with it; over room noise 30 dB under the
+speech 3.95 / 3.91 / 3.51 / 3.20 and 3.95 / 3.92 / 3.75 / 3.60; with the noise
+20 dB under it, within 0.02 down to -50 dBFS and 3.17 / 3.44 at -60. A -70 dBFS
+floor scores alike on loud speech but loses up to 0.45 on quiet speech in a
+room. The floor leaves what is left of a passing noise (a knock, a bark)
+unchanged. The spectrum interface of the C API runs the model without it, as
+the reference comparison needs.
+
 ## Encoder and mask decoder
 
 | Point | Shape |
