@@ -178,8 +178,9 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
   through as it came.
   Until the delay locks, and when it locks under 50 ms, the filter
   reads from zero delay; the mode is kept while the delay stays locked.
-- High-band duck: each hop's output-to-input amplitude ratio of the low band
-  drives the high band's gain, fully off at 0.15 or below and fully on at 0.45
+- High-band duck: each hop's output-to-input amplitude ratio of the low band,
+  against the input hop the output completes (the one before the newest, so
+  a rising word does not read as suppressed), drives the high band's gain, fully off at 0.15 or below and fully on at 0.45
   or above, smoothed over about 10 ms. Strong suppression means far-end echo
   dominates, so the high band is muted; near-end speech and double talk keep
   the low band and therefore the high band. A hop where the network rests

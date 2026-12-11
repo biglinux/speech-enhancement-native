@@ -333,10 +333,13 @@ impl Engine {
                 |samples: &[f32]| samples.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
             let me = energy(m);
             let oe = energy(&o16);
-            // The STFT output includes the previous microphone hop. Keep that
-            // hop's energy in the ceiling so a speech offset is not cut short.
+            // The STFT's overlap-add completes the previous microphone hop:
+            // the ratio is taken over that hop, as a rising word would
+            // otherwise read as suppressed, and the ceiling keeps both so a
+            // speech offset is not cut short.
             const MAX_GROWTH: f64 = 4.0; // energy ratio, i.e. 2x amplitude
-            let ceiling = me.max(self.previous_mic_energy) * MAX_GROWTH;
+            let described = self.previous_mic_energy;
+            let ceiling = me.max(described) * MAX_GROWTH;
             self.previous_mic_energy = me;
             let oe = if oe > ceiling {
                 let s = (ceiling / oe).sqrt() as f32;
@@ -347,8 +350,8 @@ impl Engine {
             } else {
                 oe
             };
-            let g = if !self.streamer.resting() && me > 1e-9 {
-                (oe / me).sqrt().clamp(0.0, 50.0) as f32
+            let g = if !self.streamer.resting() && described > 1e-9 {
+                (oe / described).sqrt().clamp(0.0, 50.0) as f32
             } else {
                 1.0
             };
@@ -824,5 +827,49 @@ mod split_band_tests {
         let (_, ohi) = band_energies(&out[half..]);
         let keep_hi = (ohi / mhi.max(1e-12)).sqrt();
         assert!(keep_hi > 0.8, "near-end >8 kHz was ducked: {keep_hi:.2}x");
+    }
+
+    /// A word that rises out of far-end echo keeps its high band: the duck
+    /// reads the low band's ratio over the input its output describes, which
+    /// on a rising level is the hop before the newest.
+    #[test]
+    fn rising_near_end_keeps_its_high_band() {
+        const HOP: usize = super::MAX_CHUNK;
+        let n = 4 * 48_000;
+        let onset = 3 * 48_000;
+        let mut seed = 0x1357u32;
+        let mut rng = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 9) as f32 / 8_388_608.0 - 1.0
+        };
+        let far: Vec<f32> = (0..n).map(|_| 0.1 * rng()).collect();
+        // 12 dB a hop for four hops, as a plosive opens a syllable.
+        let rise = |i: usize| 4f32.powf(((i - onset) / HOP).min(4) as f32 - 4.0);
+        let low = sine(300.0, 0.2, n);
+        let high = sine(12000.0, 0.1, n);
+        let near: Vec<f32> = (0..n)
+            .map(|i| {
+                if i < onset {
+                    0.0
+                } else {
+                    rise(i) * (low[i] + high[i])
+                }
+            })
+            .collect();
+        let mic: Vec<f32> = (0..n)
+            .map(|i| near[i] + i.checked_sub(240).map_or(0.0, |j| 0.4 * far[j]))
+            .collect();
+        let out = drive(&mut test_engine(), &mic, &far);
+        // The rise's last two hops, from where the word outgrows the echo,
+        // with the band filter's span before them.
+        let span = onset + 2 * HOP - 300..onset + 4 * HOP;
+        let late = span.start + super::AEC_LATENCY_48K..span.end + super::AEC_LATENCY_48K;
+        let (_, near_hi) = band_energies(&near[span]);
+        let (_, out_hi) = band_energies(&out[late]);
+        let keep_hi = (out_hi / near_hi.max(1e-12)).sqrt();
+        assert!(
+            keep_hi > 0.7,
+            "rising near end lost its >8 kHz: {keep_hi:.2}x"
+        );
     }
 }
