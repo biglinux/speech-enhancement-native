@@ -65,8 +65,6 @@ pub(crate) struct Engine {
     hop_delay: [Option<f64>; 4],
     // Where the high band's reference was last read; None: the direct read.
     hb_delay: Option<f64>,
-    // The delay locked with the direct read, which it keeps until it unlocks.
-    hb_direct: bool,
     delay_read: FractionalDelay,
     hops: usize, // neural hops processed
     /// Per neural hop not processed yet (by its index modulo the length):
@@ -137,7 +135,6 @@ impl Engine {
             hop_gain: [1.0; 4],
             hop_delay: [None; 4],
             hb_delay: None,
-            hb_direct: false,
             delay_read: FractionalDelay::new(),
             hops: 0,
             clipped: [false; 8],
@@ -180,7 +177,6 @@ impl Engine {
             hop_gain,
             hop_delay,
             hb_delay,
-            hb_direct,
             delay_read: _,
             hops,
             clipped,
@@ -208,7 +204,6 @@ impl Engine {
         }
         *hop_delay = [None; 4];
         *hb_delay = None;
-        *hb_direct = false;
         hb_blk.fill(0.0);
         (*in_count, *out_count, *hb_t, *hops) = (0, 0, 0, 0);
         *clipped = [false; 8];
@@ -273,10 +268,7 @@ impl Engine {
                 // flip it. Weights learned at one read mean nothing at
                 // another, a phase off at these frequencies: a mode change, or
                 // a move of the read faster than drift's, starts them afresh.
-                let aligned = delay.is_some_and(|d| {
-                    !self.hb_direct && (self.hb_delay.is_some() || d >= LOOKAHEAD)
-                });
-                self.hb_direct = delay.is_some() && !aligned;
+                let aligned = delay.is_some_and(|d| self.hb_delay.is_some() || d >= LOOKAHEAD);
                 let delay = delay.filter(|_| aligned);
                 let moved = match (delay, self.hb_delay) {
                     (Some(now), Some(before)) => (now - before).abs() > HB_READ_JUMP,
