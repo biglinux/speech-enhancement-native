@@ -177,7 +177,9 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
   frozen by double talk on a path that moved since, or a gain change) passes
   through as it came.
   Until the delay locks, and when it locks under 50 ms, the filter
-  reads from zero delay; the mode is kept while the delay stays locked.
+  reads from zero delay; a delay that drifts past that line moves it to the
+  aligned read once, where it learns afresh, and the aligned read is kept
+  while the delay stays locked.
 - High-band duck: each hop's output-to-input amplitude ratio of the low band,
   against the input hop the output completes (the one before the newest, so
   a rising word does not read as suppressed), drives the high band's gain, fully off at 0.15 or below and fully on at 0.45

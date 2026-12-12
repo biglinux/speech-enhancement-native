@@ -262,10 +262,9 @@ impl Engine {
                     }
                     None => (1.0, None),
                 };
-                // The mode is chosen when the delay locks and kept while it
-                // stays locked: an echo too short for the margin keeps the
-                // direct read, and a delay drifting across that line does not
-                // flip it. Weights learned at one read mean nothing at
+                // The direct read holds an echo too short for the margin; a
+                // delay that drifts past it moves to the aligned read once,
+                // which then holds while the delay stays locked. Weights learned at one read mean nothing at
                 // another, a phase off at these frequencies: a mode change, or
                 // a move of the read faster than drift's, starts them afresh.
                 let aligned = delay.is_some_and(|d| self.hb_delay.is_some() || d >= LOOKAHEAD);
