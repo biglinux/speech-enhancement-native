@@ -64,6 +64,8 @@ pub(super) struct DelayEstimate {
     /// hands the reference late, as PipeWire's echo-cancel module does once
     /// its reference ring reads past what was written.
     pub leads: bool,
+    /// How many samples the strongest negative-lag peak leads by.
+    pub early_lag: i64,
 }
 
 /// Accumulates the phase-normalized cross spectrum over successive windows,
@@ -258,11 +260,15 @@ impl GccEstimator {
         let conf = peak / (asum / G_MAXLAG as f32 + 1e-12);
         // The transform's second half holds the negative lags, the echo
         // before the reference.
-        let (mut early, mut early_sum) = (f32::MIN, 0.0f32);
-        for &value in &self.corr[G_NFFT - G_MAXLAG + 1..] {
-            early = early.max(value);
+        let (mut early, mut early_at, mut early_sum) = (f32::MIN, 0usize, 0.0f32);
+        for (at, &value) in self.corr.iter().enumerate().skip(G_NFFT - G_MAXLAG + 1) {
+            if value > early {
+                early = value;
+                early_at = at;
+            }
             early_sum += value.abs();
         }
+        self.estimate.early_lag = (G_NFFT - early_at) as i64;
         let early_conf = early / (early_sum / (G_MAXLAG - 1) as f32 + 1e-12);
         self.estimate.leads = early_conf > G_CONF_THR && early > peak;
         self.estimate.confidence = conf;
@@ -337,6 +343,7 @@ mod tests {
         assert!(gcc.start([mic, &[]], [reference, &[]], LOCK_AFTER));
         assert!(gcc.advance(STEPS).is_some());
         assert!(gcc.estimate.leads);
+        assert_eq!(gcc.estimate.early_lag, 3744);
         assert!(
             gcc.estimate.confidence <= G_CONF_THR,
             "{}",

@@ -216,6 +216,9 @@ const LABEL: &CStr = c"spa_aec_gtcrn";
 /// Where, under `$XDG_RUNTIME_DIR`, an instance tells BigSound that the host
 /// hands its reference late; BigSound watches it (`bigsound-faults.path`).
 const LATE_NOTICES: &str = "bigsound/canceler";
+/// The longest notice path, in bytes, that std opens through a stack buffer:
+/// a longer one would allocate on the data thread, so it leaves none.
+const LONGEST_NOTICE: usize = 383;
 
 #[repr(C)]
 struct Handle {
@@ -266,8 +269,9 @@ unsafe fn engine_from<'a>(object: *mut c_void) -> Option<&'a mut Guarded<Engine>
 }
 
 /// The notice file of the instance at `instance`, its folder made, so `run`
-/// only creates the file; `None` without an absolute `$XDG_RUNTIME_DIR` or
-/// when the folder cannot be made, which init reports.
+/// only creates the file; `None` without an absolute `$XDG_RUNTIME_DIR`, for
+/// a path past [`LONGEST_NOTICE`], or when the folder cannot be made, which
+/// init reports.
 fn late_notice(instance: usize) -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(LATE_NOTICES);
     if !dir.is_absolute() {
@@ -281,7 +285,8 @@ fn late_notice(instance: usize) -> Option<PathBuf> {
         );
         return None;
     }
-    Some(dir.join(format!("{}-{instance:x}", std::process::id())))
+    let path = dir.join(format!("{}-{instance:x}", std::process::id()));
+    (path.as_os_str().len() <= LONGEST_NOTICE).then_some(path)
 }
 
 /// # Safety

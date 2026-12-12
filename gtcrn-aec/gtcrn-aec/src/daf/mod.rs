@@ -46,7 +46,10 @@ const MAX_READ_DELAY: f64 = (G_MAXLAG - 32) as f64;
 const MOVED: i64 = 96;
 const MOVE_AFTER: u32 = 3;
 /// Observations in a row (3 s of the far end talking) that find the echo
-/// before the reference, after which the reference counts as late.
+/// before the reference by one lag, within `MOVED`, after which the
+/// reference counts as late: a ring read past its writes leads by a lag that
+/// holds. A microphone played back or a voice the far end returns can lead
+/// as steadily, so whoever reloads on it limits how often.
 const LATE_AFTER: u32 = 6;
 /// A filter that cancelled this much echo (dB) learned a path worth keeping
 /// when the alignment moves away from it.
@@ -139,8 +142,9 @@ pub struct Daf {
     left_hi: Vec<f32>,
     left_p: Vec<f32>,
     gcc_conf: f32,
-    /// Observations in a row that found the echo before the reference.
-    leads_in_a_row: u32,
+    /// The lag the echo led its reference by, and the observations in a row
+    /// that found it there.
+    lead: Option<(i64, u32)>,
     cur_shift: i64,
     gcc_locked: bool,
     n_seen: i64,
@@ -202,7 +206,7 @@ impl Daf {
             left_hi: vec![0.0; N * NB],
             left_p: vec![0.0; N * NB],
             gcc_conf: 0.0,
-            leads_in_a_row: 0,
+            lead: None,
             cur_shift: 0,
             gcc_locked: false,
             n_seen: 0,
@@ -224,7 +228,7 @@ impl Daf {
         self.learned = false;
         self.left = None;
         self.gcc_conf = 0.0;
-        self.leads_in_a_row = 0;
+        self.lead = None;
         self.cur_shift = 0;
         self.gcc_locked = false;
         self.n_seen = 0;
@@ -250,10 +254,12 @@ impl Daf {
 
     fn apply_estimate(&mut self, e: gcc::DelayEstimate) {
         self.gcc_conf = e.confidence;
-        self.leads_in_a_row = if e.leads {
-            self.leads_in_a_row.saturating_add(1)
-        } else {
-            0
+        self.lead = match self.lead {
+            _ if !e.leads => None,
+            Some((lag, n)) if (lag - e.early_lag).abs() <= MOVED => {
+                Some((lag, n.saturating_add(1)))
+            }
+            _ => Some((e.early_lag, 1)),
         };
         if self.gcc_locked {
             // Only estimates of the echo the filter holds tell the clocks'
@@ -417,7 +423,7 @@ impl Daf {
     /// hands the reference late, which no filter can cancel, until it
     /// realigns its buffers.
     pub fn reference_late(&self) -> bool {
-        self.leads_in_a_row >= LATE_AFTER
+        self.lead.is_some_and(|(_, n)| n >= LATE_AFTER)
     }
 
     /// Where the echo's direct path arrives now, in samples after the

@@ -78,8 +78,11 @@ pub(crate) struct Engine {
     /// The file that tells BigSound the host hands the reference late (see
     /// [`Self::tell_late`]); `None` without a runtime directory.
     late_notice: Option<PathBuf>,
-    /// The notice was left since the engine last started.
+    /// The late reference was told since the engine last started.
     late_told: bool,
+    /// A notice of this engine stands, or did until BigSound took it: a
+    /// reset does not forget it, so the engine's end still removes it.
+    notice_left: bool,
 }
 
 // `init` builds the engine on the main thread and `run` uses it on the data
@@ -140,6 +143,7 @@ impl Engine {
             hb_blk: vec![0.0; HB_BLOCK],
             late_notice,
             late_told: false,
+            notice_left: false,
         })
     }
 
@@ -181,6 +185,7 @@ impl Engine {
             hb_blk,
             late_notice: _,
             late_told,
+            notice_left: _,
         } = self;
         streamer.reset();
         down_mic.reset();
@@ -318,23 +323,31 @@ impl Engine {
     /// `module-echo-cancel` read its reference ring past what was written,
     /// and only loading it again realigns the ring, which BigSound does on
     /// the notice. The one file `run` writes, once per start; the path was
-    /// made at init and the open needs no allocation.
-    fn tell_late(&self) {
+    /// made at init, short enough for the open to need no allocation (see
+    /// [`crate::LONGEST_NOTICE`]).
+    fn tell_late(&mut self) {
         let Some(path) = &self.late_notice else {
             return;
         };
-        if let Err(error) = OpenOptions::new()
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)
         {
-            // The PipeWire log, as for a fault; a failed write must not abort.
-            let _ = writeln!(
-                std::io::stderr(),
-                "spa-aec-gtcrn: cannot leave the late reference notice {}: {error}",
-                path.display()
-            );
+            // One left before a reset and not taken yet stands for this one.
+            Ok(_) => self.notice_left = true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.notice_left = true;
+            }
+            Err(error) => {
+                // The PipeWire log, as for a fault; a failed write must not abort.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "spa-aec-gtcrn: cannot leave the late reference notice {}: {error}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -457,7 +470,7 @@ impl Drop for Engine {
     /// A notice left for this engine goes with it: the canceller it asked to
     /// load again is gone already.
     fn drop(&mut self) {
-        if self.late_told
+        if self.notice_left
             && let Some(path) = &self.late_notice
             && let Err(error) = std::fs::remove_file(path)
             // BigSound took it already.
@@ -972,12 +985,26 @@ mod late_reference_tests {
         }
     }
 
-    fn notice(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("spa-aec-gtcrn-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("notice");
-        let _ = std::fs::remove_file(&path);
-        path
+    /// A folder of its own for a test's notice, removed with it.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("spa-aec-gtcrn-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn notice(&self) -> PathBuf {
+            self.0.join("notice")
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// Guards: regression: PipeWire's echo-cancel module handing the
@@ -985,7 +1012,8 @@ mod late_reference_tests {
     /// notice is what makes BigSound load the canceller again.
     #[test]
     fn a_late_reference_leaves_a_notice() {
-        let path = notice("late");
+        let folder = Folder::new("late");
+        let path = folder.notice();
         let mut eng = Engine::new(crate::test_model::model(), Some(path.clone())).unwrap();
         play(&mut eng, -11_232);
         assert!(
@@ -998,7 +1026,8 @@ mod late_reference_tests {
 
     #[test]
     fn an_echo_after_its_reference_leaves_none() {
-        let path = notice("causal");
+        let folder = Folder::new("causal");
+        let path = folder.notice();
         let mut eng = Engine::new(crate::test_model::model(), Some(path.clone())).unwrap();
         play(&mut eng, 2_880);
         assert!(
