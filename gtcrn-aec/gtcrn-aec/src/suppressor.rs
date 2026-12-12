@@ -77,6 +77,10 @@ const NEAR_SHARE: f32 = 0.3;
 const HANG: u32 = 15;
 /// The deepest gain, -30 dB.
 const FLOOR: f32 = 0.031_6;
+/// The share of a clipped frame's power the echo expected must reach for the
+/// clipping to be the echo's (-10 dB): a near end that clips the microphone
+/// over a weak echo keeps its voice.
+const CLIPPING_ECHO_SHARE: f32 = 0.1;
 /// Bands: bin edges about a fifth of an octave apart, one bin each at the
 /// bottom.
 const BANDS: usize = 40;
@@ -335,11 +339,15 @@ impl Suppressor {
                 gains[b] = ((residual[b] - over * echo[b]) / residual[b]).max(FLOOR);
             }
         }
-        // A microphone at full scale while the far end plays is the echo
-        // clipping it, as in WebRTC AEC3: the near end is lost in it already,
-        // and the echo's power no longer scales with the reference's. That
-        // holds for this frame only.
-        if saturated && active.iter().any(|&a| a) {
+        // A microphone at full scale while a loud echo is expected is the
+        // echo clipping it: the near end is lost in it already, and the
+        // echo's power no longer scales with the reference's. That holds for
+        // this frame only.
+        let expected: f32 = (0..self.bands)
+            .filter(|&b| active[b])
+            .map(|b| echo[b])
+            .sum();
+        if saturated && expected > CLIPPING_ECHO_SHARE * total {
             for (g, &a) in gains.iter_mut().zip(&active) {
                 if a {
                     *g = FLOOR;
@@ -419,6 +427,17 @@ mod tests {
         hops: usize,
         lag: usize,
     ) -> Vec<(f64, f64)> {
+        run_clipping(suppressor, residual_of, hops, lag, |_| false)
+    }
+
+    /// As [`run`], the microphone clipped in the hops `clipped` names.
+    fn run_clipping(
+        suppressor: &mut Suppressor,
+        residual_of: impl Fn(usize, &[f32]) -> f32,
+        hops: usize,
+        lag: usize,
+        clipped: impl Fn(usize) -> bool,
+    ) -> Vec<(f64, f64)> {
         let far = envelope(hops, 0x1111);
         let mut reference = Frames { state: 0x2222 };
         let mut residual = Frames { state: 0x3333 };
@@ -433,7 +452,7 @@ mod tests {
                     &mut im,
                     1.0,
                     Some((lag * crate::Streamer::HOP) as f64),
-                    false,
+                    clipped(t),
                 );
                 (before, energy(&re, &im))
             })
@@ -497,6 +516,32 @@ mod tests {
         let talking = change(&frames[2500..]);
         assert!(at_onset > -3.0, "word onsets changed {at_onset:.1} dB");
         assert!(talking > -3.0, "double talk changed {talking:.1} dB");
+    }
+
+    /// A loud near end clipping the microphone over a weak echo keeps its
+    /// voice; the echo itself clipping it is taken out.
+    #[test]
+    fn clipping_is_cut_only_when_it_is_the_echo() {
+        let near = envelope(4000, 0x6666);
+        let talker = run_clipping(
+            &mut Suppressor::new(),
+            |t, far| {
+                let talk = if t >= 2500 { 2.0 * near[t] } else { 0.0 };
+                (echo(t, far).powi(2) + talk.powi(2)).sqrt()
+            },
+            4000,
+            LAG,
+            |t| t >= 2500 && near[t] > 0.0,
+        );
+        let clipped: Vec<(f64, f64)> = (2500..4000)
+            .filter(|&t| near[t] > 0.0)
+            .map(|t| talker[t])
+            .collect();
+        let db = change(&clipped);
+        assert!(db > -3.0, "a clipping talker changed {db:.1} dB");
+        let echo_clipping = run_clipping(&mut Suppressor::new(), echo, 2500, LAG, |t| t >= 1250);
+        let db = change(&echo_clipping[1250..]);
+        assert!(db < -25.0, "a clipping echo changed {db:.1} dB");
     }
 
     /// The speaker turned down: the far end plays on, nothing reaches the
