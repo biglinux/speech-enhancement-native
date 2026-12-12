@@ -80,12 +80,11 @@ pub struct Streamer {
     win2: [f32; 512],
     /// Consecutive silent microphone hops ([`ops::is_silent`]).
     silent_hops: u32,
-    /// Frames left whose window holds a clipped microphone sample
-    /// ([`Streamer::mark_clipped`]).
+    /// Frames left whose window holds a clipped microphone sample that the
+    /// adaptive filter took for echo ([`Streamer::mark_clipped`]).
     clipped_hops: u32,
-    /// The adaptive filter's echo estimate carried [`CLIPPING_ECHO_SHARE`]
-    /// of the last hop's microphone.
-    echo_heard: bool,
+    /// The next hop holds a clipped microphone sample, not judged yet.
+    clip_pending: bool,
 }
 
 /// The share of a clipped hop's energy the adaptive filter's echo estimate
@@ -145,7 +144,7 @@ impl Streamer {
                 .map_err(|_| "stft.win2 is not 512 samples")?,
             silent_hops: 0,
             clipped_hops: 0,
-            echo_heard: false,
+            clip_pending: false,
         })
     }
 
@@ -163,7 +162,7 @@ impl Streamer {
         self.pow_init = false;
         self.silent_hops = 0;
         self.clipped_hops = 0;
-        self.echo_heard = false;
+        self.clip_pending = false;
     }
 
     /// Process one hop of mic + far-end reference. A non-finite intermediate
@@ -180,7 +179,13 @@ impl Streamer {
         let mut yh = [0.0f32; H];
         self.daf.process(mic, reference, H, &mut e, &mut yh);
         let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
-        self.echo_heard = energy(&yh) >= CLIPPING_ECHO_SHARE * energy(mic);
+        // Judged on the hop that clipped: a talker over weak echo is kept,
+        // in this frame and the next, whatever the next hop holds.
+        if std::mem::take(&mut self.clip_pending)
+            && energy(&yh) >= CLIPPING_ECHO_SHARE * energy(mic)
+        {
+            self.clipped_hops = 2;
+        }
         // running RMS gain (EMA) toward the 0.05 training level
         let p = (e.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / H as f64) as f32;
         self.pow = if self.pow_init {
@@ -250,7 +255,7 @@ impl Streamer {
     /// next, whose window still holds it, take the clip for echo while the
     /// adaptive filter hears a loud echo in it.
     pub fn mark_clipped(&mut self) {
-        self.clipped_hops = 2;
+        self.clip_pending = true;
     }
 
     /// Where the echo's direct path arrives now, in 16 kHz samples after the
@@ -306,7 +311,7 @@ impl Streamer {
             &mut oim,
             gain,
             self.daf.echo_delay(),
-            self.clipped_hops > 0 && self.echo_heard,
+            self.clipped_hops > 0,
         );
         let mut ft = [0.0f32; 512];
         self.fft.synthesize(&ore, &oim, &mut ft);
