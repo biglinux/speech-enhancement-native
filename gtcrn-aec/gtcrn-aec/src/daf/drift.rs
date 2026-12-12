@@ -209,6 +209,9 @@ pub(super) struct Drift {
     new_re: Box<[f32]>,
     new_im: Box<[f32]>,
     have_old: bool,
+    /// Partitions of the filter's response read since the comparison was
+    /// last cleared: a sweep judges a whole response only.
+    partitions: usize,
     /// Cross spectrum of the sweep against the old one, and the two
     /// responses' energies.
     cross_re: Box<[f64]>,
@@ -259,6 +262,7 @@ impl Drift {
             new_re: vec![0.0; N * NB].into(),
             new_im: vec![0.0; N * NB].into(),
             have_old: false,
+            partitions: 0,
             cross_re: vec![0.0; NB].into(),
             cross_im: vec![0.0; NB].into(),
             energy_new: 0.0,
@@ -291,13 +295,13 @@ impl Drift {
         self.have_old = false;
         self.forget_sweeps();
         self.coarse.clear();
-        self.erle = None;
-        self.best = 0.0;
     }
 
     /// The filter is relearning: the delays measured before say nothing of
-    /// where it will hold the path.
+    /// where it will hold the path, nor its verdicts of how well it cancels.
     pub fn forget_sweeps(&mut self) {
+        self.erle = None;
+        self.best = 0.0;
         self.measured_at = self.stream;
         self.error = 0.0;
         self.slew_blocks = 0;
@@ -306,6 +310,7 @@ impl Drift {
     }
 
     fn clear_comparison(&mut self) {
+        self.partitions = 0;
         self.cross_re.fill(0.0);
         self.cross_im.fill(0.0);
         self.energy_new = 0.0;
@@ -351,9 +356,9 @@ impl Drift {
         self.erle
     }
 
-    /// Whether the last judged sweep cancelled echo.
+    /// Whether the last judged sweep, within [`HOLD_FOR`], cancelled echo.
     pub fn cancelled(&self) -> bool {
-        self.erle.is_some_and(|erle| erle >= CANCEL_DB)
+        self.stream - self.erle_at <= HOLD_FOR && self.erle.is_some_and(|erle| erle >= CANCEL_DB)
     }
 
     /// Whether the filter cancels echo about as well as it has lately: the
@@ -399,11 +404,18 @@ impl Drift {
         }
         self.new_re[at..at + NB].copy_from_slice(re);
         self.new_im[at..at + NB].copy_from_slice(im);
+        self.partitions += 1;
     }
 
     /// The sweep ended: if the filter cancelled echo, measure how far its
     /// response moved and correct the read.
     pub fn sweep(&mut self) {
+        // A sweep cleared partway, as a retarget does, read part of the
+        // response: the next one is whole.
+        if self.partitions < N {
+            self.clear_comparison();
+            return;
+        }
         if self.active < ACTIVE_BLOCKS {
             // The far end played too little to judge the filter: its
             // evidence carries over to the next sweep, and the move is
