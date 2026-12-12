@@ -318,9 +318,12 @@ impl Daf {
         if self.drift.holds() {
             return;
         }
-        // A wrong return costs only until the next estimates move away.
+        // A wrong return costs only until the next estimates move away. The
+        // read must reach where the path was learned, drift included: a read
+        // the delay line clamps would play the saved taps at another delay.
         if let Some(left) = self.left
             && (e.lag as f64 - (left.lag + self.drifted_since(left.seen))).abs() <= MOVED as f64
+            && read_room(left.shift).contains(&(left.offset + self.drifted_since(left.seen)))
         {
             self.moved_to = None;
             self.return_to(left);
