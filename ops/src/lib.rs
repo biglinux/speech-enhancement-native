@@ -513,6 +513,19 @@ pub fn log10_slice(out: &mut [f32]) {
 mod tests {
     use super::*;
 
+    /// A short loud part and a long silent one are silence together when
+    /// the whole run is, whichever part holds the sound.
+    #[test]
+    fn parts_are_judged_as_one_run() {
+        let mut pulse = vec![0.0f32; 128];
+        pulse[0] = 0.02;
+        let rest = vec![0.0f32; 16_256];
+        assert!(is_silent_parts(&[&pulse, &rest]));
+        assert!(is_silent_parts(&[&rest, &pulse]));
+        assert!(!is_silent(&pulse));
+        assert!(!is_silent_parts(&[&[0.1; 128], &rest[..128]]));
+    }
+
     /// -70 dBFS RMS is the edge; a non-finite sample is never sound.
     #[test]
     fn silence_edge_and_non_finite() {
