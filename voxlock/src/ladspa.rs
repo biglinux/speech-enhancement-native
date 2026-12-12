@@ -54,7 +54,8 @@ const SLICE: usize = 3 * MAX_FRAMES * HOP;
 /// The cross-fade from the separated output to the passed-through input (8 ms).
 const FADE: f32 = 384.0;
 /// The cross-fade from the passed-through input to the separated output (125 ms),
-/// which starts over whenever the voice gate hears speech start: the separator
+/// which starts over from the input, once [`FADE`] reached it, whenever the voice
+/// gate hears speech start: the separator
 /// takes the soft start of a word, a breathy or unvoiced sound below the voice, for
 /// another sound and removes 8 to 40 dB of it, while the denoiser before it keeps
 /// it.
@@ -297,8 +298,8 @@ struct Instance {
     gain: f32,
     /// Whether the voice gate heard speech for the last output sample.
     speaking: bool,
-    /// A word started: the separated mix fades out before the input fades
-    /// in from it.
+    /// A word started: the mix fades to the input over [`FADE`], then back to
+    /// the separated output over [`ONSET_FADE`].
     onset: bool,
     first_run: bool,
     /// 16 kHz input and 48 kHz output samples since the activation.
