@@ -411,9 +411,9 @@ impl Drift {
     /// response moved and correct the read.
     pub fn sweep(&mut self) {
         // A sweep cleared partway, as a retarget does, read part of the
-        // response: the next one is whole.
+        // response and the blocks since: its evidence goes, the next is whole.
         if self.partitions < N {
-            self.clear_comparison();
+            self.clear_sweep();
             return;
         }
         if self.active < ACTIVE_BLOCKS {
