@@ -356,9 +356,13 @@ impl Drift {
         self.erle
     }
 
-    /// Whether the last judged sweep, within [`HOLD_FOR`], cancelled echo.
-    pub fn cancelled(&self) -> bool {
-        self.stream - self.erle_at <= HOLD_FOR && self.erle.is_some_and(|erle| erle >= CANCEL_DB)
+    /// Whether the last judged sweep, within [`HOLD_FOR`], cancelled echo;
+    /// `None` without such a sweep, as after a pause of the far end.
+    pub fn cancelled(&self) -> Option<bool> {
+        let erle = self
+            .erle
+            .filter(|_| self.stream - self.erle_at <= HOLD_FOR)?;
+        Some(erle >= CANCEL_DB)
     }
 
     /// Whether the filter cancels echo about as well as it has lately: the
@@ -668,5 +672,45 @@ mod tests {
                 "{from} -> {to}: measured {moved:.3}"
             );
         }
+    }
+
+    /// `blocks` blocks of far-end playback the filter cancelled by 20 dB.
+    fn cancelling(drift: &mut Drift, blocks: usize) {
+        let (far, mic) = (vec![0.3f32; M], vec![0.1f32; M]);
+        let residual = vec![0.01f32; M];
+        for _ in 0..blocks {
+            drift.block(&far, &mic, &residual, true);
+        }
+    }
+
+    /// Guards: regression: a cancelling verdict stands for [`HOLD_FOR`],
+    /// then none does, as after the far end paused.
+    #[test]
+    fn a_verdict_ages_out() {
+        let mut drift = Drift::new();
+        cancelling(&mut drift, ACTIVE_BLOCKS as usize);
+        sweep_of(&mut drift, &response(600.0));
+        drift.sweep();
+        assert_eq!(drift.cancelled(), Some(true));
+        for _ in 0..=(HOLD_FOR as usize / M) {
+            drift.advance_block();
+        }
+        assert_eq!(drift.cancelled(), None);
+    }
+
+    /// Guards: regression: a sweep a retarget cut short is not judged, and
+    /// the blocks it held go with it.
+    #[test]
+    fn a_cut_sweep_is_not_judged() {
+        let mut drift = Drift::new();
+        cancelling(&mut drift, ACTIVE_BLOCKS as usize);
+        sweep_of(&mut drift, &response(600.0));
+        // A retarget cleared the comparison halfway through.
+        drift.partitions = N / 2;
+        drift.sweep();
+        assert_eq!(drift.erle(), None);
+        sweep_of(&mut drift, &response(600.0));
+        drift.sweep();
+        assert_eq!(drift.erle(), None, "the cut sweep's blocks went with it");
     }
 }

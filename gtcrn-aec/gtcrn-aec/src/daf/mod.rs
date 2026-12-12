@@ -273,13 +273,13 @@ impl Daf {
             // not.
             let delay = e.lag_fine - self.cur_shift as f64;
             let held = self.drift.position().map(|at| at + self.drift.offset());
-            if e.confidence > G_CONF_THR
-                && self.drift.cancelled()
-                && held.is_some_and(|held| (delay - held).abs() <= MOVED as f64)
-            {
-                self.drift.estimate(delay);
-            } else {
-                self.drift.forget_estimates();
+            // Without a recent verdict, as when the far end resumes after a
+            // pause, an estimate at the held path neither counts nor clears.
+            let at_held = held.is_some_and(|held| (delay - held).abs() <= MOVED as f64);
+            match self.drift.cancelled() {
+                Some(true) if e.confidence > G_CONF_THR && at_held => self.drift.estimate(delay),
+                None if e.confidence > G_CONF_THR && at_held => {}
+                _ => self.drift.forget_estimates(),
             }
             self.learned |= self.drift.erle().is_some_and(|erle| erle >= LEARNED);
             self.follow_estimate(e);
