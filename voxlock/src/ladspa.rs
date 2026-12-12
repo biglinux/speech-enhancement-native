@@ -297,6 +297,9 @@ struct Instance {
     gain: f32,
     /// Whether the voice gate heard speech for the last output sample.
     speaking: bool,
+    /// A word started: the separated mix fades out before the input fades
+    /// in from it.
+    onset: bool,
     first_run: bool,
     /// 16 kHz input and 48 kHz output samples since the activation.
     low_at: i64,
@@ -388,6 +391,7 @@ impl Instance {
             lead: 0,
             gain: 0.0,
             speaking: false,
+            onset: false,
             first_run: true,
             low_at: 0,
             out_at: 0,
@@ -432,6 +436,7 @@ impl Instance {
         self.raw_gated = false;
         self.gain = 0.0;
         self.speaking = false;
+        self.onset = false;
         self.first_run = true;
         self.low_at = 0;
         self.out_at = 0;
@@ -679,7 +684,7 @@ impl Instance {
         for k in 0..n {
             let dry = std::mem::replace(&mut self.dry[self.dry_at], x[k]);
             self.dry_at = (self.dry_at + 1) % LATENCY;
-            let target = if self.queue_separated[self.head] {
+            let target = if self.queue_separated[self.head] && !self.onset {
                 1.0
             } else {
                 0.0
@@ -688,13 +693,18 @@ impl Instance {
             let heard_at = self.out_at - (self.lead + LATENCY) as i64;
             if self.raw_gated {
                 let speaking = self.voice_gate.open_over(heard_at, heard_at);
+                // A word's start fades in from the input: what is left of the
+                // separated mix goes first, in a fade, never in one sample.
                 if speaking && !self.speaking {
-                    self.wet = 0.0;
+                    self.onset = true;
                 }
                 self.speaking = speaking;
             }
             let step = (target - self.wet).clamp(-1.0 / FADE, 1.0 / ONSET_FADE);
             self.wet = (self.wet + step).clamp(0.0, 1.0);
+            if self.wet == 0.0 {
+                self.onset = false;
+            }
             let mut v = self.wet * self.queue[self.head] + (1.0 - self.wet) * dry;
             if self.raw_gated {
                 self.gain = self.voice_gate.gain(heard_at);
