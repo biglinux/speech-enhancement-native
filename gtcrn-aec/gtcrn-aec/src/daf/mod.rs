@@ -51,6 +51,10 @@ const MOVE_AFTER: u32 = 3;
 /// holds. A microphone played back or a voice the far end returns can lead
 /// as steadily, so whoever reloads on it limits how often.
 const LATE_AFTER: u32 = 6;
+/// How alike the reference must be to itself, across the distance from a
+/// lead to the causal echo's peak, for the lead to be that echo's alias: a
+/// reference that repeats (a loop, a held tone) leads by a period.
+const REPEATS: f64 = 0.5;
 /// A filter that cancelled this much echo (dB) learned a path worth keeping
 /// when the alignment moves away from it.
 const LEARNED: f64 = 12.0;
@@ -254,8 +258,10 @@ impl Daf {
 
     fn apply_estimate(&mut self, e: gcc::DelayEstimate) {
         self.gcc_conf = e.confidence;
+        let alias = e.confidence > G_CONF_THR
+            && self.reference_repeats((e.lag + e.early_lag).unsigned_abs() as usize) >= REPEATS;
         self.lead = match self.lead {
-            _ if !e.leads => None,
+            _ if !e.leads || alias => None,
             Some((lag, n)) if (lag - e.early_lag).abs() <= MOVED => {
                 Some((lag, n.saturating_add(1)))
             }
@@ -403,6 +409,25 @@ impl Daf {
         self.mic_ring[at..at + M].copy_from_slice(mic);
         self.ref_ring[at..at + M].copy_from_slice(reference);
         self.ring_pos = (at + M) % G_WIN;
+    }
+
+    /// How alike the reference in the observed window is to itself
+    /// `distance` samples apart, from -1 to 1; 0 where the window is too
+    /// short to tell.
+    fn reference_repeats(&self, distance: usize) -> f64 {
+        if distance == 0 || distance >= G_WIN {
+            return 0.0;
+        }
+        // Oldest first from `ring_pos`.
+        let at = |k: usize| f64::from(self.ref_ring[(self.ring_pos + k) % G_WIN]);
+        let (mut cross, mut late, mut early) = (0.0, 0.0, 0.0);
+        for k in distance..G_WIN {
+            let (x, y) = (at(k), at(k - distance));
+            cross += x * y;
+            late += x * x;
+            early += y * y;
+        }
+        cross / ((late * early).sqrt() + 1e-30)
     }
 
     /// Start an observation of the rings' window, effective at `seen`.

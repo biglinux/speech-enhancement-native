@@ -269,9 +269,9 @@ unsafe fn engine_from<'a>(object: *mut c_void) -> Option<&'a mut Guarded<Engine>
 }
 
 /// The notice file of the instance at `instance`, its folder made, so `run`
-/// only creates the file; `None` without an absolute `$XDG_RUNTIME_DIR`, for
-/// a path past [`LONGEST_NOTICE`], or when the folder cannot be made, which
-/// init reports.
+/// only creates the file; `None` without an absolute `$XDG_RUNTIME_DIR`, and,
+/// reported, for a path past [`LONGEST_NOTICE`] or a folder that cannot be
+/// made.
 fn late_notice(instance: usize) -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(LATE_NOTICES);
     if !dir.is_absolute() {
@@ -286,7 +286,15 @@ fn late_notice(instance: usize) -> Option<PathBuf> {
         return None;
     }
     let path = dir.join(format!("{}-{instance:x}", std::process::id()));
-    (path.as_os_str().len() <= LONGEST_NOTICE).then_some(path)
+    if path.as_os_str().len() > LONGEST_NOTICE {
+        let _ = writeln!(
+            std::io::stderr(),
+            "spa-aec-gtcrn: {} is too long to open without allocating: a late reference goes untold",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
 }
 
 /// # Safety

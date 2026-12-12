@@ -334,7 +334,7 @@ mod tests {
         let signal: Vec<f32> = (0..G_WIN + 3744)
             .map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed >> 9) as f32 / 8_388_608.0 - 1.0
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
             })
             .collect();
         let mic = &signal[3744..];

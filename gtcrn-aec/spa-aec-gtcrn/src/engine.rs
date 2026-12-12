@@ -954,13 +954,13 @@ mod late_reference_tests {
     use super::Engine;
     use std::path::PathBuf;
 
-    /// White noise at -16 dBFS, from a fixed seed.
+    /// White noise, zero mean, at -16 dBFS, from a fixed seed.
     fn noise(n: usize) -> Vec<f32> {
         let mut seed = 11u32;
         (0..n)
             .map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                ((seed >> 9) as f32 / 8_388_608.0 - 1.0) * 0.27
+                ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * 0.27
             })
             .collect()
     }
@@ -968,7 +968,11 @@ mod late_reference_tests {
     /// Eight seconds of the far end, its echo `lag` samples after it
     /// (negative: before it), each 480-sample block through `eng`.
     fn play(eng: &mut Engine, lag: isize) {
-        let far = noise(8 * 48_000 + 24_000);
+        play_far(eng, &noise(8 * 48_000 + 24_000), lag);
+    }
+
+    /// As [`play`], of `far`.
+    fn play_far(eng: &mut Engine, far: &[f32], lag: isize) {
         let start = 12_000;
         let far_end = &far[start..start + 8 * 48_000];
         let echo: Vec<f32> = (0..far_end.len())
@@ -1022,6 +1026,24 @@ mod late_reference_tests {
         );
         drop(eng);
         assert!(!path.exists(), "the notice outlived its engine");
+    }
+
+    /// A far end that loops every 250 ms, its echo 200 ms after it, leads
+    /// by the loop's period too: an alias of the echo, which leaves none.
+    #[test]
+    fn a_looping_far_end_leaves_none() {
+        let folder = Folder::new("loop");
+        let path = folder.notice();
+        let looped = noise(12_000);
+        let far: Vec<f32> = looped
+            .iter()
+            .copied()
+            .cycle()
+            .take(8 * 48_000 + 24_000)
+            .collect();
+        let mut eng = Engine::new(crate::test_model::model(), Some(path.clone())).unwrap();
+        play_far(&mut eng, &far, 9_600);
+        assert!(!path.exists(), "a notice for a looping far end");
     }
 
     #[test]
