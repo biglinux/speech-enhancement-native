@@ -684,11 +684,6 @@ impl Instance {
         for k in 0..n {
             let dry = std::mem::replace(&mut self.dry[self.dry_at], x[k]);
             self.dry_at = (self.dry_at + 1) % LATENCY;
-            let target = if self.queue_separated[self.head] && !self.onset {
-                1.0
-            } else {
-                0.0
-            };
             // Output `out_at` stands for `Raw` sample `out_at - lead - LATENCY`.
             let heard_at = self.out_at - (self.lead + LATENCY) as i64;
             if self.raw_gated {
@@ -700,6 +695,11 @@ impl Instance {
                 }
                 self.speaking = speaking;
             }
+            let target = if self.queue_separated[self.head] && !self.onset {
+                1.0
+            } else {
+                0.0
+            };
             let step = (target - self.wet).clamp(-1.0 / FADE, 1.0 / ONSET_FADE);
             self.wet = (self.wet + step).clamp(0.0, 1.0);
             if self.wet == 0.0 {
