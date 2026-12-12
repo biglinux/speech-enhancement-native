@@ -167,7 +167,7 @@ impl GccEstimator {
         }
         // A muted microphone holds no echo: its window would only fade the
         // evidence the cross spectrum holds.
-        if mic.iter().all(|part| ops::is_silent(part)) {
+        if ops::is_silent_parts(&mic) {
             return false;
         }
         // The window fills the first half of the zero-padded transform; the
