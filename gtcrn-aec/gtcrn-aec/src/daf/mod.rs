@@ -45,6 +45,9 @@ const MAX_READ_DELAY: f64 = (G_MAXLAG - 32) as f64;
 /// agree on it and the filter no longer holds the echo.
 const MOVED: i64 = 96;
 const MOVE_AFTER: u32 = 3;
+/// Observations in a row (3 s of the far end talking) that find the echo
+/// before the reference, after which the reference counts as late.
+const LATE_AFTER: u32 = 6;
 /// A filter that cancelled this much echo (dB) learned a path worth keeping
 /// when the alignment moves away from it.
 const LEARNED: f64 = 12.0;
@@ -136,6 +139,8 @@ pub struct Daf {
     left_hi: Vec<f32>,
     left_p: Vec<f32>,
     gcc_conf: f32,
+    /// Observations in a row that found the echo before the reference.
+    leads_in_a_row: u32,
     cur_shift: i64,
     gcc_locked: bool,
     n_seen: i64,
@@ -197,6 +202,7 @@ impl Daf {
             left_hi: vec![0.0; N * NB],
             left_p: vec![0.0; N * NB],
             gcc_conf: 0.0,
+            leads_in_a_row: 0,
             cur_shift: 0,
             gcc_locked: false,
             n_seen: 0,
@@ -218,6 +224,7 @@ impl Daf {
         self.learned = false;
         self.left = None;
         self.gcc_conf = 0.0;
+        self.leads_in_a_row = 0;
         self.cur_shift = 0;
         self.gcc_locked = false;
         self.n_seen = 0;
@@ -243,6 +250,11 @@ impl Daf {
 
     fn apply_estimate(&mut self, e: gcc::DelayEstimate) {
         self.gcc_conf = e.confidence;
+        self.leads_in_a_row = if e.leads {
+            self.leads_in_a_row.saturating_add(1)
+        } else {
+            0
+        };
         if self.gcc_locked {
             // Only estimates of the echo the filter holds tell the clocks'
             // rate; stray peaks in double talk or while the echo is gone do
@@ -399,6 +411,13 @@ impl Daf {
     #[cfg(test)]
     pub(crate) fn drift_rate(&self) -> f64 {
         self.drift.rate()
+    }
+
+    /// Whether the echo has kept arriving before the reference: the host
+    /// hands the reference late, which no filter can cancel, until it
+    /// realigns its buffers.
+    pub fn reference_late(&self) -> bool {
+        self.leads_in_a_row >= LATE_AFTER
     }
 
     /// Where the echo's direct path arrives now, in samples after the

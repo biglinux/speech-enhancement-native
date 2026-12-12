@@ -59,6 +59,11 @@ pub(super) struct DelayEstimate {
     pub lag_fine: f64,
     pub confidence: f32,
     pub locked: bool,
+    /// The echo arrives before the reference: the strongest confident peak
+    /// lies at a negative lag, where no filter can reach it. The host then
+    /// hands the reference late, as PipeWire's echo-cancel module does once
+    /// its reference ring reads past what was written.
+    pub leads: bool,
 }
 
 /// Accumulates the phase-normalized cross spectrum over successive windows,
@@ -251,6 +256,15 @@ impl GccEstimator {
             asum += self.corr[l].abs();
         }
         let conf = peak / (asum / G_MAXLAG as f32 + 1e-12);
+        // The transform's second half holds the negative lags, the echo
+        // before the reference.
+        let (mut early, mut early_sum) = (f32::MIN, 0.0f32);
+        for &value in &self.corr[G_NFFT - G_MAXLAG + 1..] {
+            early = early.max(value);
+            early_sum += value.abs();
+        }
+        let early_conf = early / (early_sum / (G_MAXLAG - 1) as f32 + 1e-12);
+        self.estimate.leads = early_conf > G_CONF_THR && early > peak;
         self.estimate.confidence = conf;
         self.estimate.lag = best as i64;
         self.estimate.lag_fine = best as f64;
@@ -302,6 +316,31 @@ mod tests {
         assert_eq!(
             gcc.estimate.shift, 4480,
             "5000 samples, 512 short, whole blocks"
+        );
+        assert!(!gcc.estimate.leads);
+    }
+
+    /// A microphone that holds the reference 3744 samples (234 ms at 16 kHz)
+    /// before the reference itself: the echo leads, and nothing locks on it.
+    #[test]
+    fn an_echo_before_its_reference_leads() {
+        let mut seed = 7u32;
+        let signal: Vec<f32> = (0..G_WIN + 3744)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 9) as f32 / 8_388_608.0 - 1.0
+            })
+            .collect();
+        let mic = &signal[3744..];
+        let reference = &signal[..G_WIN];
+        let mut gcc = GccEstimator::new();
+        assert!(gcc.start([mic, &[]], [reference, &[]], LOCK_AFTER));
+        assert!(gcc.advance(STEPS).is_some());
+        assert!(gcc.estimate.leads);
+        assert!(
+            gcc.estimate.confidence <= G_CONF_THR,
+            "{}",
+            gcc.estimate.confidence
         );
     }
 }

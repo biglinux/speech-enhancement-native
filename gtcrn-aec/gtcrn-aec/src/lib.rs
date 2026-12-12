@@ -246,6 +246,13 @@ impl Streamer {
         self.daf.echo_delay()
     }
 
+    /// Whether the echo has kept arriving before the reference, which the
+    /// host then hands late (see [`daf::Daf::reference_late`]).
+    #[must_use]
+    pub fn reference_late(&self) -> bool {
+        self.daf.reference_late()
+    }
+
     /// Whether the network rested on the last hop: its silence then says
     /// nothing about how much of the microphone was echo.
     #[must_use]
