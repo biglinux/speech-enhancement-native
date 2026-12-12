@@ -1,6 +1,11 @@
 //! The split-band canceller: the band up to 8 kHz through the neural model at
 //! 16 kHz, the band above through a linear adaptive filter, recombined at 48 kHz.
 
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
 use gtcrn_aec::fractional::{FractionalDelay, LOOKAHEAD};
 use gtcrn_aec::{Model, Streamer, hbaec::HbAec};
 use ops::resample::{Down3, Up3};
@@ -70,6 +75,11 @@ pub(crate) struct Engine {
     last_sample: f32,
     previous_mic_energy: f64,
     hb_blk: Vec<f32>, // reused per-block output
+    /// The file that tells BigSound the host hands the reference late (see
+    /// [`Self::tell_late`]); `None` without a runtime directory.
+    late_notice: Option<PathBuf>,
+    /// The notice was left since the engine last started.
+    late_told: bool,
 }
 
 // `init` builds the engine on the main thread and `run` uses it on the data
@@ -80,7 +90,7 @@ const _: () = {
 };
 
 impl Engine {
-    pub(crate) fn new(model: Model) -> Result<Self, String> {
+    pub(crate) fn new(model: Model, late_notice: Option<PathBuf>) -> Result<Self, String> {
         let streamer = Streamer::new(&model)?;
         // Reserve a complete hop before emitting audio. Starting empty inserts
         // zeros at callback boundaries until enough slack accumulates, making
@@ -128,6 +138,8 @@ impl Engine {
             last_sample: 0.0,
             previous_mic_energy: 0.0,
             hb_blk: vec![0.0; HB_BLOCK],
+            late_notice,
+            late_told: false,
         })
     }
 
@@ -167,6 +179,8 @@ impl Engine {
             last_sample,
             previous_mic_energy,
             hb_blk,
+            late_notice: _,
+            late_told,
         } = self;
         streamer.reset();
         down_mic.reset();
@@ -192,6 +206,7 @@ impl Engine {
         *hb_gain = 1.0;
         *hop_gain = [1.0; 4];
         *previous_mic_energy = 0.0;
+        *late_told = false;
     }
 
     /// High band (above ~8 kHz) of `hist[bi]`: the sample minus its zero-phase
@@ -292,6 +307,34 @@ impl Engine {
         if !self.hb_gain.is_finite() || out.iter().any(|v| !v.is_finite()) {
             self.reset();
             out.copy_from_slice(rec);
+        }
+        if !self.late_told && self.streamer.reference_late() {
+            self.late_told = true;
+            self.tell_late();
+        }
+    }
+
+    /// Leave the notice that the echo keeps arriving before its reference:
+    /// `module-echo-cancel` read its reference ring past what was written,
+    /// and only loading it again realigns the ring, which BigSound does on
+    /// the notice. The one file `run` writes, once per start; the path was
+    /// made at init and the open needs no allocation.
+    fn tell_late(&self) {
+        let Some(path) = &self.late_notice else {
+            return;
+        };
+        if let Err(error) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            // The PipeWire log, as for a fault; a failed write must not abort.
+            let _ = writeln!(
+                std::io::stderr(),
+                "spa-aec-gtcrn: cannot leave the late reference notice {}: {error}",
+                path.display()
+            );
         }
     }
 
@@ -410,9 +453,28 @@ impl Engine {
     }
 }
 
+impl Drop for Engine {
+    /// A notice left for this engine goes with it: the canceller it asked to
+    /// load again is gone already.
+    fn drop(&mut self) {
+        if self.late_told
+            && let Some(path) = &self.late_notice
+            && let Err(error) = std::fs::remove_file(path)
+            // BigSound took it already.
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "spa-aec-gtcrn: cannot remove {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
-    Engine::new(crate::test_model::model()).unwrap()
+    Engine::new(crate::test_model::model(), None).unwrap()
 }
 
 #[cfg(test)]
@@ -870,6 +932,78 @@ mod split_band_tests {
         assert!(
             keep_hi > 0.7,
             "rising near end lost its >8 kHz: {keep_hi:.2}x"
+        );
+    }
+}
+
+#[cfg(test)]
+mod late_reference_tests {
+    use super::Engine;
+    use std::path::PathBuf;
+
+    /// White noise at -16 dBFS, from a fixed seed.
+    fn noise(n: usize) -> Vec<f32> {
+        let mut seed = 11u32;
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 9) as f32 / 8_388_608.0 - 1.0) * 0.27
+            })
+            .collect()
+    }
+
+    /// Eight seconds of the far end, its echo `lag` samples after it
+    /// (negative: before it), each 480-sample block through `eng`.
+    fn play(eng: &mut Engine, lag: isize) {
+        let far = noise(8 * 48_000 + 24_000);
+        let start = 12_000;
+        let far_end = &far[start..start + 8 * 48_000];
+        let echo: Vec<f32> = (0..far_end.len())
+            .map(|i| 0.5 * far[(start as isize + i as isize - lag) as usize])
+            .collect();
+        let mut out = [0.0f32; 480];
+        for (m, r) in echo
+            .as_chunks::<480>()
+            .0
+            .iter()
+            .zip(far_end.as_chunks::<480>().0)
+        {
+            eng.run(m, r, &mut out);
+        }
+    }
+
+    fn notice(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("spa-aec-gtcrn-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notice");
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// Guards: regression: PipeWire's echo-cancel module handing the
+    /// reference 234 ms late, its ring read past what was written; the
+    /// notice is what makes BigSound load the canceller again.
+    #[test]
+    fn a_late_reference_leaves_a_notice() {
+        let path = notice("late");
+        let mut eng = Engine::new(crate::test_model::model(), Some(path.clone())).unwrap();
+        play(&mut eng, -11_232);
+        assert!(
+            path.exists(),
+            "no notice for an echo 234 ms before its reference"
+        );
+        drop(eng);
+        assert!(!path.exists(), "the notice outlived its engine");
+    }
+
+    #[test]
+    fn an_echo_after_its_reference_leaves_none() {
+        let path = notice("causal");
+        let mut eng = Engine::new(crate::test_model::model(), Some(path.clone())).unwrap();
+        play(&mut eng, 2_880);
+        assert!(
+            !path.exists(),
+            "a notice for an echo 60 ms after its reference"
         );
     }
 }
