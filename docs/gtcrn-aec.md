@@ -41,13 +41,93 @@ near-end quality matters.
 - Two dual-path grouped RNN blocks (intra bidirectional GRU, inter GRU, linear,
   LayerNorm).
 - Mirrored decoder with skip additions and a complex (re/im) mask.
-- DAF front end: a GCC-PHAT estimate of the bulk delay (up to 1 s, refined
-  every 0.5 s and locked once confident, after at least 3.5 s of audio), then a
-  partitioned frequency-domain Kalman filter steered by small GRUs, which
-  removes the linear echo before the network. Once locked, the delay is not
-  estimated again, as in LocalVQE: if the echo path's bulk delay later changes
-  (another output device, for instance), the Kalman filter's 1 s span absorbs
-  what it can until a numeric fault makes the DAF re-acquire the delay.
+- DAF front end: a GCC-PHAT estimate of the bulk delay (up to 1 s, observed
+  every 0.5 s and locked once confident, after at least 3.5 s of audio), then
+  a partitioned frequency-domain Kalman filter steered by small GRUs, which
+  removes the linear echo before the network. Where LocalVQE stops estimating
+  once locked, the estimate keeps running for the whole stream, its cross
+  spectrum forgetting old windows (about 2.5 s of memory); the phase
+  normalization makes it deaf to the echo's level. The reference is aligned
+  32 ms ahead of the locked delay, or half the delay when that is shorter,
+  to the block below, where LocalVQE aligns one 8 ms block ahead: an echo
+  that comes a little earlier stays within the filter's reach.
+- Clock drift (`src/daf/drift.rs`): when the output's clock and the
+  microphone's differ, the echo's delay moves steadily (about 3 ms a minute
+  measured on Bluetooth headphones), and the Kalman filter cannot follow a
+  moving path: on speech the echo removed fell from 43 dB to 25 dB at that
+  rate and to 11 dB at 30 ms a minute. Once locked, the reference is read at
+  a fractional delay through a 32-tap windowed sinc (`src/fractional.rs`)
+  that moves with the echo, so the filter sees a still path. The overlap-save
+  constraint hands over each partition's constrained spectrum once a sweep (a
+  second); their cross spectrum against the last sweep that cancelled echo,
+  summed over the partitions, is the correlation of the two impulse
+  responses, whose peak says how far the whole response moved. A room is
+  measured as one shape, so reflections as strong as the direct path change
+  nothing. Only sweeps in which the filter cancels at least 3 dB count: a
+  filter learning, holding noise or frozen by double talk says nothing of the
+  clocks. The rate is the slope of the echo's delay measured over the last
+  12 such sweeps; a fifth of the distance from where the path rests is
+  corrected per second since the last measurement, at most half of it at
+  once, so a far end that talks in short bursts, measured seconds apart, is
+  followed too. A delay 4 samples off that line, once the line is settled or
+  after sweeps that measured nothing, is a step: the path rests where it
+  went, and the rate is kept. While the filter lags a path that moves fast
+  (hundreds of ppm), it sees a share of the move; the delay estimates see
+  all of it, and a clear line through 8 s of the estimates near the echo the
+  filter cancels, away from the rate followed, sets the rate. The
+  interpolator needs 1 ms of delay: an echo shorter than that (a loopback of
+  the output) is read at whole samples. When the read can come no earlier at
+  its shift (it was locked for a shorter echo, or the echo drifted earlier
+  for long), it moves to a shift 32 ms before the echo and the filter learns
+  the path afresh there.
+- Echo jumps (`follow_estimate` in `src/daf/mod.rs`): a Bluetooth stack that
+  resyncs, or another output device, moves the echo at once. While the filter
+  cancels about as well as it has lately (within 18 dB of its best recent
+  sweep, judged in the last 4 s), nothing moves: a reference that repeats
+  itself (a phrase, a jingle) or near-end speech alike to the far end gives
+  the estimate confident peaks where no echo moved. Once it stops, three
+  confident estimates in a row more than 6 ms from where the filter holds the
+  echo move it: within the filter's first half the path rests there and the
+  filter relearns it with its uncertainty reset; elsewhere the reference is
+  read at the new delay and the filter starts afresh. The path left behind, if
+  the filter had learned it (12 dB), is kept, and an estimate that comes back
+  to it takes it back at once: an echo gone a while (the speakers muted) is
+  cancelled again as soon as it returns, wherever the estimate wandered
+  meanwhile, with the drift of the clocks' rate since. Double talk can still
+  move the alignment for a moment, when three stray estimates agree; the next
+  ones take the path back. Measured offline on speech with 45 ppm of drift, an
+  echo that comes 150 ms earlier is cancelled by 30 dB from 5 to 15 s after
+  the jump, and by 43 dB after that.
+- Residual echo suppression (`src/suppressor.rs`): Bluetooth headphones
+  and speakers move their playout by about a millisecond several times a
+  second, and a speaker close to the microphone clips it or plays distorted;
+  either leaves the linear filter, and the network it feeds, a few dB to
+  cancel. The network's output spectrum then goes through a suppressor that
+  works from power alone: per band (about a fifth of an octave), the echo
+  left is the reference's power around the echo's delay, with a 15 dB per
+  100 ms tail, times a coupling gain, the 85th percentile of the residual's
+  ratio to it. The coupling rises only while the residual's level follows
+  the far end's at the echo's delay over about 4 s, by a correlation 0.25
+  higher than 480 ms further back, so a near end talking over a far end the
+  microphone does not hear teaches it nothing and passes untouched; a
+  residual 10 dB under the echo expected lowers it anyway, so a speaker
+  turned down stops being suppressed. The correlation decides only after
+  2 s of frames and starts over when the echo's delay moves by more than a
+  hop. A frame where bands 11 dB over the echo expected carry 30% of the
+  power holds the near end, for 240 ms from that frame, and gets a Wiener
+  gain that subtracts half the estimate; any other frame subtracts one and
+  a half times it, which takes a band up to 2 dB over the echo expected to
+  -30 dB and leaves a near end as quiet as the echo in the bands where it
+  stands out.
+  A frame whose window holds two samples in a row at full scale at 48 kHz
+  while the far end plays is echo alone whatever the detector says, as in
+  WebRTC AEC3: speakers that clip the microphone compress the echo against
+  the reference, and a near end under that echo is lost already. Replayed
+  from headphones at full volume by the laptop's microphone, through this
+  plugin and the noise filter, the far end alone comes out 30-60 dB lower at
+  its loudest 1% (-59 to -87 dBFS against -28.5), a near end in double talk
+  keeps its SDR (15.1-15.5 dB against 15.1-15.8), and one as quiet as the
+  echo goes from -6 to +5 dB SDR.
 - Muted microphone: a 128-sample block below about -70 dBFS passes through
   the DAF unfiltered, and the Kalman filter and its controllers keep their
   state, so the echo path learned before a mute still cancels the first
@@ -86,9 +166,23 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
   (`gtcrn-aec/gtcrn-aec/src/hbaec.rs`) cancels echo from the loopback
   reference, and the result is added back. Its overlap-save constraint visits
   one of the 64 partitions per block, which keeps the adapting filter at about
-  2% of an i5-13400 core.
-- High-band duck: each hop's output-to-input amplitude ratio of the low band
-  drives the high band's gain, fully off at 0.15 or below and fully on at 0.45
+  2% of an i5-13400 core. Its 64 partitions cover 341 ms; once the DAF's
+  delay locks, the reference is read 3 × (the delay − 50 ms) back, moved by
+  the jumps and the drift, so an echo late by Bluetooth speakers and a room
+  stays within that span. The 16 kHz loop holds the delay to a few tenths of
+  a sample, a large phase error above 8 kHz, so under drift this band
+  cancels a few dB where a still path gets 15. A jump moves the read by a
+  delay the 16 kHz estimate knows only to a sample, so the filter learns
+  afresh after one. A block in which the filter would add energy (weights
+  frozen by double talk on a path that moved since, or a gain change) passes
+  through as it came.
+  Until the delay locks, and when it locks under 50 ms, the filter
+  reads from zero delay; a delay that drifts past that line moves it to the
+  aligned read once, where it learns afresh, and the aligned read is kept
+  while the delay stays locked.
+- High-band duck: each hop's output-to-input amplitude ratio of the low band,
+  against the input hop the output completes (the one before the newest, so
+  a rising word does not read as suppressed), drives the high band's gain, fully off at 0.15 or below and fully on at 0.45
   or above, smoothed over about 10 ms. Strong suppression means far-end echo
   dominates, so the high band is muted; near-end speech and double talk keep
   the low band and therefore the high band. A hop where the network rests

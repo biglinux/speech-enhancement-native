@@ -221,8 +221,12 @@ BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`. It resamples to 16 kHz, streams 
 the separator one hop to `MAX_FRAMES` frames per call, as many as the host's
 block completes under one decision, and resamples back, so the
 separated output stops at 7.6 kHz. While it does not separate, it passes the 48
-kHz input through as late as the separated output, at full bandwidth, and
-cross-fades between the two over 8 ms.
+kHz input through as late as the separated output, at full bandwidth. It fades
+to the input over 8 ms, and to the separated output over 125 ms, a fade that
+starts over whenever the voice gate on `Raw` hears speech start: the separator
+removes 8 to 42 dB of a word's soft start, a breathy or unvoiced sound below the
+voice, which the denoiser before it keeps, and the slower fade keeps it at the
+cost of another voice's first syllable.
 
 With the speech gate on, a frame is separated while Silero VAD hears speech,
 with the voice gate's decision at its normal sensitivity (speech opens it, 320

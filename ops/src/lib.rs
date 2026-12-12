@@ -164,7 +164,20 @@ pub fn atten_lim_from_db(db: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn is_silent(samples: &[f32]) -> bool {
-    let mean_square = samples.iter().map(|v| v * v).sum::<f32>() / (samples.len() as f32);
+    is_silent_parts(&[samples])
+}
+
+/// [`is_silent`] over `parts` taken as one run of samples.
+#[inline]
+#[must_use]
+pub fn is_silent_parts(parts: &[&[f32]]) -> bool {
+    let len: usize = parts.iter().map(|part| part.len()).sum();
+    let energy: f32 = parts
+        .iter()
+        .flat_map(|part| part.iter())
+        .map(|v| v * v)
+        .sum();
+    let mean_square = energy / (len as f32);
     !mean_square.is_finite() || mean_square < 1e-7
 }
 
@@ -499,6 +512,19 @@ pub fn log10_slice(out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A short loud part and a long silent one are silence together when
+    /// the whole run is, whichever part holds the sound.
+    #[test]
+    fn parts_are_judged_as_one_run() {
+        let mut pulse = vec![0.0f32; 128];
+        pulse[0] = 0.02;
+        let rest = vec![0.0f32; 16_256];
+        assert!(is_silent_parts(&[&pulse, &rest]));
+        assert!(is_silent_parts(&[&rest, &pulse]));
+        assert!(!is_silent(&pulse));
+        assert!(!is_silent_parts(&[&[0.1; 128], &rest[..128]]));
+    }
 
     /// -70 dBFS RMS is the edge; a non-finite sample is never sound.
     #[test]

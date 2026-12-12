@@ -76,3 +76,54 @@ fn invalid_samples_keep_state_clean() {
     assert!(y.iter().all(|v| v.is_finite()));
     assert!(!p.faulted());
 }
+/// Speech with digital silence between words, as a gated microphone or the echo
+/// canceller delivers it, keeps its soft parts: without the input floor the
+/// model cuts a quarter of these frames by more than 3 dB, with it 18%.
+#[test]
+fn speech_over_digital_silence_keeps_soft_parts() {
+    const FRAME: usize = 480;
+    let mut x: Vec<f32> = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/speech.pcm"
+    ))
+    .expect("testdata/speech.pcm")
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+    .collect();
+    let level =
+        |s: &[f32]| 10.0 * (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32 + 1e-20).log10();
+    let peak = x
+        .as_chunks::<FRAME>()
+        .0
+        .iter()
+        .map(|f| level(f))
+        .fold(f32::MIN, f32::max);
+    // The loudest frame at -30 dBFS, a quiet talker.
+    let gain = 10f32.powf((-30.0 - peak) / 20.0);
+    x.iter_mut().for_each(|v| *v *= gain);
+    let delay = dpdfnet_native::audio::LATENCY;
+    let mut input = x.clone();
+    input.resize(x.len() + delay, 0.0);
+    let mut y = vec![0.0; input.len()];
+    let mut p = AudioProcessor::new(load()).unwrap();
+    p.set_attenuation_db(48.0);
+    p.process(&input, &mut y);
+    let (mut speech, mut cut) = (0, 0);
+    for (a, b) in x
+        .as_chunks::<FRAME>()
+        .0
+        .iter()
+        .zip(y[delay..].as_chunks::<FRAME>().0)
+    {
+        if level(a) > -60.0 {
+            speech += 1;
+            cut += usize::from(level(b) < level(a) - 3.0);
+        }
+    }
+    assert!(
+        cut * 100 <= speech * 21,
+        "{cut} of {speech} speech frames cut by more than 3 dB"
+    );
+}

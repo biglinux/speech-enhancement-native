@@ -9,10 +9,12 @@
 pub mod daf;
 mod erb;
 mod fft;
+pub mod fractional;
 pub mod gguf;
 pub mod hbaec;
 pub mod model;
 pub mod stft;
+mod suppressor;
 #[cfg(test)]
 mod test_model;
 
@@ -67,6 +69,9 @@ pub struct Streamer {
     core: model::StreamCore,
     buf_e: [f32; 512],
     buf_y: [f32; 512],
+    /// The far end's last 512 samples, whose power the suppressor keeps.
+    buf_x: [f32; 512],
+    suppressor: suppressor::Suppressor,
     acc: [f32; 512],
     wenv: [f32; 512],
     pow: f32,
@@ -75,12 +80,46 @@ pub struct Streamer {
     win2: [f32; 512],
     /// Consecutive silent microphone hops ([`ops::is_silent`]).
     silent_hops: u32,
+    /// Frames left whose window holds a clipped microphone sample that the
+    /// adaptive filter took for echo ([`Streamer::mark_clipped`]).
+    clipped_hops: u32,
+    /// The next hop holds a clipped microphone sample, not judged yet.
+    clip_pending: bool,
 }
+
+/// The share of a clipped hop's energy the adaptive filter's echo estimate
+/// must carry for the clipping to be the echo's (-10 dB): a near end that
+/// clips the microphone over a weak echo keeps its voice. The linear
+/// estimate follows the reference whatever the converter cut.
+const CLIPPING_ECHO_SHARE: f32 = 0.1;
 
 /// Silent microphone hops (2 s) after which the network rests and the output
 /// is silence: a muted microphone has no voice to keep, whatever the far end
 /// plays.
 const SILENCE_SKIP_AFTER: u32 = 125;
+
+/// Where `samples` clip: each sample that follows one at the same rail of
+/// full scale (0.999 or more, which a float capture of a clipped integer
+/// converter reaches), `previous` being the sample before the first. A
+/// converter driven past its range holds its limit, where a loud but whole
+/// waveform only touches it.
+pub fn clips(previous: f32, samples: &[f32]) -> impl Iterator<Item = usize> + '_ {
+    let rail = |v: f32| {
+        if v >= 0.999 {
+            1
+        } else if v <= -0.999 {
+            -1
+        } else {
+            0
+        }
+    };
+    std::iter::once(previous)
+        .chain(samples.iter().copied())
+        .zip(samples)
+        .enumerate()
+        .filter(move |&(_, (before, &now))| rail(now) != 0 && rail(now) == rail(before))
+        .map(|(at, _)| at)
+}
 
 impl Streamer {
     pub const HOP: usize = 256;
@@ -93,6 +132,8 @@ impl Streamer {
             core: model::StreamCore::prepared(&m.net),
             buf_e: [0.0; 512],
             buf_y: [0.0; 512],
+            buf_x: [0.0; 512],
+            suppressor: suppressor::Suppressor::new(),
             acc: [0.0; 512],
             wenv: [0.0; 512],
             pow: 0.0,
@@ -102,6 +143,8 @@ impl Streamer {
                 .try_into()
                 .map_err(|_| "stft.win2 is not 512 samples")?,
             silent_hops: 0,
+            clipped_hops: 0,
+            clip_pending: false,
         })
     }
 
@@ -111,11 +154,15 @@ impl Streamer {
         self.core.reset();
         self.buf_e.fill(0.0);
         self.buf_y.fill(0.0);
+        self.buf_x.fill(0.0);
+        self.suppressor.reset();
         self.acc.fill(0.0);
         self.wenv.fill(0.0);
         self.pow = 0.0;
         self.pow_init = false;
         self.silent_hops = 0;
+        self.clipped_hops = 0;
+        self.clip_pending = false;
     }
 
     /// Process one hop of mic + far-end reference. A non-finite intermediate
@@ -131,6 +178,14 @@ impl Streamer {
         let mut e = [0.0f32; H];
         let mut yh = [0.0f32; H];
         self.daf.process(mic, reference, H, &mut e, &mut yh);
+        let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        // Judged on the hop that clipped: a talker over weak echo is kept,
+        // in this frame and the next, whatever the next hop holds.
+        if std::mem::take(&mut self.clip_pending)
+            && energy(&yh) >= CLIPPING_ECHO_SHARE * energy(mic)
+        {
+            self.clipped_hops = 2;
+        }
         // running RMS gain (EMA) toward the 0.05 training level
         let p = (e.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / H as f64) as f32;
         self.pow = if self.pow_init {
@@ -145,6 +200,11 @@ impl Streamer {
         self.buf_y.copy_within(H.., 0);
         self.buf_e[H..].copy_from_slice(&e);
         self.buf_y[H..].copy_from_slice(&yh);
+        self.buf_x.copy_within(H.., 0);
+        self.buf_x[H..].copy_from_slice(reference);
+        let (mut re_x, mut im_x) = ([0.0f32; 257], [0.0f32; 257]);
+        self.fft.analyze(&self.buf_x, &mut re_x, &mut im_x);
+        self.suppressor.push_reference(&re_x, &im_x);
         self.silent_hops = if ops::is_silent(mic) {
             self.silent_hops.saturating_add(1)
         } else {
@@ -159,6 +219,7 @@ impl Streamer {
         } else {
             self.enhance_frame(m, gain)
         };
+        self.clipped_hops = self.clipped_hops.saturating_sub(1);
         for ((acc, wenv), (&v, &w2)) in self
             .acc
             .iter_mut()
@@ -187,6 +248,28 @@ impl Streamer {
             return [0.0; H];
         }
         out
+    }
+
+    /// The microphone clipped within the next hop given to
+    /// [`Streamer::process_hop`] (see [`clips`]): that hop's frame and the
+    /// next, whose window still holds it, take the clip for echo while the
+    /// adaptive filter hears a loud echo in it.
+    pub fn mark_clipped(&mut self) {
+        self.clip_pending = true;
+    }
+
+    /// Where the echo's direct path arrives now, in 16 kHz samples after the
+    /// reference; `None` until the delay locks.
+    #[must_use]
+    pub fn echo_delay(&self) -> Option<f64> {
+        self.daf.echo_delay()
+    }
+
+    /// Whether the echo has kept arriving before the reference, which the
+    /// host then hands late (see [`daf::Daf::reference_late`]).
+    #[must_use]
+    pub fn reference_late(&self) -> bool {
+        self.daf.reference_late()
     }
 
     /// Whether the network rested on the last hop: its silence then says
@@ -223,6 +306,13 @@ impl Streamer {
             ore[f] = osp[f * 2];
             oim[f] = osp[f * 2 + 1];
         }
+        self.suppressor.apply(
+            &mut ore,
+            &mut oim,
+            gain,
+            self.daf.echo_delay(),
+            self.clipped_hops > 0,
+        );
         let mut ft = [0.0f32; 512];
         self.fft.synthesize(&ore, &oim, &mut ft);
         let inv = 1.0 / gain;
@@ -245,7 +335,12 @@ pub fn run_aec_stream(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f
         .iter()
         .zip(reference[..n].as_chunks().0)
         .zip(out.as_chunks_mut().0);
+    let mut previous = 0.0;
     for ((mic, reference), out) in hops {
+        if clips(previous, mic).next().is_some() {
+            s.mark_clipped();
+        }
+        previous = mic[Streamer::HOP - 1];
         *out = s.process_hop(m, mic, reference);
     }
     Ok(out)
@@ -603,6 +698,588 @@ mod tests {
             erle > 25.0,
             "streaming echo not cancelled, ERLE {erle:.1} dB"
         );
+    }
+
+    /// An echo that comes 25 ms earlier once the delay locked, as when the
+    /// output's clock drifts from the microphone's (Bluetooth: about 3 ms a
+    /// minute), is still cancelled: the alignment leaves room before the echo.
+    #[test]
+    fn earlier_echo_after_the_lock_is_cancelled() {
+        let m = test_model::model();
+        let n = 16000 * 10;
+        let reference: Vec<f32> = noise(n, 0x7a7a).iter().map(|v| 0.3 * v).collect();
+        let mic: Vec<f32> = (0..n)
+            .map(|i| {
+                let delay = if i < 16000 * 5 { 4800 } else { 4400 };
+                i.checked_sub(delay).map_or(0.0, |j| 0.5 * reference[j])
+            })
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        // The second half of the last 4 s: from 3 s after the change.
+        let last = n - 16000 * 4;
+        let erle = erle_db(&mic[last..], &out[last..]);
+        assert!(
+            erle > 25.0,
+            "an earlier echo not cancelled, ERLE {erle:.1} dB"
+        );
+    }
+
+    /// The reference `delay(i)` samples (fractional) late, halved: a 64-tap
+    /// Hann-windowed sinc, an oracle apart from the engine's interpolator.
+    fn drifting_echo(reference: &[f32], delay: impl Fn(usize) -> f64) -> Vec<f32> {
+        use std::f64::consts::PI;
+        (0..reference.len())
+            .map(|i| {
+                let pos = i as f64 - delay(i);
+                let base = pos.floor() as i64;
+                let mut acc = 0.0f64;
+                for j in base - 31..=base + 32 {
+                    let Some(&x) = usize::try_from(j).ok().and_then(|j| reference.get(j)) else {
+                        continue;
+                    };
+                    let t = j as f64 - pos;
+                    let sinc = if t == 0.0 {
+                        1.0
+                    } else {
+                        (PI * t).sin() / (PI * t)
+                    };
+                    acc += sinc * (0.5 + 0.5 * (PI * t / 32.0).cos()) * f64::from(x);
+                }
+                (0.5 * acc) as f32
+            })
+            .collect()
+    }
+
+    /// Clocks 500 ppm apart either way (30 ms a minute; Bluetooth headphones
+    /// measured about 45 ppm): over a minute's last 10 s the echo is cancelled
+    /// as the plain echo test asks; without the loop, by 7 dB.
+    #[test]
+    fn drifting_echo_is_cancelled() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = noise(n, 0x3c3c).iter().map(|v| 0.3 * v).collect();
+        for ppm in [500.0, -500.0] {
+            let mic = drifting_echo(&reference, |i| 4800.0 + ppm * 1e-6 * i as f64);
+            let out = run_aec_stream(&m, &mic, &reference).unwrap();
+            let erle = erle_over(&mic, &out, 40..60);
+            assert!(erle > 25.0, "{ppm} ppm, 50-60 s: ERLE {erle:.1} dB");
+        }
+    }
+
+    /// The clocks keep drifting while the far end is silent: 15 s of silence
+    /// at 500 ppm once the loop followed it, the near end talking, and from
+    /// 2 s after the far end talks again the echo is cancelled as the plain
+    /// echo test asks.
+    #[test]
+    fn drift_is_followed_through_far_end_silence() {
+        let m = test_model::model();
+        let n = 16000 * 64;
+        let mut reference: Vec<f32> = noise(n, 0x5a5a).iter().map(|v| 0.3 * v).collect();
+        reference[16000 * 45..16000 * 60].fill(0.0);
+        // The near end talks meanwhile, so the filter keeps running.
+        let near = noise(n, 0x6b6b);
+        let talk = |mut mic: Vec<f32>| {
+            for i in 16000 * 45..16000 * 60 {
+                mic[i] += 0.1 * near[i];
+            }
+            mic
+        };
+        let mic = talk(drifting_echo(&reference, |i| 4800.0 + 500e-6 * i as f64));
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 60..64);
+        assert!(erle > 25.0, "62-64 s: ERLE {erle:.1} dB");
+    }
+
+    /// The output's volume turned 14 dB down, then the echo jumping 40 ms
+    /// later, while the clocks drift 500 ppm: the weaker path is trusted
+    /// again once relearned, so the jump is followed, and from 5 s after it
+    /// the echo is cancelled as the plain echo test asks.
+    #[test]
+    fn echo_jump_after_a_volume_drop_is_followed() {
+        let m = test_model::model();
+        let n = 16000 * 50;
+        let reference: Vec<f32> = noise(n, 0x3c3c).iter().map(|v| 0.3 * v).collect();
+        let jump = |i: usize| if i >= 16000 * 35 { 640.0 } else { 0.0 };
+        let mut mic = drifting_echo(&reference, |i| 4800.0 + 500e-6 * i as f64 + jump(i));
+        for v in &mut mic[16000 * 20..] {
+            *v *= 0.2;
+        }
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        // `erle_db` scores the second half: 5 to 10 s after the jump.
+        let span = 16000 * 35..16000 * 45;
+        let erle = erle_db(&mic[span.clone()], &out[span]);
+        assert!(erle > 25.0, "jump after the volume drop: ERLE {erle:.1} dB");
+    }
+
+    /// ERLE over `span` seconds of a run, scored as `erle_db` scores: its
+    /// second half.
+    fn erle_over(mic: &[f32], out: &[f32], span: std::ops::Range<usize>) -> f64 {
+        let span = 16000 * span.start..16000 * span.end;
+        erle_db(&mic[span.clone()], &out[span])
+    }
+
+    /// An echo that moves 375 ms later with the clocks steady (another
+    /// output device) lands past the filter's middle: the read follows it
+    /// once, and the echo is cancelled again.
+    #[test]
+    fn jump_past_the_filter_middle_is_followed() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = noise(n, 0x4d4d).iter().map(|v| 0.3 * v).collect();
+        let mic = drifting_echo(
+            &reference,
+            |i| if i < 16000 * 30 { 4800.0 } else { 10800.0 },
+        );
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 40..60);
+        assert!(erle > 25.0, "50-60 s: ERLE {erle:.1} dB");
+    }
+
+    /// An echo that comes 150 ms earlier with the clocks steady is found
+    /// at its new place within seconds.
+    #[test]
+    fn earlier_jump_without_drift_is_followed() {
+        let m = test_model::model();
+        let n = 16000 * 45;
+        let reference: Vec<f32> = noise(n, 0x5e5e).iter().map(|v| 0.3 * v).collect();
+        let mic = drifting_echo(&reference, |i| if i < 16000 * 30 { 4800.0 } else { 2400.0 });
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 35..45);
+        assert!(erle > 25.0, "40-45 s: ERLE {erle:.1} dB");
+    }
+
+    /// An echo that comes 250 ms earlier, ahead of where the reference is
+    /// read, is out of the filter's reach: the delay is estimated again.
+    #[test]
+    fn echo_ahead_of_the_read_is_found_again() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = noise(n, 0x6f6f).iter().map(|v| 0.3 * v).collect();
+        let mic = drifting_echo(&reference, |i| if i < 16000 * 30 { 8000.0 } else { 4000.0 });
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 40..60);
+        assert!(erle > 25.0, "50-60 s: ERLE {erle:.1} dB");
+    }
+
+    /// A listener's microphone muted for 100 s while the far end talks and
+    /// the clocks drift 500 ppm: the read keeps following the clocks, and
+    /// the echo is cancelled once the microphone returns.
+    #[test]
+    fn drift_is_kept_through_a_muted_microphone() {
+        let m = test_model::model();
+        let n = 16000 * 140;
+        let reference: Vec<f32> = noise(n, 0x7a7b).iter().map(|v| 0.3 * v).collect();
+        let mut mic = drifting_echo(&reference, |i| 4800.0 + 500e-6 * i as f64);
+        mic[16000 * 20..16000 * 120].fill(0.0);
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 120..140);
+        assert!(erle > 25.0, "130-140 s: ERLE {erle:.1} dB");
+    }
+
+    /// A short echo (50 ms, wired speakers) drifting 500 ppm either way is
+    /// followed: the alignment leaves the read half the delay to move
+    /// earlier, here 20 ms of it in 40 s.
+    #[test]
+    fn short_echo_drift_is_followed() {
+        let m = test_model::model();
+        let n = 16000 * 40;
+        let reference: Vec<f32> = noise(n, 0x8c8c).iter().map(|v| 0.3 * v).collect();
+        for ppm in [500.0, -500.0] {
+            let mic = drifting_echo(&reference, |i| 800.0 + ppm * 1e-6 * i as f64);
+            let out = run_aec_stream(&m, &mic, &reference).unwrap();
+            let erle = erle_over(&mic, &out, 20..40);
+            assert!(erle > 25.0, "{ppm} ppm: ERLE {erle:.1} dB");
+        }
+    }
+
+    /// A fixed path whose strongest tap is not where the delay estimate put
+    /// the direct path (a weaker direct sound, a louder reflection 0.5 ms
+    /// later) is read at the rate the clocks have: none.
+    #[test]
+    fn fixed_dispersive_path_drifts_nowhere() {
+        let m = test_model::model();
+        let n = 16000 * 30;
+        let reference: Vec<f32> = noise(n, 0x9d9d).iter().map(|v| 0.3 * v).collect();
+        let taps = [(4800usize, 0.3f32), (4806, 0.4), (4808, 0.5), (4810, 0.4)];
+        let mic: Vec<f32> = (0..n)
+            .map(|i| {
+                taps.iter()
+                    .map(|&(d, g)| i.checked_sub(d).map_or(0.0, |j| g * reference[j]))
+                    .sum()
+            })
+            .collect();
+        let mut s = Streamer::new(&m).unwrap();
+        let mut out = vec![0.0f32; n];
+        let hops = mic
+            .as_chunks()
+            .0
+            .iter()
+            .zip(reference.as_chunks().0)
+            .zip(out.as_chunks_mut().0);
+        for ((mic, far), out) in hops {
+            *out = s.process_hop(&m, mic, far);
+        }
+        // The rate is fitted to measured delays, whose noise leaves it a few
+        // ppm about nothing: a hundredth of a sample a second.
+        let ppm = s.daf.drift_rate() * 1e6;
+        assert!(ppm.abs() < 5.0, "a fixed path read at {ppm:.2} ppm");
+        let erle = erle_over(&mic, &out, 10..30);
+        assert!(erle > 25.0, "20-30 s: ERLE {erle:.1} dB");
+    }
+
+    /// The output's volume turned 20 dB down with the clocks steady: the
+    /// quieter echo is still the same path, cancelled again within seconds,
+    /// never mistaken for an echo that left.
+    #[test]
+    fn deep_volume_drop_keeps_the_path() {
+        let m = test_model::model();
+        let n = 16000 * 40;
+        let reference: Vec<f32> = noise(n, 0xa1a1).iter().map(|v| 0.3 * v).collect();
+        let mut mic = drifting_echo(&reference, |_| 4800.0);
+        for v in &mut mic[16000 * 20..] {
+            *v *= 0.1;
+        }
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 20..30);
+        assert!(erle > 25.0, "25-30 s: ERLE {erle:.1} dB");
+    }
+
+    /// A microphone whose gate leaves 16 ms of digital silence every 0.8 s
+    /// while the clocks drift 500 ppm: the drift is still followed.
+    #[test]
+    fn drift_is_followed_through_gated_silences() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = noise(n, 0xb2b2).iter().map(|v| 0.3 * v).collect();
+        let mut mic = drifting_echo(&reference, |i| 4800.0 + 500e-6 * i as f64);
+        for start in (0..n - 256).step_by(12_800) {
+            mic[start..start + 256].fill(0.0);
+        }
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 40..60);
+        assert!(erle > 25.0, "50-60 s: ERLE {erle:.1} dB");
+    }
+
+    /// A Bluetooth stack that resyncs moves the echo at once: 40 ms later, then
+    /// 40 ms earlier, while the clocks drift 500 ppm. From 5 s after each jump
+    /// the echo is cancelled as the plain echo test asks.
+    #[test]
+    fn echo_jumps_under_drift_are_followed() {
+        let m = test_model::model();
+        let n = 16000 * 70;
+        let reference: Vec<f32> = noise(n, 0x1f1f).iter().map(|v| 0.3 * v).collect();
+        let jump = |i: usize| match i / 16000 {
+            0..30 => 0.0,
+            30..50 => 640.0,
+            _ => 0.0,
+        };
+        let mic = drifting_echo(&reference, |i| 4800.0 + 500e-6 * i as f64 + jump(i));
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        for (jumped, after) in [(30, "later"), (50, "earlier")] {
+            // `erle_db` scores the second half: 5 to 10 s after the jump.
+            let span = 16000 * jumped..16000 * (jumped + 10);
+            let erle = erle_db(&mic[span.clone()], &out[span]);
+            assert!(erle > 25.0, "{after} jump: ERLE {erle:.1} dB");
+        }
+    }
+
+    /// Independent noise whose level swings 4 times a second, as a talker's
+    /// does: the near end, or a voice that is no echo.
+    fn talker(n: usize, seed: u32) -> Vec<f32> {
+        noise(n, seed)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let swing = (std::f32::consts::TAU * 4.0 * i as f32 / 16000.0).sin();
+                0.1 * (0.5 + 0.5 * swing).powi(2) * v
+            })
+            .collect()
+    }
+
+    /// A room whose reflections carry 18 dB more energy than the direct
+    /// path, the clocks 45 ppm apart: the loop follows the whole response,
+    /// which keeps its shape, where its strongest tap hops between
+    /// reflections.
+    #[test]
+    fn reverberant_drift_is_followed() {
+        let m = test_model::model();
+        let n = 16000 * 90;
+        let reference: Vec<f32> = talker(n, 0x2e2e).iter().map(|v| 3.0 * v).collect();
+        let mut seed = 0x3f3fu32;
+        let mut uniform = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 9) as f32 / 8_388_608.0
+        };
+        // 2000 reflections over 300 ms, decaying 60 dB in 0.4 s.
+        let mut reflections: Vec<(usize, f32)> = (0..2000)
+            .map(|_| {
+                let at = 32 + (uniform() * 4800.0) as usize;
+                let sign = if uniform() < 0.5 { -1.0 } else { 1.0 };
+                (at, sign * 10f32.powf(-3.0 * at as f32 / 6400.0))
+            })
+            .collect();
+        let energy: f32 = reflections.iter().map(|(_, g)| g * g).sum();
+        let gain = (10f32.powf(1.8) / energy).sqrt();
+        for (_, g) in &mut reflections {
+            *g *= gain;
+        }
+        let room: Vec<f32> = (0..n)
+            .map(|i| {
+                reflections
+                    .iter()
+                    .filter_map(|&(at, g)| i.checked_sub(at).map(|j| g * reference[j]))
+                    .sum::<f32>()
+                    + reference[i]
+            })
+            .collect();
+        let mic: Vec<f32> = drifting_echo(&room, |i| 4800.0 + 45e-6 * i as f64)
+            .iter()
+            .map(|v| 0.1 * v)
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 60..90);
+        assert!(erle > 25.0, "75-90 s: ERLE {erle:.1} dB");
+    }
+
+    /// An echo 1 ms later, the clocks 45 ppm apart: a step the filter
+    /// relearns where it is, not a rate the read runs away with.
+    #[test]
+    fn small_jump_under_drift_is_relearned() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = noise(n, 0x4c4c).iter().map(|v| 0.3 * v).collect();
+        let mic = drifting_echo(&reference, |i| {
+            4800.0 + 45e-6 * i as f64 + if i < 16000 * 30 { 0.0 } else { 16.0 }
+        });
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 30..50);
+        assert!(erle > 25.0, "40-50 s: ERLE {erle:.1} dB");
+    }
+
+    /// The near end talks for 20 s before any echo, the clocks 45 ppm
+    /// apart: the filter holding no echo teaches the loop nothing, and the
+    /// echo is cancelled once it comes.
+    #[test]
+    fn echo_that_comes_late_is_cancelled() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = talker(n, 0x5d5d).iter().map(|v| 3.0 * v).collect();
+        let echo = drifting_echo(&reference, |i| 4800.0 + 45e-6 * i as f64);
+        let near = talker(n, 0x6e6e);
+        let mic: Vec<f32> = (0..n)
+            .map(|i| if i < 16000 * 20 { near[i] } else { echo[i] })
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 30..60);
+        assert!(erle > 25.0, "45-60 s: ERLE {erle:.1} dB");
+    }
+
+    /// The echo comes through another path for 30 s (another output
+    /// device), earlier than the filter reaches, then through the first
+    /// again: the path learned before is taken back at once instead of
+    /// learned again.
+    #[test]
+    fn echo_path_is_taken_back() {
+        let m = test_model::model();
+        let n = 16000 * 70;
+        let reference: Vec<f32> = talker(n, 0x7f7f).iter().map(|v| 3.0 * v).collect();
+        let first = drifting_echo(&reference, |i| 4800.0 + 45e-6 * i as f64);
+        let other = drifting_echo(&reference, |i| 2000.0 + 45e-6 * i as f64);
+        let mic: Vec<f32> = (0..n)
+            .map(|i| match i / 16000 {
+                30..60 => other[i],
+                _ => first[i],
+            })
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        // `erle_db` scores the second half: 3 to 6 s after the path returns.
+        let span = 16000 * 60..16000 * 66;
+        let erle = erle_db(&mic[span.clone()], &out[span]);
+        assert!(erle > 25.0, "63-66 s: ERLE {erle:.1} dB");
+    }
+
+    /// A Bluetooth stack resyncs from 500 ms to 200 ms while the far end
+    /// plays in bursts too short for a sweep to judge the filter: the
+    /// echo is found again at its new delay.
+    #[test]
+    fn resync_between_short_bursts_is_followed() {
+        let m = test_model::model();
+        let n = 16000 * 70;
+        let reference: Vec<f32> = noise(n, 0x9191)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let loud = i < 16000 * 20 || i % 16000 < 2500;
+                if loud { 0.3 * v } else { 0.0 }
+            })
+            .collect();
+        let mic = drifting_echo(&reference, |i| if i < 16000 * 30 { 8000.0 } else { 3200.0 });
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 50..70);
+        assert!(erle > 25.0, "60-70 s: ERLE {erle:.1} dB");
+    }
+
+    /// An echo with no delay at all (a loopback of the output) stays within
+    /// the filter's reach.
+    #[test]
+    fn echo_without_delay_is_cancelled() {
+        let m = test_model::model();
+        let n = 16000 * 20;
+        let reference: Vec<f32> = noise(n, 0xa2a2).iter().map(|v| 0.3 * v).collect();
+        let mic: Vec<f32> = reference.iter().map(|v| 0.5 * v).collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 10..20);
+        assert!(erle > 40.0, "15-20 s: ERLE {erle:.1} dB");
+    }
+
+    /// The far end talks in short bursts (0.15 s every 3 s) while the clocks
+    /// drift 45 ppm earlier: sweeps with too little of it to judge correct
+    /// nothing, and the read keeps the clocks' rate.
+    #[test]
+    fn bursty_far_end_drift_is_followed() {
+        let m = test_model::model();
+        let n = 16000 * 180;
+        let reference: Vec<f32> = talker(n, 0xb3b3)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| if i % 48000 < 2400 { 3.0 * v } else { 0.0 })
+            .collect();
+        // The room's noise at -66 dBFS keeps the filter running between bursts.
+        let room = noise(n, 0xb4b4);
+        let mic: Vec<f32> = drifting_echo(&reference, |i| 4800.0 - 45e-6 * i as f64)
+            .iter()
+            .zip(&room)
+            .map(|(echo, hiss)| echo + 8e-4 * hiss)
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 60..180);
+        assert!(erle > 25.0, "60-180 s: ERLE {erle:.1} dB");
+    }
+
+    /// Wired speakers 6 ms away, then a Bluetooth device 250 ms away whose
+    /// clock runs 100 ppm slow: the echo drifts earlier than where the read
+    /// was locked for the short path, and is followed all the same.
+    #[test]
+    fn echo_moved_from_a_short_path_drifts_earlier() {
+        let m = test_model::model();
+        let n = 16000 * 180;
+        let reference: Vec<f32> = noise(n, 0xc4c4).iter().map(|v| 0.3 * v).collect();
+        let mic = drifting_echo(&reference, |i| {
+            if i < 16000 * 30 {
+                96.0
+            } else {
+                4000.0 - 100e-6 * (i - 16000 * 30) as f64
+            }
+        });
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let erle = erle_over(&mic, &out, 120..180);
+        assert!(erle > 25.0, "150-180 s: ERLE {erle:.1} dB");
+    }
+
+    /// Noise in bursts of 100-400 ms with gaps of 50-300 ms, each burst at
+    /// its own level, as syllables come: unlike [`talker`], two seeds share
+    /// no rhythm, so one voice's envelope says nothing of another's.
+    fn speaker(n: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed ^ 0x9e37_79b9;
+        let mut uniform = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 9) as f32 / 8_388_608.0
+        };
+        let carrier = noise(n, seed);
+        let mut out = vec![0.0f32; n];
+        let mut i = 0;
+        while i < n {
+            let on = 1600 + (uniform() * 4800.0) as usize;
+            let level = 0.03 + 0.12 * uniform();
+            for (o, &c) in out[i..(i + on).min(n)].iter_mut().zip(&carrier[i..]) {
+                *o = level * c;
+            }
+            i += on + 800 + (uniform() * 4000.0) as usize;
+        }
+        out
+    }
+
+    /// Bluetooth playout that moves the echo half a millisecond either way
+    /// once a second, as measured on headphones over AAC and SBC-XQ: too fast
+    /// for the linear filter, which cancels a few dB of it, while the
+    /// suppressor takes the far end alone, which is most of it, down by power.
+    #[test]
+    fn echo_with_moving_playout_is_suppressed() {
+        let m = test_model::model();
+        let n = 16000 * 60;
+        let reference: Vec<f32> = speaker(n, 0x5d5d).iter().map(|v| 3.0 * v).collect();
+        let mic = drifting_echo(&reference, |i| {
+            4800.0 + 8.0 * (std::f64::consts::TAU * i as f64 / 16000.0).sin()
+        });
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        // `erle_over` scores the second half of the span: 40-60 s.
+        let erle = erle_over(&mic, &out, 20..60);
+        assert!(erle > 30.0, "40-60 s: ERLE {erle:.1} dB");
+    }
+
+    /// Laptop speakers by the microphone drive it past full scale: the echo
+    /// clips, and its power stops following the reference's, so frames
+    /// where the microphone clips while the far end plays are taken for echo
+    /// alone.
+    #[test]
+    fn clipped_echo_is_suppressed() {
+        let m = test_model::model();
+        let n = 16000 * 40;
+        let reference: Vec<f32> = speaker(n, 0x8a8a).iter().map(|v| 3.0 * v).collect();
+        let mic: Vec<f32> = drifting_echo(&reference, |_| 4800.0)
+            .iter()
+            .map(|v| (40.0 * v).clamp(-1.0, 1.0))
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        // `erle_over` scores the second half of the span: 20-40 s.
+        let erle = erle_over(&mic, &out, 0..40);
+        assert!(erle > 30.0, "20-40 s: ERLE {erle:.1} dB");
+    }
+
+    /// A loud near end clipping the microphone over a weak echo keeps its
+    /// voice: the clipping is not the echo's.
+    #[test]
+    fn clipping_talker_is_kept() {
+        let m = test_model::model();
+        let n = 16000 * 30;
+        let reference = speaker(n, 0x8a8a);
+        let echo = drifting_echo(&reference, |_| 960.0);
+        let voice = talker(n, 0x5b5b);
+        let mic: Vec<f32> = (0..n)
+            .map(|i| {
+                let near = if i >= n / 2 { 20.0 * voice[i] } else { 0.0 };
+                (0.05 * echo[i] + near).clamp(-1.0, 1.0)
+            })
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let span = n / 2..n;
+        let level = |x: &[f32]| {
+            x[span.clone()]
+                .iter()
+                .map(|v| f64::from(v * v))
+                .sum::<f64>()
+        };
+        let kept = 10.0 * (level(&out) / level(&mic)).log10();
+        assert!(kept > -6.0, "a clipping talker changed {kept:.1} dB");
+    }
+
+    /// Clipping is a converter held at one limit, two samples in a row; a
+    /// loud whole waveform that touches 0.96, a lone full-scale sample or a
+    /// swing from one rail to the other is not.
+    #[test]
+    fn clips_finds_held_full_scale() {
+        let sine: Vec<f32> = (0..480)
+            .map(|i| 0.96 * (std::f32::consts::TAU * i as f32 / 48.0).sin())
+            .collect();
+        assert_eq!(clips(0.0, &sine).count(), 0);
+        assert_eq!(clips(0.0, &[0.2, 1.0, 0.3, -1.0, 0.1]).count(), 0);
+        assert_eq!(clips(0.0, &[0.9995, -0.9995, 1.0, -1.0]).count(), 0);
+        assert_eq!(
+            clips(0.0, &[0.2, 1.0, 1.0, 0.4, -0.9995, -1.0]).collect::<Vec<_>>(),
+            [2, 5]
+        );
+        // The pair across a buffer's start counts.
+        assert_eq!(clips(1.0, &[1.0, 0.2]).collect::<Vec<_>>(), [0]);
     }
 
     /// After 2 s of a muted microphone the network rests and the output is

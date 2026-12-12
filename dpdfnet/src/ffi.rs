@@ -110,6 +110,8 @@ pub unsafe extern "C" fn dpdfnet_native_spectrum(
     unsafe { std::ptr::copy_nonoverlapping(input, spec.as_mut_ptr(), BINS * 2) };
     let _denormals = DenormalGuard::new();
     let finite = no_unwind(None, || {
+        // The reference has no input floor.
+        audio.model.set_input_floor(false);
         let y = audio.model.process_spectrum(&spec, 0.0);
         assert_eq!(y.len(), BINS * 2);
         // SAFETY: `output` covers BINS * 2 floats, `y` holds as many (asserted)

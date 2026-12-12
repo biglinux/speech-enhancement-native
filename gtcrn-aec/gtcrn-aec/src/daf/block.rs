@@ -537,6 +537,10 @@ impl Daf {
             self.hr[pi * NB..pi * NB + NB].copy_from_slice(&sc.hcr);
             self.hi[pi * NB..pi * NB + NB].copy_from_slice(&sc.hci);
             self.p_idx = (self.p_idx + 1) % N;
+            self.drift.partition(pi, &sc.hcr, &sc.hci);
+            if self.p_idx == 0 {
+                self.drift.sweep();
+            }
         }
         self.sc = sc;
     }

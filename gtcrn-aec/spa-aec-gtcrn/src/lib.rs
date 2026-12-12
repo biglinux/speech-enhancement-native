@@ -27,7 +27,10 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::fs::DirBuilder;
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
 use std::ptr;
 
 use gtcrn_aec::Model;
@@ -210,6 +213,12 @@ const EINVAL: c_int = 22;
 const ENOTSUP: c_int = 95;
 /// Names this plugin in its fault file.
 const LABEL: &CStr = c"spa_aec_gtcrn";
+/// Where, under `$XDG_RUNTIME_DIR`, an instance tells BigSound that the host
+/// hands its reference late; BigSound watches it (`bigsound-faults.path`).
+const LATE_NOTICES: &str = "bigsound/canceler";
+/// The longest notice path, in bytes, that std opens through a stack buffer:
+/// a longer one would allocate on the data thread, so it leaves none.
+const LONGEST_NOTICE: usize = 383;
 
 #[repr(C)]
 struct Handle {
@@ -259,6 +268,35 @@ unsafe fn engine_from<'a>(object: *mut c_void) -> Option<&'a mut Guarded<Engine>
     unsafe { plugin_guard::instance(h.engine) }
 }
 
+/// The notice file of the instance at `instance`, its folder made, so `run`
+/// only creates the file; `None` without an absolute `$XDG_RUNTIME_DIR`, and,
+/// reported, for a path past [`LONGEST_NOTICE`] or a folder that cannot be
+/// made.
+fn late_notice(instance: usize) -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(LATE_NOTICES);
+    if !dir.is_absolute() {
+        return None;
+    }
+    if let Err(error) = DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "spa-aec-gtcrn: cannot make {}: {error}",
+            dir.display()
+        );
+        return None;
+    }
+    let path = dir.join(format!("{}-{instance:x}", std::process::id()));
+    if path.as_os_str().len() > LONGEST_NOTICE {
+        let _ = writeln!(
+            std::io::stderr(),
+            "spa-aec-gtcrn: {} is too long to open without allocating: a late reference goes untold",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
+}
+
 /// # Safety
 /// `object` is null or an initialized `Handle` not used by another thread
 /// during the call; `args` as for [`dict_get`].
@@ -272,10 +310,11 @@ unsafe fn do_init(object: *mut c_void, args: *const spa_dict) -> c_int {
     }
     // SAFETY: forwarded from the caller.
     let path = unsafe { dict_get(args, "gtcrn.model") }.unwrap_or_else(|| DEFAULT_MODEL.into());
+    let notice = late_notice(object.addr());
     let mut failure = None;
     h.engine = plugin_guard::instantiate(LABEL, || {
         Model::load(&path)
-            .and_then(Engine::new)
+            .and_then(|model| Engine::new(model, notice))
             .map_err(|error| failure = Some(error))
             .ok()
     });

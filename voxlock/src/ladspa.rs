@@ -51,9 +51,15 @@ const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;
 /// Host samples handled at once, the separator's batch of hops; longer runs go
 /// in slices.
 const SLICE: usize = 3 * MAX_FRAMES * HOP;
-/// The cross-fade between the separated output and the passed-through input
-/// (8 ms).
+/// The cross-fade from the separated output to the passed-through input (8 ms).
 const FADE: f32 = 384.0;
+/// The cross-fade from the passed-through input to the separated output (125 ms),
+/// which starts over from the input, once [`FADE`] reached it, whenever the voice
+/// gate hears speech start: the separator
+/// takes the soft start of a word, a breathy or unvoiced sound below the voice, for
+/// another sound and removes 8 to 40 dB of it, while the denoiser before it keeps
+/// it.
+const ONSET_FADE: f32 = 6_000.0;
 /// A hop of this mean square or more (-60 dBFS) is audible after a denoiser: a
 /// voice it leaves, a distant one included; what it leaves of noise is quieter.
 const LOUD: f32 = 1e-6;
@@ -290,6 +296,11 @@ struct Instance {
     lead: usize,
     /// The voice gate's gain on the last output sample.
     gain: f32,
+    /// Whether the voice gate heard speech for the last output sample.
+    speaking: bool,
+    /// A word started: the mix fades to the input over [`FADE`], then back to
+    /// the separated output over [`ONSET_FADE`].
+    onset: bool,
     first_run: bool,
     /// 16 kHz input and 48 kHz output samples since the activation.
     low_at: i64,
@@ -315,7 +326,8 @@ struct Instance {
     /// while it does not separate, at full bandwidth.
     dry: Box<[f32; LATENCY]>,
     dry_at: usize,
-    /// The separated output's share of the output, sliding over [`FADE`] samples.
+    /// The separated output's share of the output, rising over [`ONSET_FADE`]
+    /// samples and falling over [`FADE`].
     wet: f32,
     /// Whether the separator rests because the worker thread fell behind.
     behind: bool,
@@ -379,6 +391,8 @@ impl Instance {
             raw_gated: false,
             lead: 0,
             gain: 0.0,
+            speaking: false,
+            onset: false,
             first_run: true,
             low_at: 0,
             out_at: 0,
@@ -422,6 +436,8 @@ impl Instance {
         self.voice_gate = VoiceGate::new(0.0, SLICE);
         self.raw_gated = false;
         self.gain = 0.0;
+        self.speaking = false;
+        self.onset = false;
         self.first_run = true;
         self.low_at = 0;
         self.out_at = 0;
@@ -669,19 +685,30 @@ impl Instance {
         for k in 0..n {
             let dry = std::mem::replace(&mut self.dry[self.dry_at], x[k]);
             self.dry_at = (self.dry_at + 1) % LATENCY;
-            let target = if self.queue_separated[self.head] {
+            // Output `out_at` stands for `Raw` sample `out_at - lead - LATENCY`.
+            let heard_at = self.out_at - (self.lead + LATENCY) as i64;
+            if self.raw_gated {
+                let speaking = self.voice_gate.open_over(heard_at, heard_at);
+                // A word's start fades in from the input: what is left of the
+                // separated mix goes first, in a fade, never in one sample.
+                if speaking && !self.speaking {
+                    self.onset = true;
+                }
+                self.speaking = speaking;
+            }
+            let target = if self.queue_separated[self.head] && !self.onset {
                 1.0
             } else {
                 0.0
             };
-            let step = (target - self.wet).clamp(-1.0 / FADE, 1.0 / FADE);
+            let step = (target - self.wet).clamp(-1.0 / FADE, 1.0 / ONSET_FADE);
             self.wet = (self.wet + step).clamp(0.0, 1.0);
+            if self.wet == 0.0 {
+                self.onset = false;
+            }
             let mut v = self.wet * self.queue[self.head] + (1.0 - self.wet) * dry;
             if self.raw_gated {
-                // Output `out_at` stands for `Raw` sample `out_at - lead - LATENCY`.
-                self.gain = self
-                    .voice_gate
-                    .gain(self.out_at - (self.lead + LATENCY) as i64);
+                self.gain = self.voice_gate.gain(heard_at);
                 v *= self.gain;
             }
             self.out_at += 1;
@@ -1520,6 +1547,36 @@ mod tests {
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    /// The separated output takes over gradually as speech starts, so a word's
+    /// first syllable is the input's: the separator removed 8 to 42 dB of the
+    /// soft starts of a recorded voice that the denoiser before it kept.
+    #[test]
+    fn speech_start_keeps_the_input() {
+        if skipped() {
+            return;
+        }
+        let mut x = vec![0.0f32; 48_000];
+        x.extend(speech(1));
+        let start = 48_000 + x[48_000..].iter().position(|v| v.abs() > 0.02).unwrap();
+        let controls = [(DEPTH_PORT, 40.0)];
+        let separated = run_with_raw(with_voice(), &x, &x, &controls, 480);
+        let passed = run_with_raw(passing(), &x, &x, &controls, 480);
+        let apart = |r: std::ops::Range<usize>| {
+            let gap: Vec<f32> = separated[r.clone()]
+                .iter()
+                .zip(&passed[r.clone()])
+                .map(|(a, b)| a - b)
+                .collect();
+            rms(&gap) / rms(&passed[r])
+        };
+        let at = start + LATENCY;
+        assert!(apart(at..at + 960) < 0.5, "the first 20 ms are the input's");
+        assert!(
+            apart(at + 14_400..at + 24_000) > 0.5,
+            "300 ms on, the separator's"
+        );
     }
 
     // `Raw` unplugged mid-stream is heard as silence: the gate, open on the speech

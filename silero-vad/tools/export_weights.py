@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Write the Silero VAD 16 kHz weights as the raw f32 blob the crate embeds.
 
-Input is `silero_vad_16k_op15.onnx` from the silero-vad 6.2.3 wheel (MIT,
-github.com/snakers4/silero-vad). Its weights equal the opset-16 ONNX and the
-TorchScript model's; the wheel's `silero_vad_16k.safetensors` holds a different
-checkpoint and must not be used. Tensors are written in `ORDER`, little-endian f32,
+Input is `silero_vad_16k_op15.onnx` from the silero-vad 6.3 wheel (MIT,
+github.com/snakers4/silero-vad), the model `tools/reference.py` takes the parity
+fixtures from. Tensors are written in `ORDER`, little-endian f32,
 with nothing between them; `src/lib.rs` slices them by the same shapes. Needs `onnx`.
 
     python3 export_weights.py silero_vad_16k_op15.onnx ../model/silero_vad_16k.bin

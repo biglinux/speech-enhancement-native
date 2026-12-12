@@ -1,5 +1,5 @@
 //! Fixed DPDFNet2/8-48k-HR topology, matched to Ceva commit 9bd9844a.
-use crate::{layers::*, weights::*};
+use crate::{audio::Analysis, layers::*, weights::*};
 pub const FFT: usize = 960;
 pub const HOP: usize = 480;
 pub const BINS: usize = 481;
@@ -72,9 +72,54 @@ impl DeepFilter {
     }
 }
 
+/// White noise at -80 dBFS that the model hears under the input but that never
+/// reaches the output. Over digital silence between words (a gated microphone,
+/// the echo canceller's output) the model cuts the soft parts of speech; over a
+/// floor like a real microphone's it keeps them, as it was trained to.
+struct InputFloor {
+    /// The input's own transform, so the noise's bins correlate across the
+    /// overlapping hops as a real floor's do.
+    analysis: Analysis,
+    hop: [f32; HOP],
+    rng: u64,
+    on: bool,
+}
+impl InputFloor {
+    const SEED: u64 = 0x5DEE_CE66_D1A4_F87D;
+    const RMS: f32 = 1e-4; // -80 dBFS
+    fn reset(&mut self) {
+        self.analysis.reset();
+        self.rng = Self::SEED;
+    }
+    /// The next hop of noise as an unnormalized spectrum; `None` if the
+    /// transform failed.
+    fn spectrum(&mut self) -> Option<&[f32]> {
+        let mut next = || {
+            // SplitMix64
+            self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for pair in self.hop.as_chunks_mut::<2>().0 {
+            // Box-Muller; u1 in (0, 1] keeps the logarithm finite.
+            let u1 = ((next() >> 40) + 1) as f32 / (1u64 << 24) as f32;
+            let u2 = (next() >> 40) as f32 / (1u64 << 24) as f32;
+            let r = Self::RMS * (-2.0 * u1.ln()).sqrt();
+            let (sin, cos) = (std::f32::consts::TAU * u2).sin_cos();
+            *pair = [r * cos, r * sin];
+        }
+        self.analysis.run(&self.hop)
+    }
+}
+
 /// Spectral features and the convolutions that open both encoder branches.
 pub(crate) struct Front {
     wnorm: f32,
+    /// Heard only by the features; `scaled`, which the mask and the deep filter
+    /// apply to, stays the input's.
+    floor: InputFloor,
     alpha: f32,
     beta: f32,
     eps: f32,
@@ -104,9 +149,19 @@ impl Front {
                 0.0
             };
         }
+        // A failed transform poisons the features, so the hop fails as one whose
+        // input transform failed: the engine restarts the model and passes it dry.
+        const FAILED: [f32; BINS * 2] = [f32::NAN; BINS * 2];
+        let floor = self
+            .floor
+            .on
+            .then(|| self.floor.spectrum().unwrap_or(&FAILED));
         for f in 0..BINS {
-            let re = self.scaled[2 * f];
-            let im = self.scaled[2 * f + 1];
+            let (mut re, mut im) = (self.scaled[2 * f], self.scaled[2 * f + 1]);
+            if let Some(n) = floor {
+                re += n[2 * f] * self.wnorm;
+                im += n[2 * f + 1] * self.wnorm;
+            }
             let mag = (re * re + im * im).sqrt();
             // 10*log10 of the magnitude, as upstream computes it; 20*log10 would
             // not match the trained model.
@@ -130,6 +185,7 @@ impl Front {
         self.df1.forward(View::frame(self.df0.output(), DF_BINS, C));
     }
     fn reset(&mut self) {
+        self.floor.reset();
         self.mu.copy_from_slice(&self.mu0);
         self.s.copy_from_slice(&self.s0);
         self.mag_hist.reset();
@@ -333,10 +389,17 @@ impl Model {
             require(l.input == i && l.output == o, "network squeezed mismatch")?;
             Ok(l)
         }
+        let floor_analysis = Analysis::new(&window)?;
         let mut model = Self {
             window,
             front: Front {
                 wnorm,
+                floor: InputFloor {
+                    analysis: floor_analysis,
+                    hop: [0.0; HOP],
+                    rng: InputFloor::SEED,
+                    on: false,
+                },
                 alpha,
                 beta,
                 eps,
@@ -396,7 +459,9 @@ impl Model {
                 out: vec![0.0; BINS * 2],
             },
         };
-        // Touches every buffer before the first real frame.
+        // Touches every buffer, and the floor's generator, before the first real
+        // frame.
+        model.set_input_floor(true);
         let silence = [0.0f32; BINS * 2];
         require(
             model
@@ -405,6 +470,7 @@ impl Model {
                 .all(|v| v.is_finite()),
             "model produced non-finite output during initialization",
         )?;
+        model.set_input_floor(false);
         model.reset();
         Ok(model)
     }
@@ -453,6 +519,12 @@ impl Model {
     #[cfg(test)]
     pub(crate) fn recurrent_state(&mut self) -> &mut [f32] {
         &mut self.front.mu
+    }
+    /// Whether the features hear the -80 dBFS floor under the input: the
+    /// streaming engines turn it on; off, the model is Ceva's, as the reference
+    /// comparison needs. Takes effect from the next hop.
+    pub fn set_input_floor(&mut self, on: bool) {
+        self.front.floor.on = on;
     }
     pub fn reset(&mut self) {
         self.front.reset();
