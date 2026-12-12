@@ -83,7 +83,16 @@ pub struct Streamer {
     /// Frames left whose window holds a clipped microphone sample
     /// ([`Streamer::mark_clipped`]).
     clipped_hops: u32,
+    /// The adaptive filter's echo estimate carried [`CLIPPING_ECHO_SHARE`]
+    /// of the last hop's microphone.
+    echo_heard: bool,
 }
+
+/// The share of a clipped hop's energy the adaptive filter's echo estimate
+/// must carry for the clipping to be the echo's (-10 dB): a near end that
+/// clips the microphone over a weak echo keeps its voice. The linear
+/// estimate follows the reference whatever the converter cut.
+const CLIPPING_ECHO_SHARE: f32 = 0.1;
 
 /// Silent microphone hops (2 s) after which the network rests and the output
 /// is silence: a muted microphone has no voice to keep, whatever the far end
@@ -136,6 +145,7 @@ impl Streamer {
                 .map_err(|_| "stft.win2 is not 512 samples")?,
             silent_hops: 0,
             clipped_hops: 0,
+            echo_heard: false,
         })
     }
 
@@ -153,6 +163,7 @@ impl Streamer {
         self.pow_init = false;
         self.silent_hops = 0;
         self.clipped_hops = 0;
+        self.echo_heard = false;
     }
 
     /// Process one hop of mic + far-end reference. A non-finite intermediate
@@ -168,6 +179,8 @@ impl Streamer {
         let mut e = [0.0f32; H];
         let mut yh = [0.0f32; H];
         self.daf.process(mic, reference, H, &mut e, &mut yh);
+        let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        self.echo_heard = energy(&yh) >= CLIPPING_ECHO_SHARE * energy(mic);
         // running RMS gain (EMA) toward the 0.05 training level
         let p = (e.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / H as f64) as f32;
         self.pow = if self.pow_init {
@@ -234,7 +247,8 @@ impl Streamer {
 
     /// The microphone clipped within the next hop given to
     /// [`Streamer::process_hop`] (see [`clips`]): that hop's frame and the
-    /// next, whose window still holds it, take the clip for echo.
+    /// next, whose window still holds it, take the clip for echo while the
+    /// adaptive filter hears a loud echo in it.
     pub fn mark_clipped(&mut self) {
         self.clipped_hops = 2;
     }
@@ -292,7 +306,7 @@ impl Streamer {
             &mut oim,
             gain,
             self.daf.echo_delay(),
-            self.clipped_hops > 0,
+            self.clipped_hops > 0 && self.echo_heard,
         );
         let mut ft = [0.0f32; 512];
         self.fft.synthesize(&ore, &oim, &mut ft);
@@ -1215,6 +1229,33 @@ mod tests {
         // `erle_over` scores the second half of the span: 20-40 s.
         let erle = erle_over(&mic, &out, 0..40);
         assert!(erle > 30.0, "20-40 s: ERLE {erle:.1} dB");
+    }
+
+    /// A loud near end clipping the microphone over a weak echo keeps its
+    /// voice: the clipping is not the echo's.
+    #[test]
+    fn clipping_talker_is_kept() {
+        let m = test_model::model();
+        let n = 16000 * 30;
+        let reference = speaker(n, 0x8a8a);
+        let echo = drifting_echo(&reference, |_| 960.0);
+        let voice = talker(n, 0x5b5b);
+        let mic: Vec<f32> = (0..n)
+            .map(|i| {
+                let near = if i >= n / 2 { 20.0 * voice[i] } else { 0.0 };
+                (0.05 * echo[i] + near).clamp(-1.0, 1.0)
+            })
+            .collect();
+        let out = run_aec_stream(&m, &mic, &reference).unwrap();
+        let span = n / 2..n;
+        let level = |x: &[f32]| {
+            x[span.clone()]
+                .iter()
+                .map(|v| f64::from(v * v))
+                .sum::<f64>()
+        };
+        let kept = 10.0 * (level(&out) / level(&mic)).log10();
+        assert!(kept > -6.0, "a clipping talker changed {kept:.1} dB");
     }
 
     /// Clipping is a converter held at one limit, two samples in a row; a
