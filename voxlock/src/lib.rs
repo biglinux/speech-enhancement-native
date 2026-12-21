@@ -19,14 +19,13 @@ mod bundle;
 pub mod diarize;
 mod enroll;
 mod ladspa;
-mod linear;
 mod math;
 mod placement;
 mod separator;
 mod stream;
-mod tensors;
 mod voice_source;
 
+use ops::safetensors::Tensors;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::io::Read;
 use std::path::Path;
@@ -77,7 +76,7 @@ enum EnrollWeights {
     /// Read at each enrollment from the file the model loaded, which stays
     /// open: a model replaced on disk enrolls from the same file as its
     /// separator.
-    OnDemand(tensors::Tensors),
+    OnDemand(Tensors),
 }
 
 impl Model {
@@ -100,12 +99,12 @@ impl Model {
     }
 
     fn read(path: &Path, head: bool) -> Result<Self, String> {
-        Self::from_tensors(tensors::Tensors::read(path)?, head)
+        Self::from_tensors(Tensors::read(path)?, head)
     }
 
     /// Where every `Model` is built, so that one existing proves the CPU runs the
     /// separator's kernels.
-    fn from_tensors(t: tensors::Tensors, head: bool) -> Result<Self, String> {
+    fn from_tensors(t: Tensors, head: bool) -> Result<Self, String> {
         cpu_support()?;
         let sep = separator::Weights::load(&t)?;
         // Loaded once either way, so a file that cannot enroll is refused here.
@@ -320,12 +319,12 @@ mod tests {
 
     /// A model of deterministic weights the shape of the release checkpoint's.
     pub fn synthetic_model() -> Model {
-        Model::from_tensors(tensors::Tensors::synthetic(), false).unwrap()
+        Model::from_tensors(Tensors::synthetic(), false).unwrap()
     }
 
     /// As [`synthetic_model`], with the embedding head.
     pub fn synthetic_embedder() -> Model {
-        Model::from_tensors(tensors::Tensors::synthetic(), true).unwrap()
+        Model::from_tensors(Tensors::synthetic(), true).unwrap()
     }
 
     /// Whether the calling test must return at once, this CPU being unable to run
@@ -461,7 +460,7 @@ mod tests {
     // A model is built exactly where the CPU can run it, whichever CPU this is.
     #[test]
     fn model_needs_its_cpu() {
-        let built = Model::from_tensors(tensors::Tensors::synthetic(), false);
+        let built = Model::from_tensors(Tensors::synthetic(), false);
         assert_eq!(built.is_ok(), cpu_support().is_ok());
     }
 

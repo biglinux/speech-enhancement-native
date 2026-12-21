@@ -20,5 +20,8 @@ realfft = "3.5"
 serde_json = "1"
 silero-vad = { path = "../silero-vad" }
 
+[dev-dependencies]
+ops = { path = "../ops", features = ["synthetic-weights"] }
+
 [lints]
 workspace = true

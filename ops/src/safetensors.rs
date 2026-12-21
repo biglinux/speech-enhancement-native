@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-/// The release checkpoint is 109 MB; anything far larger is not a VoxLock model.
+/// The largest checkpoint an engine reads is 233 MB; anything far larger is no
+/// model of theirs.
 const FILE_LIMIT: u64 = 512 << 20;
 const HEADER_LIMIT: usize = 16 << 20;
 
@@ -22,26 +23,34 @@ struct Entry {
 /// it makes, or a test's buffer.
 enum Source {
     File(std::fs::File, u64),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "synthetic-weights"))]
     Memory(Vec<u8>, usize),
 }
 
+/// The index of a safetensors file, read one tensor at a time.
 pub struct Tensors {
     source: Source,
     index: HashMap<String, Entry>,
+    /// The string values of the header's `__metadata__`.
+    metadata: HashMap<String, String>,
     /// Test weights: any name gives deterministic values scaled to its fan-in.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "synthetic-weights"))]
     synthetic: bool,
 }
 
 impl Tensors {
+    /// Indexes the safetensors file at `path`; tensors are read when asked for.
+    ///
+    /// # Errors
+    /// If the file cannot be read, exceeds 512 MB, or its header is not a valid
+    /// safetensors index of tensors inside the file.
     pub fn read(path: &Path) -> Result<Self, String> {
         let failed = |e: String| format!("{}: {e}", path.display());
         let file = std::fs::File::open(path).map_err(|e| failed(e.to_string()))?;
         let len = file.metadata().map_err(|e| failed(e.to_string()))?.len();
         if len > FILE_LIMIT {
             return Err(failed(format!(
-                "more than {FILE_LIMIT} bytes, not a VoxLock model"
+                "more than {FILE_LIMIT} bytes, not a model of these engines"
             )));
         }
         let mut head = [0u8; 8];
@@ -51,11 +60,12 @@ impl Tensors {
         let mut header = vec![0u8; n];
         file.read_exact_at(&mut header, 8)
             .map_err(|e| failed(e.to_string()))?;
-        let index = index_of(&header, len - 8 - n as u64).map_err(failed)?;
+        let (index, metadata) = index_of(&header, len - 8 - n as u64).map_err(failed)?;
         Ok(Self {
             source: Source::File(file, 8 + n as u64),
             index,
-            #[cfg(test)]
+            metadata,
+            #[cfg(any(test, feature = "synthetic-weights"))]
             synthetic: false,
         })
     }
@@ -67,26 +77,32 @@ impl Tensors {
             .and_then(|b| b.try_into().ok())
             .ok_or("not a safetensors file")?;
         let n = header_len(head, bytes.len() as u64)?;
-        let index = index_of(&bytes[8..8 + n], (bytes.len() - 8 - n) as u64)?;
+        let (index, metadata) = index_of(&bytes[8..8 + n], (bytes.len() - 8 - n) as u64)?;
         Ok(Self {
             source: Source::Memory(bytes, 8 + n),
             index,
+            metadata,
             synthetic: false,
         })
     }
 
-    #[cfg(test)]
+    /// Weights for tests: any name gives deterministic values scaled to its fan-in.
+    #[cfg(any(test, feature = "synthetic-weights"))]
     pub fn synthetic() -> Self {
         Self {
             source: Source::Memory(Vec::new(), 0),
             index: HashMap::new(),
+            metadata: HashMap::new(),
             synthetic: true,
         }
     }
 
     /// The f32 tensor `name`, which must have exactly `shape`.
+    ///
+    /// # Errors
+    /// If the tensor is missing, is not F32 of exactly `shape`, or cannot be read.
     pub fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "synthetic-weights"))]
         if self.synthetic {
             let mut seed = name.bytes().fold(0x811c_9dc5_u32, |h, b| {
                 (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
@@ -119,6 +135,10 @@ impl Tensors {
     /// The matrix `name` shaped `shape`, its axes after the first taken as columns,
     /// quantized per row: as a bundle stores it, in `name.q` and `name.scale`, or
     /// from the f32 tensor.
+    ///
+    /// # Errors
+    /// If the tensor is missing, has another shape or no columns, or a stored int8
+    /// matrix has a row that is not one the engine writes.
     pub fn int8(&self, name: &str, shape: &[usize]) -> Result<Int8, String> {
         let (rows, cols) = (shape[0], value_count(name, &shape[1..])?);
         // With a column, every row has a value in the file, whose size bounds them.
@@ -178,9 +198,15 @@ impl Tensors {
                     .map_err(|err| format!("reading a tensor: {err}"))?;
                 Ok(bytes)
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "synthetic-weights"))]
             Source::Memory(bytes, base) => Ok(bytes[base + e.start..base + e.end].to_vec()),
         }
+    }
+
+    /// The string value of `key` in the header's `__metadata__`.
+    #[must_use]
+    pub fn metadata(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).map(String::as_str)
     }
 
     /// Every tensor's name, dtype and shape, in name order.
@@ -195,6 +221,9 @@ impl Tensors {
     }
 
     /// The bytes of tensor `name` as the file stores them.
+    ///
+    /// # Errors
+    /// If the tensor is missing or cannot be read.
     pub fn raw(&self, name: &str) -> Result<Vec<u8>, String> {
         let e = self
             .index
@@ -202,6 +231,89 @@ impl Tensors {
             .ok_or_else(|| format!("tensor {name} is missing"))?;
         self.range(e)
     }
+}
+
+/// How [`write_bundle`] stores one tensor of a checkpoint.
+pub enum Stored {
+    /// Left out: no loader reads it.
+    Dropped,
+    Copied,
+    /// As the int8 rows [`Tensors::int8`] makes of it, `name.q` and
+    /// `name.scale`, which it reads back to the same bits.
+    Int8,
+}
+
+/// Writes `checkpoint` to `out`, replacing it: its metadata, and each tensor as
+/// `store` says by its name, dtype and shape.
+///
+/// # Errors
+/// If the checkpoint cannot be read, a tensor to store as int8 is not an f32
+/// matrix, or writing `out` fails.
+pub fn write_bundle(
+    checkpoint: &Path,
+    out: &Path,
+    store: impl Fn(&str, &str, &[usize]) -> Stored,
+) -> Result<(), String> {
+    let t = Tensors::read(checkpoint)?;
+    let mut header = serde_json::Map::new();
+    if !t.metadata.is_empty() {
+        let mut metadata: Vec<_> = t.metadata.iter().collect();
+        metadata.sort();
+        let metadata: serde_json::Map<_, _> = metadata
+            .into_iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+        header.insert("__metadata__".into(), metadata.into());
+    }
+    let mut data = Vec::new();
+    let mut put = |name: String, dtype: &str, shape: &[usize], bytes: &[u8]| {
+        let entry = serde_json::json!({
+            "dtype": dtype,
+            "shape": shape,
+            "data_offsets": [data.len(), data.len() + bytes.len()],
+        });
+        header.insert(name, entry);
+        data.extend_from_slice(bytes);
+    };
+    for (name, dtype, shape) in t.entries() {
+        match store(name, dtype, shape) {
+            Stored::Dropped => {}
+            Stored::Copied => put(name.to_owned(), dtype, shape, &t.raw(name)?),
+            Stored::Int8 => {
+                if dtype != "F32" || shape.len() < 2 {
+                    return Err(format!("tensor {name}: {dtype} {shape:?} is no f32 matrix"));
+                }
+                let m = t.int8(name, shape)?;
+                let q: Vec<u8> = m.q.iter().map(|&v| v as u8).collect();
+                let scale: Vec<u8> = m.scale.iter().flat_map(|v| v.to_le_bytes()).collect();
+                put(format!("{name}.q"), "I8", &[m.rows, m.cols], &q);
+                put(format!("{name}.scale"), "F32", &[m.rows], &scale);
+            }
+        }
+    }
+    let mut head = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    // The format pads the header with spaces to an 8-byte boundary.
+    head.resize(head.len().next_multiple_of(8), b' ');
+    let mut file = (head.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(&head);
+    file.extend_from_slice(&data);
+    // Made new beside `out` for this process alone, so neither the checkpoint
+    // nor another conversion's file is overwritten or renamed away.
+    let tmp = out.with_added_extension(format!("{}.tmp", std::process::id()));
+    let failed = |e: std::io::Error| format!("{}: {e}", out.display());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(failed)?;
+    // Removed on failure only once this call made it: one that exists
+    // already is another's.
+    let written =
+        std::io::Write::write_all(&mut f, &file).and_then(|()| std::fs::rename(&tmp, out));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(failed)
 }
 
 /// The header's length, from the file's first 8 bytes, within a file of `len`.
@@ -213,15 +325,25 @@ fn header_len(head: [u8; 8], len: u64) -> Result<usize, String> {
     Ok(n as usize)
 }
 
+/// The tensors by name, and the header's metadata.
+type Index = (HashMap<String, Entry>, HashMap<String, String>);
+
 /// Each tensor's entry in the JSON `header`, whose byte ranges must lie in
-/// `data_len` bytes of tensor data.
-fn index_of(header: &[u8], data_len: u64) -> Result<HashMap<String, Entry>, String> {
+/// `data_len` bytes of tensor data, and the string values of its metadata.
+fn index_of(header: &[u8], data_len: u64) -> Result<Index, String> {
     let header: serde_json::Value =
         serde_json::from_slice(header).map_err(|e| format!("header: {e}"))?;
     let header = header.as_object().ok_or("header is not an object")?;
     let mut index = HashMap::new();
+    let mut metadata = HashMap::new();
     for (name, t) in header {
         if name == "__metadata__" {
+            let fields = t.as_object().ok_or("__metadata__ is not an object")?;
+            for (key, value) in fields {
+                if let Some(value) = value.as_str() {
+                    metadata.insert(key.clone(), value.to_owned());
+                }
+            }
             continue;
         }
         let bad = || format!("tensor {name}: malformed entry");
@@ -255,7 +377,7 @@ fn index_of(header: &[u8], data_len: u64) -> Result<HashMap<String, Entry>, Stri
             },
         );
     }
-    Ok(index)
+    Ok((index, metadata))
 }
 
 /// How many values `shape` holds; a product past `usize` is refused.
@@ -284,11 +406,13 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let t = Tensors::parse(file(
-            r#"{"__metadata__":{},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+            r#"{"__metadata__":{"format":"pt"},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
             &data,
         ))
         .unwrap();
         assert_eq!(t.get("a", &[2]).unwrap(), [1.5, -2.0]);
+        assert_eq!(t.metadata("format"), Some("pt"));
+        assert_eq!(t.metadata("config"), None);
         assert!(t.get("a", &[1, 2]).is_err());
         assert!(t.get("b", &[2]).is_err());
     }

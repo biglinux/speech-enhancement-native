@@ -1,6 +1,5 @@
-//! Where the separator's worker thread runs, and at what priority, beside the
-//! thread that calls the separator: off the caller's core, and as urgent as the
-//! caller.
+//! Where the separator's worker thread runs beside the thread that calls the
+//! separator: off the caller's core, and its SMT siblings.
 
 use std::thread::JoinHandle;
 
@@ -95,48 +94,4 @@ fn siblings(cpu: usize) -> Vec<usize> {
         out.push(cpu);
     }
     out
-}
-
-/// The calling thread's real-time priority as the kernel has it, `None`
-/// at any other policy: RTKit raises a thread behind glibc's cached policy.
-pub(crate) fn caller_priority() -> Option<u32> {
-    // SAFETY: plain value types; zero is a valid `sched_param`.
-    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
-    // SAFETY: 0 is the calling thread and the out-parameter is valid.
-    let (policy, read) = unsafe {
-        (
-            libc::sched_getscheduler(0),
-            libc::sched_getparam(0, &mut param),
-        )
-    };
-    let realtime = policy >= 0
-        && read == 0
-        && matches!(
-            policy & !libc::SCHED_RESET_ON_FORK,
-            libc::SCHED_FIFO | libc::SCHED_RR
-        )
-        && param.sched_priority > 0;
-    realtime.then(|| param.sched_priority.unsigned_abs())
-}
-
-/// A worker, thread `tid`, at `priority`, the caller's: set by the process
-/// where it may, else asked of RTKit's broker when `may_block` (never on a
-/// host's audio thread, where asking allocates). `None` leaves real time;
-/// the claim stays, so the broker still undoes a grant on its way.
-pub(crate) fn share_priority(
-    tid: libc::pid_t,
-    priority: Option<u32>,
-    claim: &mut Option<plugin_deferred::Realtime>,
-    may_block: bool,
-) {
-    let Some(priority) = priority else {
-        if let Some(claim) = claim {
-            // One still real-time can only be one the process could not
-            // lower, which the next call does not change either.
-            claim.leave();
-        }
-        return;
-    };
-    *claim = plugin_deferred::Realtime::set(tid, priority)
-        .or_else(|| may_block.then(|| plugin_deferred::Realtime::request(tid, priority)));
 }

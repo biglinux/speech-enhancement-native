@@ -5,8 +5,8 @@
 //! ECAPA-TDNN kept frozen in training, also gives speaker embeddings through its
 //! own head, which the separator does not use.
 
-use crate::tensors::Tensors;
 use crate::{BANDS, FEAT, Fft, HEADS, HOP, N_FFT, N_FREQ, VOICE_LEN, reflect_pad};
+use ops::safetensors::Tensors;
 
 /// STFT frames of the padded 3 s sample.
 pub const SAMPLE_FRAMES: usize = 1 + VOICE_LEN / HOP;

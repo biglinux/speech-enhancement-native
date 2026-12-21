@@ -3,7 +3,9 @@
 //! embedding head stored as the int8 rows the engine quantizes it to. The engine
 //! loads either file to the same bits.
 
-use crate::tensors::Tensors;
+use ops::safetensors::Stored;
+#[cfg(test)]
+use ops::safetensors::Tensors;
 use std::path::Path;
 
 /// Writes the bundle of `checkpoint` to `out`, replacing it.
@@ -12,59 +14,18 @@ use std::path::Path;
 /// If the checkpoint cannot be read or lacks a tensor of the expected shape, or
 /// writing `out` fails.
 pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
-    let t = Tensors::read(checkpoint)?;
-    let mut header = serde_json::Map::new();
-    let mut data = Vec::new();
-    let mut put = |name: String, dtype: &str, shape: &[usize], bytes: &[u8]| {
-        let entry = serde_json::json!({
-            "dtype": dtype,
-            "shape": shape,
-            "data_offsets": [data.len(), data.len() + bytes.len()],
-        });
-        header.insert(name, entry);
-        data.extend_from_slice(bytes);
-    };
-    for (name, dtype, shape) in t.entries() {
+    ops::safetensors::write_bundle(checkpoint, out, |name, dtype, shape| {
         if unread(name) {
-            continue;
-        }
-        let bytes = t.raw(name)?;
-        if (name.starts_with("sep_model.") || HEAD.contains(&name))
+            Stored::Dropped
+        } else if (name.starts_with("sep_model.") || HEAD.contains(&name))
             && dtype == "F32"
             && shape.len() >= 2
         {
-            let m = t.int8(name, shape)?;
-            let q: Vec<u8> = m.q.iter().map(|&v| v as u8).collect();
-            let scale: Vec<u8> = m.scale.iter().flat_map(|v| v.to_le_bytes()).collect();
-            put(format!("{name}.q"), "I8", &[m.rows, m.cols], &q);
-            put(format!("{name}.scale"), "F32", &[m.rows], &scale);
+            Stored::Int8
         } else {
-            put(name.to_owned(), dtype, shape, &bytes);
+            Stored::Copied
         }
-    }
-    let mut head = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    // The format pads the header with spaces to an 8-byte boundary.
-    head.resize(head.len().next_multiple_of(8), b' ');
-    let mut file = (head.len() as u64).to_le_bytes().to_vec();
-    file.extend_from_slice(&head);
-    file.extend_from_slice(&data);
-    // Made new beside `out` for this process alone, so neither the checkpoint
-    // nor another conversion's file is overwritten or renamed away.
-    let tmp = out.with_added_extension(format!("{}.tmp", std::process::id()));
-    let failed = |e: std::io::Error| format!("{}: {e}", out.display());
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(failed)?;
-    // Removed on failure only once this call made it: one that exists
-    // already is another's.
-    let written =
-        std::io::Write::write_all(&mut f, &file).and_then(|()| std::fs::rename(&tmp, out));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.map_err(failed)
+    })
 }
 
 /// The embedding head's matrices, read as int8 rows.
@@ -83,7 +44,7 @@ fn unread(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linear::Int8;
+    use ops::linear::Int8;
 
     // Separator and head matrices become int8 rows with the engine's bits, step
     // counters go, and everything else is copied.

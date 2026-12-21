@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "A LADSPA plugin's processing on a worker thread behind elastic sample queues"
+description = "A LADSPA plugin's processing on a worker thread behind elastic sample queues, and the threads a model call shares"
 publish.workspace = true
 
 [dependencies]
 libc = "0.2"
+ops = { path = "../ops" }
 plugin-guard = { path = "../plugin-guard" }
 
 [lints]

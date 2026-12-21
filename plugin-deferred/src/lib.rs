@@ -36,6 +36,9 @@
 //! A worker that keeps up runs the inner plugin on its least run; one behind
 //! takes every whole [`WORK_BLOCK`] waiting, up to [`BATCH_BLOCKS`], in one
 //! run, which costs a model that batches its frames less per second.
+//!
+//! [`team`] spreads one model call over threads that follow the caller's
+//! real-time priority.
 
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
@@ -45,6 +48,7 @@ use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 mod realtime;
+pub mod team;
 pub use realtime::Realtime;
 
 const PORT_INPUT: c_int = 0x1;

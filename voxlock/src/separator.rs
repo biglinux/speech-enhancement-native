@@ -6,11 +6,12 @@
 //! but their recurrent one takes all bands of all frames as one batch.
 
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
-use crate::linear::{Int8, Linear, Work};
 use crate::math::{layer_norm, sigmoid, softmax, tanh_all};
-use crate::placement::{Placement, caller_priority, share_priority};
-use crate::tensors::Tensors;
+use crate::placement::Placement;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
+use ops::linear::{Int8, Linear, Work};
+use ops::safetensors::Tensors;
+use plugin_deferred::team::{caller_priority, share_priority};
 use plugin_guard::no_unwind;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
@@ -303,7 +304,7 @@ impl Scratch {
     fn new(model: &Model, frames: usize) -> Self {
         let vectors = frames * BANDS;
         Self {
-            work: Work::new(vectors),
+            work: Work::new(vectors, 1024, 1024),
             signal: vec![0.0; N_FFT],
             fft_scratch: model.fft.forward.make_scratch_vec(),
             ifft_scratch: model.fft.inverse.make_scratch_vec(),

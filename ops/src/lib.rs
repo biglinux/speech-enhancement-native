@@ -1,6 +1,8 @@
-//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC, Silero and
-//! VoxLock engines: f32, W8A16 and W8A8 matrix products, GRU cells, convolutions on
-//! the frequency axis, activation quantization and the 48/16 kHz resamplers.
+//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC, Silero,
+//! VoxLock and Voice Isolator engines: f32, W8A16 and W8A8 matrix products and
+//! the int8 layers over them (`linear`), GRU cells, convolutions on the frequency
+//! axis, activation quantization, the 48/16 kHz resamplers, and the safetensors
+//! reader and bundle writer of the checkpoints the engines load (`safetensors`).
 //!
 //! [`simd_tier`] picks each kernel once per CPU: scalar, SSE4.1, AVX or AVX2+FMA;
 //! the integer products read [`simd_levels`], where AVX2 needs no FMA, and the
@@ -34,12 +36,14 @@ macro_rules! fma_sel {
 mod conv;
 pub mod cpus;
 mod gru;
+pub mod linear;
 mod matvec;
 pub mod pack_format;
 mod packed;
 mod quad;
 mod quant;
 pub mod resample;
+pub mod safetensors;
 
 pub use conv::{depthwise_1x3, dw_row_k3s1_accum, dw_row_k3s2_accum, pointwise_conv2d};
 #[cfg(target_arch = "x86_64")]
