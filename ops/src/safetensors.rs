@@ -149,7 +149,47 @@ impl Tensors {
         if !self.index.contains_key(&q_name) {
             return Ok(Int8::quantize(&self.get(name, shape)?, rows, cols));
         }
-        let q = self.bytes(&q_name, "I8", &[rows, cols], 1)?;
+        self.stored_int8(name, &q_name, rows, cols)
+    }
+
+    /// Tensor `name` as [`Tensors::int8`] gives it, its rows first turned by
+    /// [`crate::rotation::rotate`]: a checkpoint's f32 matrix, rotated and
+    /// quantized, or the rows a bundle stores rotated, `name.qr` and
+    /// `name.scale`. A bundle's unrotated `name.q` is refused by name.
+    ///
+    /// # Errors
+    /// As [`Tensors::int8`] does.
+    ///
+    /// # Panics
+    /// If the matrix has a column count [`crate::rotation::rotate`] refuses.
+    pub fn int8_rotated(&self, name: &str, shape: &[usize]) -> Result<Int8, String> {
+        let (rows, cols) = (shape[0], value_count(name, &shape[1..])?);
+        if cols == 0 {
+            return Err(format!("tensor {name}: a matrix without columns"));
+        }
+        let q_name = format!("{name}.qr");
+        if self.index.contains_key(&format!("{name}.q")) {
+            return Err(format!(
+                "tensor {name}: int8 rows stored unrotated, by an older bundle tool; rebuild the file"
+            ));
+        }
+        if !self.index.contains_key(&q_name) {
+            let mut w = self.get(name, shape)?;
+            crate::rotation::rotate_rows(&mut w, cols);
+            return Ok(Int8::quantize(&w, rows, cols));
+        }
+        self.stored_int8(name, &q_name, rows, cols)
+    }
+
+    /// The int8 rows a bundle stores as `q_name` with `name.scale`.
+    fn stored_int8(
+        &self,
+        name: &str,
+        q_name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Int8, String> {
+        let q = self.bytes(q_name, "I8", &[rows, cols], 1)?;
         let scale = self.get(&format!("{name}.scale"), &[rows])?;
         if !scale.iter().all(|s| s.is_finite() && *s > 0.0) || q.contains(&0x80) {
             return Err(format!("tensor {name}: not int8 rows of the engine"));
@@ -241,6 +281,8 @@ pub enum Stored {
     /// As the int8 rows [`Tensors::int8`] makes of it, `name.q` and
     /// `name.scale`, which it reads back to the same bits.
     Int8,
+    /// As [`Tensors::int8_rotated`] makes them, `name.qr` and `name.scale`.
+    RotatedInt8,
 }
 
 /// Writes `checkpoint` to `out`, replacing it: its metadata, and each tensor as
@@ -279,14 +321,18 @@ pub fn write_bundle(
         match store(name, dtype, shape) {
             Stored::Dropped => {}
             Stored::Copied => put(name.to_owned(), dtype, shape, &t.raw(name)?),
-            Stored::Int8 => {
+            kind @ (Stored::Int8 | Stored::RotatedInt8) => {
                 if dtype != "F32" || shape.len() < 2 {
                     return Err(format!("tensor {name}: {dtype} {shape:?} is no f32 matrix"));
                 }
-                let m = t.int8(name, shape)?;
+                let (m, suffix) = if matches!(kind, Stored::Int8) {
+                    (t.int8(name, shape)?, "q")
+                } else {
+                    (t.int8_rotated(name, shape)?, "qr")
+                };
                 let q: Vec<u8> = m.q.iter().map(|&v| v as u8).collect();
                 let scale: Vec<u8> = m.scale.iter().flat_map(|v| v.to_le_bytes()).collect();
-                put(format!("{name}.q"), "I8", &[m.rows, m.cols], &q);
+                put(format!("{name}.{suffix}"), "I8", &[m.rows, m.cols], &q);
                 put(format!("{name}.scale"), "F32", &[m.rows], &scale);
             }
         }
@@ -450,6 +496,41 @@ mod tests {
             assert_eq!(t.get("a", &dims).is_ok(), readable, "{shape}");
             assert!(t.int8("a", &dims).is_err(), "{shape}");
         }
+    }
+
+    /// Rotated rows read from a checkpoint and from the bundle written of it
+    /// are the same bits; a bundle's unrotated rows are refused.
+    #[test]
+    fn rotated_rows_round_trip() {
+        let w: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) / 4.0).collect();
+        let data: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let h = r#"{"a":{"dtype":"F32","shape":[2,8],"data_offsets":[0,64]}}"#;
+        let dir = std::env::temp_dir().join(format!("ops-rotated-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (
+            dir.join("model.safetensors"),
+            dir.join("bundle.safetensors"),
+        );
+        std::fs::write(&src, file(h, &data)).unwrap();
+        write_bundle(&src, &out, |_, _, _| Stored::RotatedInt8).unwrap();
+        let bundle = Tensors::read(&out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut turned = w;
+        crate::rotation::rotate_rows(&mut turned, 8);
+        let want = Int8::quantize(&turned, 2, 8);
+        let got = bundle.int8_rotated("a", &[2, 8]).unwrap();
+        assert_eq!((&got.q, &got.scale), (&want.q, &want.scale));
+        let direct = Tensors::parse(file(h, &data))
+            .unwrap()
+            .int8_rotated("a", &[2, 8])
+            .unwrap();
+        assert_eq!((direct.q, direct.scale), (want.q, want.scale));
+        let unrotated = r#"{"a.q":{"dtype":"I8","shape":[1,8],"data_offsets":[0,8]},
+            "a.scale":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}}"#;
+        let mut bytes = vec![1u8; 8];
+        bytes.extend(0.5f32.to_le_bytes());
+        let old = Tensors::parse(file(unrotated, &bytes)).unwrap();
+        assert!(old.int8_rotated("a", &[1, 8]).is_err());
     }
 
     // A bundle's rows are read only as the engine writes them: positive finite

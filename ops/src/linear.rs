@@ -1,7 +1,8 @@
 //! W8A16 linear layer: int8 weights with one scale per output row, int16
 //! activations with one scale per input vector, exact i32 sums
 //! (`crate::matmul_w8a16`) and an f32 bias, or asymmetric uint8 activations
-//! instead (`crate::matmul_w8a8`, AVX-VNNI).
+//! instead (`crate::matmul_w8a8`, AVX-VNNI), which [`Linear::rotated`] takes
+//! after a Hadamard rotation ([`crate::rotation`]).
 
 /// Columns whose int16 product sums exactly in i32: 1024 · 127 · 16383 < 2³¹. A
 /// wider layer sums such parts in f32, each with its own activation scale.
@@ -15,6 +16,9 @@ pub struct Linear {
     w: Vec<i8>,
     /// Row sums of the int8 weights of a uint8 layer, empty otherwise.
     sums: Vec<i32>,
+    /// Whether the rows are rotated, so each input is too before it is
+    /// quantized.
+    rotated: bool,
     scale: Vec<f32>,
     bias: Vec<f32>,
     rows: usize,
@@ -23,6 +27,8 @@ pub struct Linear {
 
 /// Quantized inputs of one batched product, and the partial sums of a wide one.
 pub struct Work {
+    /// One input of a rotated layer, rotated.
+    turned: Vec<f32>,
     q: Vec<i16>,
     q8: Vec<u8>,
     sx: Vec<f32>,
@@ -37,6 +43,7 @@ impl Work {
     pub fn new(vectors: usize, cols: usize, rows: usize) -> Self {
         let wide = cols > PART;
         Self {
+            turned: vec![0.0; cols],
             q: vec![0; vectors * cols.min(PART).next_multiple_of(4)],
             q8: vec![0; vectors * cols.next_multiple_of(4)],
             sx: vec![0.0; vectors],
@@ -147,8 +154,31 @@ impl Linear {
             sums,
             scale,
             bias,
+            rotated: false,
             rows,
             cols,
+        }
+    }
+
+    /// A layer whose rows [`crate::rotation::rotate`] turned, as
+    /// [`crate::safetensors::Tensors::int8_rotated`] gives them: each input is
+    /// turned the same way before it is quantized, which spreads its peaks.
+    /// Its activations are uint8 where the CPU has AVX-VNNI, else int16, as
+    /// fast without it; the two give slightly different outputs.
+    ///
+    /// # Panics
+    /// As [`Linear::new`] does, and if the column count is no length
+    /// [`crate::rotation::rotate`] takes.
+    #[must_use]
+    pub fn rotated(m: &Int8, bias: Vec<f32>) -> Self {
+        assert!(
+            m.cols.is_power_of_two() && (8..=crate::rotation::MAX_LEN).contains(&m.cols),
+            "a rotated layer of {} columns",
+            m.cols
+        );
+        Self {
+            rotated: true,
+            ..Self::new(m, bias, crate::simd_levels().avx_vnni)
         }
     }
 
@@ -184,7 +214,18 @@ impl Linear {
                 let cols_p = (c1 - c0).next_multiple_of(2);
                 for v in 0..n {
                     let q = &mut work.q[v * cols_p..(v + 1) * cols_p];
-                    work.sx[v] = crate::quantize_i16(&x[v * xs + c0..v * xs + c1], q);
+                    let input = &x[v * xs..v * xs + self.cols];
+                    let part = if self.rotated {
+                        // Each part turns the whole vector again: only a CPU
+                        // without AVX-VNNI comes here.
+                        let turned = &mut work.turned[..self.cols];
+                        turned.copy_from_slice(input);
+                        crate::rotation::rotate(turned);
+                        &turned[c0..c1]
+                    } else {
+                        &input[c0..c1]
+                    };
+                    work.sx[v] = crate::quantize_i16(part, q);
                     q[c1 - c0..].fill(0);
                 }
                 let w = &self.w[packed..packed + rows_p * cols_p];
@@ -228,7 +269,12 @@ impl Linear {
             let cols_p = self.cols.next_multiple_of(4);
             for v in 0..n {
                 let q = &mut work.q8[v * cols_p..(v + 1) * cols_p];
-                (work.sx[v], work.zero[v]) = crate::quantize_u8(&x[v * xs..v * xs + self.cols], q);
+                let input = &x[v * xs..v * xs + self.cols];
+                (work.sx[v], work.zero[v]) = if self.rotated {
+                    crate::rotation::quantize_rotated(input, &mut work.turned, q)
+                } else {
+                    crate::quantize_u8(input, q)
+                };
                 // Zero weights pad the columns, so any padding value works.
                 q[self.cols..].fill(0);
             }
@@ -328,6 +374,93 @@ mod tests {
                         (got - want[r]).abs() < 1e-5 * want[r].abs().max(1.0),
                         "uint8 {uint8} cols {cols} vector {v} row {r}: {got} vs {}",
                         want[r]
+                    );
+                }
+            }
+        }
+    }
+
+    /// A rotated layer gives the exact product of its rotated int8 rows and its
+    /// input rotated and quantized, uint8 as [`crate::rotation::quantize_rotated`]
+    /// makes it or int16, and either stays near the plain product.
+    #[test]
+    fn rotated_layer_keeps_the_product() {
+        let (rows, cols, n) = (16, 512, 3);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        // A peak in one value per vector, which rotation spreads.
+        let x: Vec<f32> = (0..n * cols)
+            .map(|i| {
+                if i % cols == 7 {
+                    20.0
+                } else {
+                    ((i * 13 % 17) as f32 - 8.0) / 8.0
+                }
+            })
+            .collect();
+        let bias: Vec<f32> = (0..rows).map(|r| r as f32).collect();
+        let mut turned = w.clone();
+        crate::rotation::rotate_rows(&mut turned, cols);
+        let m = Int8::quantize(&turned, rows, cols);
+        let int16 = Linear {
+            rotated: true,
+            ..Linear::new(&m, bias.clone(), false)
+        };
+        let mut layers = vec![(int16, false)];
+        if crate::simd_levels().avx_vnni {
+            layers.push((Linear::rotated(&m, bias.clone()), true));
+        }
+        let norm = |v: &[f32]| {
+            v.iter()
+                .map(|&a| f64::from(a) * f64::from(a))
+                .sum::<f64>()
+                .sqrt()
+        };
+        for (layer, uint8) in layers {
+            let ys = 16;
+            let mut y = vec![0.0; n * ys];
+            layer.apply(&x, cols, &mut y, ys, n, &mut Work::new(n, cols, rows));
+            let (mut scratch, mut q) = (vec![0.0; cols], vec![0u8; cols]);
+            for v in 0..n {
+                let input = &x[v * cols..(v + 1) * cols];
+                let exact: Vec<f64> = if uint8 {
+                    let (scale, zero) =
+                        crate::rotation::quantize_rotated(input, &mut scratch, &mut q);
+                    (0..rows)
+                        .map(|r| {
+                            let dot: f64 = m.q[r * cols..(r + 1) * cols]
+                                .iter()
+                                .zip(&q)
+                                .map(|(&w, &q)| f64::from(w) * (f64::from(q) - f64::from(zero)))
+                                .sum();
+                            dot * f64::from(scale) * f64::from(m.scale[r]) + f64::from(bias[r])
+                        })
+                        .collect()
+                } else {
+                    let mut turned_x = input.to_vec();
+                    crate::rotation::rotate(&mut turned_x);
+                    dequantized(&turned, &bias, &turned_x, cols, false)
+                };
+                for r in 0..rows {
+                    let got = f64::from(y[v * ys + r]);
+                    let plain: f64 = w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(input)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum::<f64>()
+                        + f64::from(bias[r]);
+                    assert!(
+                        (got - exact[r]).abs() < 1e-5 * exact[r].abs().max(1.0),
+                        "uint8 {uint8} row {r}: {got} vs {}",
+                        exact[r]
+                    );
+                    // Within 1% of the product's Cauchy–Schwarz bound, which a
+                    // product of unrotated or mismatched rows misses by far.
+                    let bound = 0.01 * norm(&w[r * cols..(r + 1) * cols]) * norm(input);
+                    assert!(
+                        (got - plain).abs() < bound,
+                        "uint8 {uint8} row {r}: {got} vs {plain}"
                     );
                 }
             }

@@ -68,6 +68,18 @@ pub fn quantize_u8(x: &[f32], out: &mut [u8]) -> (f32, f32) {
     (scale, zero)
 }
 
+/// `(min, max)` of `x`, NaN skipped, an empty `x` giving `(∞, -∞)`.
+pub(crate) fn range(x: &[f32]) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_levels().avx2 {
+        // SAFETY: `simd_levels` found AVX2.
+        return unsafe { range_avx2(x) };
+    }
+    let lo = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
+    let hi = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    (lo, hi)
+}
+
 /// `(min, max)` of `x`, as the scalar folds give them: both are order-independent,
 /// and `_mm256_min_ps` and `_mm256_max_ps` return their second operand when either
 /// is NaN, so a NaN is skipped as `f32::min` and `f32::max` skip it.
