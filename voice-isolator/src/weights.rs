@@ -1,0 +1,266 @@
+//! The checkpoint's tensors as the engine computes with them: every matrix of
+//! the backbone and the band layers as int8 rows ([`Linear`]), the rest in f32.
+
+use crate::{BANDS, CONV, DT_RANK, FFN, INNER, LOOKAHEADS, STATES, WIDTH, band_edges};
+use ops::linear::Linear;
+use ops::safetensors::Tensors;
+
+/// Whether the engine reads tensor `name`, of `dtype` and `shape`, as int8
+/// rows: every matrix of a product, the only f32 matrices that are no
+/// embedding, the decoder's conditioning or a Mamba's step projection.
+pub fn read_as_int8(name: &str, dtype: &str, shape: &[usize]) -> bool {
+    dtype == "F32"
+        && shape.len() == 2
+        && name.ends_with("weight")
+        && !name.starts_with("lookahead_embedding.")
+        && !name.starts_with("denoise_decoder.condition.")
+        && !name.ends_with(".dt_proj.weight")
+}
+
+pub struct Norm {
+    pub weight: Vec<f32>,
+    pub bias: Vec<f32>,
+}
+
+impl Norm {
+    fn load(t: &Tensors, name: &str, width: usize) -> Result<Self, String> {
+        Ok(Self {
+            weight: t.get(&format!("{name}.weight"), &[width])?,
+            bias: t.get(&format!("{name}.bias"), &[width])?,
+        })
+    }
+}
+
+/// The int8 rows of `name.weight`, `rows × cols`, with `name.bias` when `bias`.
+fn linear(t: &Tensors, name: &str, rows: usize, cols: usize, bias: bool) -> Result<Linear, String> {
+    let w = t.int8(&format!("{name}.weight"), &[rows, cols])?;
+    let b = if bias {
+        t.get(&format!("{name}.bias"), &[rows])?
+    } else {
+        Vec::new()
+    };
+    Ok(Linear::new(&w, b, false))
+}
+
+/// A pre-norm transformer layer: along time within a band, or across the bands
+/// of a frame.
+pub struct Transformer {
+    pub norm1: Norm,
+    /// Queries, keys and values: `[3][HEADS][HEAD_DIM]` outputs.
+    pub qkv: Linear,
+    pub proj: Linear,
+    pub norm2: Norm,
+    pub ffn1: Linear,
+    pub ffn2: Linear,
+}
+
+impl Transformer {
+    fn time(t: &Tensors, block: &str) -> Result<Self, String> {
+        let p = format!("{block}.time_transformer");
+        Ok(Self {
+            norm1: Norm::load(t, &format!("{p}.norm1"), WIDTH)?,
+            qkv: linear(t, &format!("{p}.attn.qkv"), 3 * WIDTH, WIDTH, true)?,
+            proj: linear(t, &format!("{p}.attn.proj"), WIDTH, WIDTH, true)?,
+            norm2: Norm::load(t, &format!("{p}.norm2"), WIDTH)?,
+            ffn1: linear(t, &format!("{p}.ffn.0"), FFN, WIDTH, true)?,
+            ffn2: linear(t, &format!("{p}.ffn.3"), WIDTH, FFN, true)?,
+        })
+    }
+
+    fn band(t: &Tensors, block: &str) -> Result<Self, String> {
+        let p = format!("{block}.band_transformer");
+        let qkv = t.int8(
+            &format!("{p}.self_attn.in_proj_weight"),
+            &[3 * WIDTH, WIDTH],
+        )?;
+        Ok(Self {
+            norm1: Norm::load(t, &format!("{p}.norm1"), WIDTH)?,
+            qkv: Linear::new(
+                &qkv,
+                t.get(&format!("{p}.self_attn.in_proj_bias"), &[3 * WIDTH])?,
+                false,
+            ),
+            proj: linear(t, &format!("{p}.self_attn.out_proj"), WIDTH, WIDTH, true)?,
+            norm2: Norm::load(t, &format!("{p}.norm2"), WIDTH)?,
+            ffn1: linear(t, &format!("{p}.linear1"), FFN, WIDTH, true)?,
+            ffn2: linear(t, &format!("{p}.linear2"), WIDTH, FFN, true)?,
+        })
+    }
+}
+
+/// One direction of a selective state-space layer.
+pub struct Mamba {
+    /// The input `u` and the gate `z`, `[2][INNER]` outputs.
+    pub in_proj: Linear,
+    /// `[INNER][CONV]`, the oldest input first.
+    pub conv_weight: Vec<f32>,
+    pub conv_bias: Vec<f32>,
+    /// The step rank, then `B` and `C`: `DT_RANK + 2 · STATES` outputs.
+    pub x_proj: Linear,
+    /// `[DT_RANK][INNER]`, transposed from the checkpoint.
+    pub dt_weight: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    /// `-exp(A_log)`, `[STATES][INNER]`.
+    pub decay: Vec<f32>,
+    pub skip: Vec<f32>,
+    pub out_proj: Linear,
+}
+
+impl Mamba {
+    fn load(t: &Tensors, p: &str) -> Result<Self, String> {
+        let dt = t.get(&format!("{p}.dt_proj.weight"), &[INNER, DT_RANK])?;
+        let mut dt_weight = vec![0.0; DT_RANK * INNER];
+        for c in 0..INNER {
+            for j in 0..DT_RANK {
+                dt_weight[j * INNER + c] = dt[c * DT_RANK + j];
+            }
+        }
+        let log = t.get(&format!("{p}.A_log"), &[INNER, STATES])?;
+        let mut decay = vec![0.0; STATES * INNER];
+        for c in 0..INNER {
+            for n in 0..STATES {
+                decay[n * INNER + c] = -log[c * STATES + n].exp();
+            }
+        }
+        Ok(Self {
+            in_proj: linear(t, &format!("{p}.in_proj"), 2 * INNER, WIDTH, false)?,
+            conv_weight: t.get(&format!("{p}.conv1d.weight"), &[INNER, 1, CONV])?,
+            conv_bias: t.get(&format!("{p}.conv1d.bias"), &[INNER])?,
+            x_proj: linear(
+                t,
+                &format!("{p}.x_proj"),
+                DT_RANK + 2 * STATES,
+                INNER,
+                false,
+            )?,
+            dt_weight,
+            dt_bias: t.get(&format!("{p}.dt_proj.bias"), &[INNER])?,
+            decay,
+            skip: t.get(&format!("{p}.D"), &[INNER])?,
+            out_proj: linear(t, &format!("{p}.out_proj"), WIDTH, INNER, false)?,
+        })
+    }
+}
+
+/// The Mamba along time, causal, and the Mamba across bands, both directions.
+pub struct DualMamba {
+    pub time: Mamba,
+    pub time_out: Linear,
+    pub time_norm: Norm,
+    pub forward: Mamba,
+    pub backward: Mamba,
+    /// Over `[forward + x, backward + x]`.
+    pub band_out: Linear,
+    pub band_norm: Norm,
+}
+
+impl DualMamba {
+    fn load(t: &Tensors, block: &str) -> Result<Self, String> {
+        let time = format!("{block}.time_mamba");
+        let band = format!("{block}.freq_mamba");
+        Ok(Self {
+            time: Mamba::load(t, &format!("{time}.forward_blocks"))?,
+            time_out: linear(t, &format!("{time}.output_proj"), WIDTH, WIDTH, true)?,
+            time_norm: Norm::load(t, &format!("{time}.norm"), WIDTH)?,
+            forward: Mamba::load(t, &format!("{band}.forward_blocks"))?,
+            backward: Mamba::load(t, &format!("{band}.backward_blocks"))?,
+            band_out: linear(t, &format!("{band}.output_proj"), WIDTH, 2 * WIDTH, true)?,
+            band_norm: Norm::load(t, &format!("{band}.norm"), WIDTH)?,
+        })
+    }
+}
+
+pub enum Block {
+    Attention {
+        time: Box<Transformer>,
+        band: Box<Transformer>,
+    },
+    Mamba(Box<DualMamba>),
+}
+
+/// A band's encoder (norm over its interleaved real and imaginary parts, then a
+/// projection to a token) and its decoder head.
+pub struct Band {
+    pub start: usize,
+    pub end: usize,
+    pub norm: Norm,
+    pub encode: Linear,
+    pub head_norm: Norm,
+    pub head1: Linear,
+    /// `[bins][4]` outputs: the mask's real and imaginary parts, then the
+    /// residual's.
+    pub head2: Linear,
+}
+
+pub struct Weights {
+    pub bands: Vec<Band>,
+    /// `[BANDS][WIDTH]`.
+    pub band_embedding: Vec<f32>,
+    /// `[LOOKAHEADS][WIDTH]`.
+    pub lookahead_embedding: Vec<f32>,
+    pub blocks: Vec<Block>,
+    /// The decoder's conditioning at its released controls, `1 + scale` and
+    /// `shift`.
+    pub decoder_scale: Vec<f32>,
+    pub decoder_shift: Vec<f32>,
+}
+
+/// The checkpoint's block order: attention, then Mamba, alternating.
+pub const BLOCK_KINDS: [bool; 7] = [true, false, true, false, true, false, true];
+
+impl Weights {
+    pub fn load(t: &Tensors) -> Result<Self, String> {
+        let mut bands = Vec::with_capacity(BANDS);
+        for (b, (start, end)) in band_edges().into_iter().enumerate() {
+            let inputs = 2 * (end - start);
+            let bins = end - start;
+            bands.push(Band {
+                start,
+                end,
+                norm: Norm::load(t, &format!("encoders.{b}.0"), inputs)?,
+                encode: linear(t, &format!("encoders.{b}.1"), WIDTH, inputs, true)?,
+                head_norm: Norm::load(t, &format!("denoise_decoder.heads.{b}.0"), WIDTH)?,
+                head1: linear(
+                    t,
+                    &format!("denoise_decoder.heads.{b}.1"),
+                    WIDTH,
+                    WIDTH,
+                    true,
+                )?,
+                head2: linear(
+                    t,
+                    &format!("denoise_decoder.heads.{b}.3"),
+                    4 * bins,
+                    WIDTH,
+                    true,
+                )?,
+            });
+        }
+        let mut blocks = Vec::with_capacity(BLOCK_KINDS.len());
+        for (i, &attention) in BLOCK_KINDS.iter().enumerate() {
+            let p = format!("blocks.{i}");
+            blocks.push(if attention {
+                Block::Attention {
+                    time: Box::new(Transformer::time(t, &p)?),
+                    band: Box::new(Transformer::band(t, &p)?),
+                }
+            } else {
+                Block::Mamba(Box::new(DualMamba::load(t, &p)?))
+            });
+        }
+        let condition = t.get("denoise_decoder.condition.weight", &[2 * WIDTH, 2])?;
+        let condition_bias = t.get("denoise_decoder.condition.bias", &[2 * WIDTH])?;
+        // The released controls are (1, 0): the first column and the bias.
+        let conditioned: Vec<f32> = (0..2 * WIDTH)
+            .map(|i| condition[2 * i] + condition_bias[i])
+            .collect();
+        Ok(Self {
+            bands,
+            band_embedding: t.get("band_embedding", &[BANDS, WIDTH])?,
+            lookahead_embedding: t.get("lookahead_embedding.weight", &[LOOKAHEADS.len(), WIDTH])?,
+            blocks,
+            decoder_scale: conditioned[..WIDTH].iter().map(|s| 1.0 + s).collect(),
+            decoder_shift: conditioned[WIDTH..].to_vec(),
+        })
+    }
+}

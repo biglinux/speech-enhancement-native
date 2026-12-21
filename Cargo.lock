@@ -367,6 +367,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "voice-isolator"
+version = "0.1.0"
+dependencies = [
+ "ops",
+ "plugin-deferred",
+ "plugin-guard",
+ "realfft",
+ "serde_json",
+]
+
+[[package]]
 name = "voxlock"
 version = "0.1.0"
 dependencies = [

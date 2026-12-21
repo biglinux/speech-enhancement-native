@@ -5,7 +5,8 @@ LADSPA and PipeWire plugins for BigLinux.
 
 The models come from their authors: DeepFilterNet3 (Schröter et al.), DPDFNet
 (Ceva), GTCRN-AEC (LocalVQE), Silero VAD (Silero Team), FireRedVAD
-(FireRedTeam), VoxLock (Arbaz Siddiqui) and pyannote's segmentation (CNRS). This repository reimplements their inference path without ONNX Runtime, OpenVINO or PyTorch.
+(FireRedTeam), VoxLock (Arbaz Siddiqui), pyannote's segmentation (CNRS) and the
+Voice Isolator (Inworld AI). This repository reimplements their inference path without ONNX Runtime, OpenVINO or PyTorch.
 Recurrent weights are int8 with int16 activations (W8A16), and the kernels are
 chosen at runtime for the CPU: scalar, SSE4.1, AVX or AVX2+FMA. The int8 matrix
 products accumulate exactly in integers, so their result does not depend on the
@@ -23,10 +24,12 @@ tier.
 | `voxlock-native` | VoxLock target-speaker extraction ([which label](docs/voxlock.md#plugin)) | `/usr/lib/ladspa/libvoxlock.so` | `voxlock_native`, `voxlock_native_raw`, `voxlock_native_media` |
 | | The same model over a whole call | `/usr/bin/voxlock-isolate` | |
 | | The speakers of a recording, one file each ([how](docs/voxlock.md#speakers-of-a-recording)) | `/usr/bin/voxlock-diarize` | |
+| `voice-isolator-native` | Inworld Voice Isolator v1 realtime voice isolation ([which label](docs/voice-isolator.md#plugin)) | `/usr/lib/ladspa/libvoice_isolator.so` | `voice_isolator_native` |
+| | The same model over whole recordings | `/usr/bin/voice-isolator-enhance` | |
 
 All plugins take mono at 48 kHz (the limiter at any rate) and accept any host
-block size. They run on any x86-64 CPU, except VoxLock, which needs AVX2 and
-FMA. The DeepFilterNet3
+block size. They run on any x86-64 CPU, except VoxLock and the Voice Isolator,
+which need AVX2 and FMA. The DeepFilterNet3
 and DPDFNet plugins include a voice gate that mutes the output while nobody
 speaks, with Silero or, by choice, FireRedVAD as its detector, at one of five
 sensitivity levels. It raises the latency of every engine to 66 ms, from 40 ms
@@ -38,8 +41,8 @@ Each LADSPA plugin reports its delay, in samples, on an output control port
 named `latency`, which PipeWire's filter-chain adds to the node latency; a
 deferred plugin below reports the delay it starts with.
 
-DPDFNet, DeepFilterNet3 and VoxLock's capture plugins also come as
-`<label>_deferred` for live hosts such as PipeWire's filter-chain: the model
+DPDFNet, DeepFilterNet3, VoxLock's capture plugins and the Voice Isolator also
+come as `<label>_deferred` for live hosts such as PipeWire's filter-chain: the model
 runs on a worker thread of its own
 ([plugin-deferred](plugin-deferred/src/lib.rs)) and the host's audio thread
 only copies samples, so a model late under load delays the voice instead of
@@ -68,6 +71,7 @@ CPU seconds per minute of audio, one core, measured with `perf stat`
 | Voice gate with Silero, added to any engine | 0.33 | not measured |
 | Voice gate with FireRedVAD, added to any engine | 0.55 | not measured |
 | VoxLock ([by block size](docs/voxlock.md#engine)) | 23 | does not run (no AVX2) |
+| Voice Isolator, 80 ms a call ([on several threads](docs/voice-isolator.md#engine)) | 207 | does not run (no AVX2) |
 
 ## Build
 
@@ -75,7 +79,8 @@ Rust 1.98.1 or newer (`rust-toolchain.toml`).
 
 ```sh
 cargo build --release --locked \
-    -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock
+    -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock \
+    -p voice-isolator
 
 cargo test --release --locked --workspace
 ```
@@ -86,14 +91,16 @@ unwinding: the plugins refuse to build with `panic = "abort"`.
 
 The tests use the models in the repository.
 
-`pkgbuild/PKGBUILD` builds the four packages the same way. It also downloads
-VoxLock's checkpoint and turns it into the model file `voxlock-native` installs
-(`voxlock-bundle`); the other models are in the repository.
+`pkgbuild/PKGBUILD` builds the five packages the same way. It also downloads
+the checkpoints of VoxLock and the Voice Isolator and turns each into the model
+file its package installs (`voxlock-bundle`, `voice-isolator-bundle`); the other
+models are in the repository.
 
 ## Layout
 
 ```text
-ops/              int8/SIMD kernels and resampler shared by all engines
+ops/              int8/SIMD kernels and layers, the safetensors reader and
+                  resampler shared by all engines
 plugin-guard/     what every plugin does at its C entry points: catch a panic,
                   pass the input through, clean the host's samples
 deepfilternet3/   DeepFilterNet3 engine, its LADSPA plugin crate, CLI and
@@ -109,6 +116,8 @@ voxlock/          VoxLock target-speaker extraction engine, LADSPA plugin, whole
 pyannote-segmentation/
                   pyannote's segmentation model, which voxlock-diarize uses to
                   find who speaks when
+voice-isolator/   Inworld Voice Isolator v1 realtime engine, LADSPA plugin,
+                  file tool, bundle writer and fidelity check
 pkgbuild/         Arch/BigLinux split package
 testdata/         synthetic speech and the allocation counter shared by the tests
 docs/             design notes per engine and performance method
@@ -122,6 +131,7 @@ docs/             design notes per engine and performance method
 - [FireRedVAD](docs/firered-vad.md)
 - [VoxLock](docs/voxlock.md)
 - [pyannote segmentation](docs/pyannote-segmentation.md)
+- [Voice Isolator](docs/voice-isolator.md)
 - [Performance and numerical rules](docs/performance.md)
 
 ## License

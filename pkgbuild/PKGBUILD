@@ -1,7 +1,7 @@
 # Maintainer: Bruno Gonçalves <www.biglinux.com.br>
 
 pkgbase=speech-enhancement-native
-pkgname=(deepfilternet3-native dpdfnet-native gtcrn-aec-native voxlock-native)
+pkgname=(deepfilternet3-native dpdfnet-native gtcrn-aec-native voxlock-native voice-isolator-native)
 # Read once: makepkg sources this file again in its fakeroot pass, minutes
 # later for this build, and both passes must name the same package.
 export BIG_PKGSTAMP="${BIG_PKGSTAMP:-$(date +%y.%m.%d-%H%M)}"
@@ -13,10 +13,15 @@ makedepends=('git' 'rust' 'libpipewire')
 # VoxLock's checkpoint, Apache-2.0 (NOTICE, item 6), turned into the engine's
 # own model file by voxlock-bundle in build().
 _voxlock_rev=2413b292bc2c337bfc19a9802aaf3e011e68e9c4
+# Inworld Voice Isolator v1 realtime, Apache-2.0 (NOTICE, item 8), turned into
+# the engine's own model file by voice-isolator-bundle in build().
+_voice_isolator_rev=9b0285b3fe8403aa8e2f1dbb2165a80a4294c970
 source=("git+${url}.git"
-        "voxlock-checkpoint.safetensors::https://huggingface.co/arbazsiddiqui/voxlock/resolve/${_voxlock_rev}/model.safetensors")
+        "voxlock-checkpoint.safetensors::https://huggingface.co/arbazsiddiqui/voxlock/resolve/${_voxlock_rev}/model.safetensors"
+        "voice-isolator-checkpoint.safetensors::https://huggingface.co/inworld/voice-isolator/resolve/${_voice_isolator_rev}/denoiser_realtime.safetensors")
 sha256sums=('SKIP'
-            'c90815e7cdd1a859029d2a7e8e9b30616b23d3abb183cbd38e4f79daab98ac42')
+            'c90815e7cdd1a859029d2a7e8e9b30616b23d3abb183cbd38e4f79daab98ac42'
+            '76598f05523c0669e76562a8b2f31c9d395fca316e80c907ee11775e7497ae0f')
 
 prepare() {
     cd "${srcdir}/${pkgbase}" || return
@@ -26,9 +31,12 @@ prepare() {
 build() {
     cd "${srcdir}/${pkgbase}" || return
     cargo build --frozen --release \
-        -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock
+        -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock \
+        -p voice-isolator
     target/release/voxlock-bundle "${srcdir}/voxlock-checkpoint.safetensors" \
         "${srcdir}/voxlock-model.safetensors"
+    target/release/voice-isolator-bundle "${srcdir}/voice-isolator-checkpoint.safetensors" \
+        "${srcdir}/voice-isolator-model.safetensors"
 }
 
 check() {
@@ -124,4 +132,18 @@ package_voxlock-native() {
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-FireRedVAD"
     install -Dm644 pyannote-segmentation/model/LICENSE-pyannote \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-pyannote"
+}
+
+package_voice-isolator-native() {
+    pkgdesc='Inworld Voice Isolator v1 realtime voice isolation, native int8/SIMD Rust engine (LADSPA plugin and file tool)'
+    license=('MIT OR Apache-2.0' 'Apache-2.0')
+    depends=('libgcc' 'glibc')
+    optdepends=('rtkit: real-time priority for the worker threads')
+
+    cd "${srcdir}/${pkgbase}" || return
+    install -Dm755 target/release/libvoice_isolator.so "${pkgdir}/usr/lib/ladspa/libvoice_isolator.so"
+    install -Dm755 target/release/voice-isolator-enhance "${pkgdir}/usr/bin/voice-isolator-enhance"
+    install -Dm644 "${srcdir}/voice-isolator-model.safetensors" \
+        "${pkgdir}/usr/share/voice-isolator-native/model.safetensors"
+    _licenses
 }

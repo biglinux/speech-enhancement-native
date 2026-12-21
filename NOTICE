@@ -94,5 +94,21 @@ project is not affiliated with or endorsed by the upstream authors.
    to `[in][out]` and with each LSTM direction's two biases summed
    (pyannote-segmentation/tools/export_weights.py), values otherwise unchanged.
 
+8. Inworld Voice Isolator v1 realtime
+   Inworld AI. https://github.com/inworld-ai/voice-isolator
+   License: Apache-2.0.
+   Checkpoint denoiser_realtime.safetensors (voice-isolator-v1-realtime) from
+   https://huggingface.co/inworld/voice-isolator, revision
+   9b0285b3fe8403aa8e2f1dbb2165a80a4294c970, sha256
+   76598f05523c0669e76562a8b2f31c9d395fca316e80c907ee11775e7497ae0f.
+   Not in the repository: the package build downloads the checkpoint, and
+   voice-isolator-native installs the file voice-isolator-bundle writes from
+   it, /usr/share/voice-isolator-native/model.safetensors.
+   Changes: every matrix of a product stored as int8 rows with per-row f32
+   scales, every other tensor and the metadata unchanged
+   (voice-isolator/src/lib.rs, write_bundle). The engine also reads the
+   checkpoint itself and quantizes it the same way as it loads. Third-party
+   datasets used to train the model are credited in the upstream NOTICE.
+
 Rust dependencies keep their own licenses; `cargo deny check licenses` lists
 them.

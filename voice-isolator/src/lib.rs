@@ -1,0 +1,291 @@
+//! Inworld Voice Isolator v1, realtime: keeps the voice of a 48 kHz mono
+//! stream and removes everything around it, with 20 ms of look-ahead by
+//! default.
+//!
+//! [`Model::load`] reads the release checkpoint (`denoiser_realtime.safetensors`
+//! of `inworld/voice-isolator`) and quantizes it to int8 rows (see
+//! `docs/voice-isolator.md`); [`Stream`] runs it over audio in pieces of any
+//! size, as the reference's streaming session does.
+
+mod attention;
+#[cfg(test)]
+#[path = "../../testdata/heap_calls.rs"]
+mod heap_calls;
+mod ladspa;
+mod lanes;
+mod network;
+#[cfg(test)]
+#[path = "../../testdata/plugin_faults.rs"]
+mod plugin_faults;
+mod stream;
+mod weights;
+
+use ops::safetensors::Tensors;
+use std::path::Path;
+
+pub use stream::{MAX_FRAMES, Stream};
+
+pub const SAMPLE_RATE: usize = 48_000;
+pub const N_FFT: usize = 2048;
+pub const HOP: usize = 480;
+const BINS: usize = N_FFT / 2 + 1;
+const BANDS: usize = 46;
+/// The widest band, in bins.
+const MAX_BAND: usize = 85;
+const WIDTH: usize = 512;
+const HEADS: usize = 8;
+const HEAD_DIM: usize = WIDTH / HEADS;
+const FFN: usize = 4 * WIDTH;
+/// Frames each time-attention query sees: itself and those before it.
+const WINDOW: usize = 1200;
+const INNER: usize = 2 * WIDTH;
+const STATES: usize = 16;
+const DT_RANK: usize = WIDTH / 16;
+const CONV: usize = 4;
+/// The trained look-aheads, in frames; the checkpoint embeds each by its index.
+pub const LOOKAHEADS: [usize; 3] = [0, 2, 4];
+/// How far the decoder's residual may move a bin, relative to its magnitude.
+const CORRECTION_BOUND: f32 = 0.5;
+
+/// The architecture the engine implements, as the checkpoint's `config`
+/// metadata states it.
+const CONFIG: &[(&str, &str)] = &[
+    ("attention_window_frames", "1200"),
+    (
+        "band_plan",
+        "[[100,1000],[250,4000],[500,8000],[1000,16000],[2000,24000]]",
+    ),
+    (
+        "block_types",
+        r#"["transformer","mamba","transformer","mamba","transformer","mamba","transformer"]"#,
+    ),
+    ("causal", "true"),
+    ("correction_bound", "0.5"),
+    ("dual_mode", "false"),
+    ("exclusive_axes", r#""time""#),
+    ("exclusive_self_attention", "true"),
+    ("hop_length", "480"),
+    ("lookahead_frames_choices", "[0,2,4]"),
+    ("mamba_conv", "4"),
+    ("mamba_expand", "2"),
+    ("mamba_state", "16"),
+    ("mode_film", "false"),
+    ("n_fft", "2048"),
+    ("num_heads", "8"),
+    ("sample_rate", "48000"),
+    ("width", "512"),
+];
+
+/// Bin ranges `[start, end)` of the bands, as the reference cuts the spectrum:
+/// each plan step's width up to its limit, both rounded to bins half to even.
+fn band_edges() -> Vec<(usize, usize)> {
+    const PLAN: [(f64, f64); 5] = [
+        (100.0, 1000.0),
+        (250.0, 4000.0),
+        (500.0, 8000.0),
+        (1000.0, 16000.0),
+        (2000.0, 24000.0),
+    ];
+    let hz_per_bin = SAMPLE_RATE as f64 / N_FFT as f64;
+    let mut edges = Vec::with_capacity(BANDS);
+    let mut start = 0;
+    for (width, upto) in PLAN {
+        let width = ((width / hz_per_bin).round_ties_even() as usize).max(1);
+        let upto = ((upto / hz_per_bin).round_ties_even() as usize).min(BINS);
+        while start < upto {
+            let end = (start + width).min(upto);
+            edges.push((start, end));
+            start = end;
+        }
+    }
+    if start < BINS {
+        edges.push((start, BINS));
+    }
+    edges
+}
+
+/// Refuses a checkpoint whose architecture is not the one the engine runs.
+fn check_config(t: &Tensors) -> Result<(), String> {
+    let text = t
+        .metadata("config")
+        .ok_or("the checkpoint has no config metadata")?;
+    let config: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("the checkpoint's config: {e}"))?;
+    for &(key, want) in CONFIG {
+        let want: serde_json::Value = serde_json::from_str(want).expect("a JSON literal");
+        if config.get(key) != Some(&want) {
+            return Err(format!(
+                "this engine runs voice-isolator-v1-realtime: {key} is {}, not {want}",
+                config
+                    .get(key)
+                    .map_or_else(|| "missing".to_owned(), ToString::to_string)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The network's weights, as int8 rows where a product reads them.
+pub struct Model {
+    weights: weights::Weights,
+}
+
+impl Model {
+    /// Reads a voice-isolator-v1-realtime checkpoint, or a bundle of it.
+    ///
+    /// # Errors
+    /// If the CPU lacks AVX2 or FMA, the file cannot be read, its config is not
+    /// the realtime model's, or a tensor is missing or has another shape.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return Err("the voice isolator needs a CPU with AVX2 and FMA".into());
+        }
+        let t = Tensors::read(path)?;
+        check_config(&t)?;
+        Ok(Self {
+            weights: weights::Weights::load(&t)?,
+        })
+    }
+}
+
+/// Writes the engine's model file from the release checkpoint, replacing
+/// `out`: its matrices as the int8 rows the engine makes of them, so either
+/// file gives the same output, and the rest as it is.
+///
+/// # Errors
+/// If the checkpoint cannot be read or writing `out` fails.
+pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
+    ops::safetensors::write_bundle(checkpoint, out, |name, dtype, shape| {
+        if weights::read_as_int8(name, dtype, shape) {
+            ops::safetensors::Stored::Int8
+        } else {
+            ops::safetensors::Stored::Copied
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model of deterministic weights the shape of the release checkpoint's.
+    pub fn synthetic_model() -> Model {
+        Model {
+            weights: weights::Weights::load(&Tensors::synthetic()).unwrap(),
+        }
+    }
+
+    /// Whether the calling test must return at once, this CPU lacking AVX2 or
+    /// FMA: it says so on stderr, past the harness's capture.
+    pub fn skipped() -> bool {
+        use std::io::Write;
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return false;
+        }
+        let test = std::thread::current();
+        let name = test.name().unwrap_or("a test");
+        let _ = writeln!(std::io::stderr(), "skipped {name}: no AVX2 and FMA");
+        true
+    }
+
+    /// The test recording, 3 s at 48 kHz, over steady noise.
+    pub fn noisy_speech() -> Vec<f32> {
+        let pcm = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/continuous-speech.pcm"
+        ));
+        let mut state: u32 = 7;
+        pcm.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((f64::from(state >> 8) / 16_777_216.0 - 0.5) * 0.02) as f32;
+                f32::from(i16::from_le_bytes(b)) / 32768.0 + noise
+            })
+            .collect()
+    }
+
+    /// `input` through a new stream in pushes of `push` samples, then flushed.
+    fn stream(
+        model: &Model,
+        input: &[f32],
+        push: usize,
+        frames: usize,
+        threads: usize,
+    ) -> Vec<f32> {
+        let mut s = Stream::new(model, 1, frames, threads);
+        let mut out = Vec::new();
+        for piece in input.chunks(push) {
+            s.push(model, piece, &mut out);
+        }
+        s.flush(model, &mut out);
+        out
+    }
+
+    /// The reference's `band_edges` for the released plan, its widths in bins.
+    #[test]
+    fn band_edges_match_reference() {
+        let widths: Vec<usize> = band_edges().iter().map(|(a, b)| b - a).collect();
+        let want = [
+            4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 7, 21, 21,
+            21, 21, 21, 21, 21, 21, 2, 43, 43, 43, 43, 43, 43, 43, 41, 85, 85, 85, 85, 1, 1,
+        ];
+        assert_eq!(widths, want);
+        assert_eq!(widths.iter().max(), Some(&MAX_BAND));
+    }
+
+    // Every token's arithmetic is the same however the frames are batched, the
+    // tokens split among threads and the input pushed: the integer sums are
+    // exact and nothing sums across tokens in another order.
+    #[test]
+    fn output_ignores_pushes_batches_and_threads() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let input = &noisy_speech()[..48_000];
+        let reference = stream(&model, input, 4800, 8, 1);
+        assert_eq!(reference.len(), input.len());
+        assert!(reference.iter().all(|v| v.is_finite()));
+        for (push, frames, threads) in [(333, 1, 3), (960, 3, 2), (48_000, 8, 4)] {
+            let out = stream(&model, input, push, frames, threads);
+            assert!(
+                out.iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "push {push}, {frames} frames a call, {threads} threads"
+            );
+        }
+    }
+
+    // The correction is a mask and a residual bounded by each bin's magnitude,
+    // so silence stays silent whatever the weights.
+    #[test]
+    fn silence_stays_silent() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let out = stream(&model, &vec![0.0; 9600], 960, 8, 2);
+        assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    // A reset stream gives what a new one does.
+    #[test]
+    fn reset_starts_over() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let input = &noisy_speech()[..24_000];
+        let mut s = Stream::new(&model, 2, 4, 2);
+        let mut first = Vec::new();
+        s.push(&model, input, &mut first);
+        s.reset(1);
+        let mut again = Vec::new();
+        s.push(&model, input, &mut again);
+        s.flush(&model, &mut again);
+        assert_eq!(again, stream(&model, input, input.len(), 4, 2));
+    }
+}
