@@ -938,6 +938,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
         .get_or_init(|| {
             let pacing = plugin_deferred::Pacing {
                 least_blocks: LEAST_BLOCKS,
+                compute_blocks: 1,
                 most_blocks: plugin_deferred::BATCH_BLOCKS,
                 before_run: Some(before_run),
             };

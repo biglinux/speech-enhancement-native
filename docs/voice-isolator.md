@@ -148,10 +148,21 @@ unchanged. The engine refuses a bundle of unrotated backbone rows by name.
 
 `libvoice_isolator.so` holds the LADSPA plugin `voice_isolator_native` for 48
 kHz mono and `voice_isolator_native_deferred`, which runs it on a worker thread
-(README) at least 20 ms at a time and up to 80 ms when behind. Use the deferred
+(README) at least 40 ms at a time and up to 80 ms when behind. Use the deferred
 label for live audio: a call of one frame keeps four P-cores busy for about
 7 ms of its 10, which a host's audio thread does not have. The output is silent
 for the latency, then the stream's output that late.
+
+`voice_isolator_native_deferred_20ms` is the same plugin at least 20 ms at a
+time, for 40 ms less delay. Fed in real time on the i5-13400 with four threads,
+20 ms calls took 182 to 188 s of CPU per minute of audio and up to 5% of them
+ran past their 20 ms; 40 ms calls took 152 to 163 s. On the CPU, prefer the
+40 ms label.
+
+The worker's queue adds the host block, the least run and as long again for its
+computing: 80 ms over the host block, 40 ms under the 20 ms label. With 10 ms
+for the computing, which takes 26 ms for a 40 ms run, the voice broke up for a
+few milliseconds again and again on a worker that kept up.
 
 The first five ports are DPDFNet's, so a host drives either through the same
 ones.

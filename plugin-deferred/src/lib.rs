@@ -16,12 +16,12 @@
 //! reaches across the change.
 //!
 //! The outputs start `slack` frames behind: the largest host block yet, the
-//! least the inner plugin runs on, and one worker block for its computing. A
-//! worker late past that plays silence and the delay grows; once the worker
-//! has kept up for [`SETTLE`], frames are skipped while every processed
-//! output is quiet until it is back within one worker block of the slack,
-//! and past [`MAX_DELAY`] at once. The `latency` output control, when the
-//! inner plugin has one, adds the slack.
+//! least the inner plugin runs on, and the time its computing takes
+//! ([`Pacing::compute_blocks`]). A worker late past that plays silence and
+//! the delay grows; once the worker has kept up for [`SETTLE`], frames are
+//! skipped while every processed output is quiet until it is back within one
+//! worker block of the slack, and past [`MAX_DELAY`] at once. The `latency`
+//! output control, when the inner plugin has one, adds the slack.
 //!
 //! The worker runs at real-time priority 1, above every ordinary thread,
 //! set by itself where the process may, else through RTKit ([`Realtime`]),
@@ -123,6 +123,8 @@ pub struct Deferred {
     /// The fewest and the most frames one inner run takes, whole worker blocks.
     least: usize,
     most: usize,
+    /// Frames of the slack that cover one least run's computing.
+    compute: usize,
     before_run: Option<unsafe fn(*mut c_void, usize)>,
     _name: CString,
     _strings: Vec<CString>,
@@ -151,6 +153,9 @@ pub struct Pacing {
     /// more for a model that costs less per second in longer runs, at that
     /// much more delay.
     pub least_blocks: usize,
+    /// Worker blocks of delay that cover the computing of one least run. A run
+    /// that takes longer breaks the voice up even when the worker keeps up.
+    pub compute_blocks: usize,
     /// The most worker blocks one run takes when that many wait, from
     /// `least_blocks` to [`BATCH_BLOCKS`]: more for a model that costs less
     /// per second in longer runs, whose longest run stays far within RTKit's
@@ -167,6 +172,7 @@ impl Pacing {
     /// depend on the run's length.
     pub const PER_BLOCK: Pacing = Pacing {
         least_blocks: 1,
+        compute_blocks: 1,
         most_blocks: 1,
         before_run: None,
     };
@@ -272,6 +278,7 @@ pub unsafe fn wrap(
         latency,
         least: least_blocks * WORK_BLOCK,
         most: pacing.most_blocks.clamp(least_blocks, BATCH_BLOCKS) * WORK_BLOCK,
+        compute: pacing.compute_blocks * WORK_BLOCK,
         before_run: pacing.before_run,
         _name: name,
         _strings: strings,
@@ -568,7 +575,7 @@ impl Instance {
         let s = &*self.shared;
         // The outbox must hold a whole host block of output before the worker
         // can have seen its input, so a larger block widens the slack at once.
-        let slack = n + w.least + WORK_BLOCK;
+        let slack = n + w.least + w.compute;
         if !self.started {
             self.slack = slack;
             self.lead_in = slack;

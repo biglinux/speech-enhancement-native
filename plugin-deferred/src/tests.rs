@@ -137,6 +137,7 @@ fn wrapped() -> &'static Deferred {
     WRAPPED.get_or_init(|| {
         let pacing = Pacing {
             least_blocks: 1,
+            compute_blocks: 1,
             most_blocks: BATCH_BLOCKS,
             before_run: Some(note_overdue),
         };
@@ -502,7 +503,7 @@ fn behind_worker_batches_blocks() {
 }
 
 /// A plugin wrapped to run on at least four blocks never runs on fewer, and
-/// its output comes the larger slack late, exactly.
+/// its output comes that and its computing's blocks late, exactly.
 #[test]
 fn least_run_sets_slack() {
     static LONG: OnceLock<Deferred> = OnceLock::new();
@@ -512,6 +513,7 @@ fn least_run_sets_slack() {
     let w = LONG.get_or_init(|| {
         let pacing = Pacing {
             least_blocks: 4,
+            compute_blocks: 3,
             most_blocks: 4,
             before_run: None,
         };
@@ -519,7 +521,7 @@ fn least_run_sets_slack() {
         unsafe { wrap(&INNER.0, c"stand_in_long_deferred", 3, pacing) }
     });
     let block = 256;
-    let slack = block + 4 * WORK_BLOCK + WORK_BLOCK;
+    let slack = block + (4 + 3) * WORK_BLOCK;
     let mut host = Host::of(w, 2.0);
     let input = ramp(48_000);
     SHORTEST_RUN.store(usize::MAX, Ordering::Relaxed);

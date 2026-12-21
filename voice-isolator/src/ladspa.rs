@@ -379,41 +379,36 @@ unsafe fn before_run(h: *mut c_void, _overdue: usize) {
 
 /// LADSPA host entry point: the plugin on the host's thread, then as
 /// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
-/// input's delayed copy appended.
+/// input's delayed copy appended. The deferred plugin computes 40 ms at a time;
+/// the last one 20 ms, for 40 ms less delay at a sixth more CPU time.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    static DEFERRED: OnceLock<plugin_deferred::Deferred> = OnceLock::new();
-    match index {
-        0 => &raw const DESC,
-        1 => {
-            // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s
-            // too, and `DESC` is static.
-            let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
-            DEFERRED
-                .get_or_init(|| {
-                    // Two frames a run cost a sixth less per second than one,
-                    // the margin that keeps four threads within real time.
-                    let pacing = plugin_deferred::Pacing {
-                        least_blocks: 2,
-                        most_blocks: plugin_deferred::BATCH_BLOCKS,
-                        before_run: Some(before_run),
-                    };
-                    // SAFETY: this library's own LADSPA descriptor, static, and
-                    // `before_run` takes the handles its `instantiate` makes.
-                    unsafe {
-                        plugin_deferred::wrap(
-                            inner,
-                            c"voice_isolator_native_deferred",
-                            0x00B6_5661,
-                            pacing,
-                        )
-                    }
-                })
-                .descriptor()
-                .cast()
-        }
-        _ => std::ptr::null(),
-    }
+    static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 2] = [const { OnceLock::new() }; 2];
+    // On four P-cores 40 ms take 26 ms to compute, 34 ms at the 99th
+    // percentile, and 20 ms take 16 and 22: each gets its own length again.
+    let (label, id, least_blocks, compute_blocks) = match index {
+        0 => return &raw const DESC,
+        1 => (c"voice_isolator_native_deferred", 0x00B6_5661, 4, 4),
+        2 => (c"voice_isolator_native_deferred_20ms", 0x00B6_5662, 2, 2),
+        _ => return std::ptr::null(),
+    };
+    // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
+    // and `DESC` is static.
+    let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
+    DEFERRED[index as usize - 1]
+        .get_or_init(|| {
+            let pacing = plugin_deferred::Pacing {
+                least_blocks,
+                compute_blocks,
+                most_blocks: plugin_deferred::BATCH_BLOCKS,
+                before_run: Some(before_run),
+            };
+            // SAFETY: this library's own LADSPA descriptor, static, and
+            // `before_run` takes the handles its `instantiate` makes.
+            unsafe { plugin_deferred::wrap(inner, label, id, pacing) }
+        })
+        .descriptor()
+        .cast()
 }
 
 #[cfg(test)]
@@ -562,26 +557,28 @@ mod tests {
         }
     }
 
-    /// Hosts get the plugin on their own thread, and under a label of its
-    /// own the deferred one: the same ports, then the input's delayed copy.
+    /// Hosts get the plugin on their own thread, and under labels of their
+    /// own the deferred ones: the same ports, then the input's delayed copy.
     #[test]
     fn published_deferred_with_delayed_input() {
         assert!(std::ptr::eq(ladspa_descriptor(0), &raw const DESC));
-        // SAFETY: the entry point hands out a static descriptor.
-        let desc = unsafe { &*ladspa_descriptor(1) };
-        assert_eq!(desc.port_count as usize, PORT_COUNT + 1);
-        // SAFETY: as above, `port_count` names.
-        let (label, last) = unsafe {
-            (
-                std::ffi::CStr::from_ptr(desc.label),
-                std::ffi::CStr::from_ptr(*desc.port_names.add(PORT_COUNT)),
-            )
-        };
-        assert_eq!(
-            (label, last),
-            (c"voice_isolator_native_deferred", c"Input (delayed)")
-        );
-        assert!(ladspa_descriptor(2).is_null());
+        for (index, want) in [
+            (1, c"voice_isolator_native_deferred"),
+            (2, c"voice_isolator_native_deferred_20ms"),
+        ] {
+            // SAFETY: the entry point hands out a static descriptor.
+            let desc = unsafe { &*ladspa_descriptor(index) };
+            assert_eq!(desc.port_count as usize, PORT_COUNT + 1);
+            // SAFETY: as above, `port_count` names.
+            let (label, last) = unsafe {
+                (
+                    std::ffi::CStr::from_ptr(desc.label),
+                    std::ffi::CStr::from_ptr(*desc.port_names.add(PORT_COUNT)),
+                )
+            };
+            assert_eq!((label, last), (want, c"Input (delayed)"));
+        }
+        assert!(ladspa_descriptor(3).is_null());
     }
 
     #[test]
