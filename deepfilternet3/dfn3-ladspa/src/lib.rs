@@ -5,8 +5,6 @@
 //! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
 //! the model runs and checks the fault contract through the C ABI.
 
-#![allow(clippy::needless_range_loop)] // numeric kernels index by design
-
 #[cfg(test)]
 #[path = "../../../testdata/plugin_faults.rs"]
 mod plugin_faults;
@@ -524,7 +522,10 @@ impl Dfn3Network {
 }
 
 /// Separable conv: depthwise kernel 3 stride 2 (pad 1), pointwise, ReLU.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a kernel takes its buffers, weights and dimensions explicitly"
+)]
 fn sep_s2(
     dst: &mut [f32],
     scr: &mut [f32],

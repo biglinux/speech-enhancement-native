@@ -5,8 +5,8 @@ use pyannote_segmentation::{CLASSES, FRAMES, SAMPLE_RATE, WINDOW, segment};
 
 fn speech(name: &str) -> Vec<f32> {
     let path = format!("{}/../testdata/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read(path)
-        .unwrap()
+    std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
         .as_chunks::<2>()
         .0
         .iter()

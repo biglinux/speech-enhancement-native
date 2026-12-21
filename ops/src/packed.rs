@@ -52,6 +52,9 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
 /// of 8, `cols` even and at most 1024. Every tier gives the scalar product's bits.
 /// The AVX2 and AVX-VNNI tiles share each weight load among 4 or 6 vectors and
 /// each activation load among 16 rows.
+///
+/// # Panics
+/// If the dimensions break the bounds above or a slice is shorter than they need.
 pub fn matmul(
     y: &mut [f32],
     ys: usize,

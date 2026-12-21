@@ -24,8 +24,6 @@
 //! `test_model` (tests only, from `gtcrn-aec`) loads the model every test runs
 //! on.
 
-#![allow(non_camel_case_types)]
-
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::DirBuilder;
 use std::io::Write;
@@ -622,7 +620,10 @@ static FACTORY: spa_handle_factory = spa_handle_factory {
 /// `factory` and `index` must be valid non-null pointers per the SPA
 /// `spa_handle_factory_enum` contract. Called by the PipeWire loader.
 #[unsafe(no_mangle)]
-#[allow(private_interfaces)]
+#[expect(
+    private_interfaces,
+    reason = "the SPA loader sees only the C layout of the factory struct"
+)]
 pub unsafe extern "C" fn spa_handle_factory_enum(
     factory: *mut *const spa_handle_factory,
     index: *mut u32,

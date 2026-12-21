@@ -60,6 +60,9 @@ pub struct Down3 {
 impl Down3 {
     /// Reserves work storage for blocks of up to `max_input` samples, so the
     /// real-time path does not allocate. Larger blocks still work and grow it.
+    ///
+    /// # Panics
+    /// If `max_input` and the filter history overflow `usize`.
     #[must_use]
     pub fn new(max_input: usize) -> Self {
         Self {
@@ -118,6 +121,9 @@ pub struct Up3 {
 impl Up3 {
     /// Reserves work storage for blocks of up to `max_input` samples, so the
     /// real-time path does not allocate. Larger blocks still work and grow it.
+    ///
+    /// # Panics
+    /// If `max_input` and the filter history overflow `usize`.
     #[must_use]
     pub fn new(max_input: usize) -> Self {
         let h = prototype(CUTOFF);

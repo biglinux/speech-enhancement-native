@@ -33,15 +33,16 @@ impl<'a> Cursor<'a> {
         self.p = end;
         Ok(value)
     }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
+    }
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().map_err(|_| "GGUF u32")?,
-        ))
+        Ok(u32::from_le_bytes(self.array()?))
     }
     fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().map_err(|_| "GGUF u64")?,
-        ))
+        Ok(u64::from_le_bytes(self.array()?))
     }
     fn usize(&mut self) -> Result<usize, String> {
         usize::try_from(self.u64()?).map_err(|_| "GGUF integer too large".into())
@@ -59,11 +60,11 @@ impl<'a> Cursor<'a> {
     // cannot be skipped: their length is unknown, so reject rather than desync.
     fn value(&mut self, ty: u32, in_array: bool) -> Result<Option<u64>, String> {
         Ok(match ty {
-            0 => Some(self.take(1)?[0] as u64),
+            0 => Some(u64::from(self.take(1)?[0])),
             1 => u64::try_from(self.take(1)?[0] as i8).ok(),
-            2 => Some(u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as u64),
-            3 => u64::try_from(i16::from_le_bytes(self.take(2)?.try_into().unwrap())).ok(),
-            4 => Some(self.u32()? as u64),
+            2 => Some(u64::from(u16::from_le_bytes(self.array()?))),
+            3 => u64::try_from(i16::from_le_bytes(self.array()?)).ok(),
+            4 => Some(u64::from(self.u32()?)),
             5 => u64::try_from(self.u32()? as i32).ok(),
             6 => {
                 self.take(4)?;
@@ -74,7 +75,7 @@ impl<'a> Cursor<'a> {
                 if b > 1 {
                     return Err("invalid GGUF bool".into());
                 }
-                Some(b as u64)
+                Some(u64::from(b))
             }
             8 => {
                 self.string()?;
@@ -106,6 +107,8 @@ impl<'a> Cursor<'a> {
 }
 
 impl Gguf {
+    /// # Errors
+    /// If the file cannot be read or is not a GGUF file this parser accepts.
     pub fn load(path: &str) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
         let mut bytes = Vec::new();

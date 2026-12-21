@@ -620,7 +620,7 @@ pub(crate) fn embed(w: &Weights, fft: &Fft, audio: &[f32]) -> Result<[f32; EMBED
     Ok(head.embed(&joined, frames))
 }
 
-/// The shortest audio [`embed`] takes: two fbank frames, for the deviation.
+/// The shortest audio `embed` takes: two fbank frames, for the deviation.
 pub const MIN_EMBED: usize = FBANK_WIN + FBANK_HOP;
 
 /// Quantizes each `len`-long vector of `x` to int16, returning one scale per vector.

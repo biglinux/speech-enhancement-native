@@ -166,7 +166,7 @@ impl<'a> View<'a> {
     }
 }
 
-/// Weights [kt,kf,group,input_per_group,output_per_group]. BN is folded offline.
+/// Weights `[kt,kf,group,input_per_group,output_per_group]`. BN is folded offline.
 struct Conv {
     ci: usize,
     co: usize,
@@ -678,7 +678,7 @@ impl DprnnBlock {
         }
         &self.out
     }
-    /// [`Self::forward_reference`] with the input projections batched and a smaller
+    /// `Self::forward_reference` with the input projections batched and a smaller
     /// working set. The spectral recurrence stays sequential in each direction.
     pub(crate) fn forward(&mut self, x: &[f32]) -> &[f32] {
         let c = self.c;

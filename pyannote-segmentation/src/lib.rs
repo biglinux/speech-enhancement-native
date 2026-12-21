@@ -269,6 +269,10 @@ fn bilstm(layer: &[Direction; 2], x: &[f32], n: usize, cin: usize) -> Vec<f32> {
 /// Log-probabilities of the [`CLASSES`] for each of the [`FRAMES`] frames of
 /// each window: `windows` holds `n` windows of [`WINDOW`] samples at 16 kHz,
 /// `out` receives `n · FRAMES · CLASSES` values, window by window.
+///
+/// # Panics
+/// If `windows` is not a whole number of windows or `out` not `n · FRAMES · CLASSES`
+/// values long.
 pub fn segment(windows: &[f32], out: &mut [f32]) {
     assert!(windows.len().is_multiple_of(WINDOW));
     let n = windows.len() / WINDOW;

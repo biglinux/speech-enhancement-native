@@ -158,6 +158,9 @@ impl Bundle {
             Into::into,
         )
     }
+    /// # Errors
+    /// If `manifest.json` or `weights.bin` cannot be read or exceeds its size cap, or
+    /// the manifest does not describe these weights.
     pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Self>> {
         let dir = dir.as_ref();
         let m = read_bounded(&dir.join("manifest.json"), MANIFEST_LIMIT)?;
@@ -222,6 +225,9 @@ impl Bundle {
         Ok(widened)
     }
     /// Parses the manifest again; for construction, never for processing.
+    ///
+    /// # Errors
+    /// If the stored manifest is not JSON.
     pub fn manifest(&self) -> Result<Value> {
         serde_json::from_slice(&self.manifest_json).map_err(|e| e.to_string())
     }

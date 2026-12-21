@@ -25,6 +25,9 @@ use gguf::Gguf;
 /// run the DAF adaptive front-end, AGC-normalize, GTCRN mask, iSTFT, un-gain.
 /// Unlike LocalVQE, the DAF neither filters nor adapts on a silent microphone
 /// block ([`ops::is_silent`]).
+///
+/// # Errors
+/// If the model lacks a DAF tensor.
 pub fn run_aec(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f32>, String> {
     const MBLK: usize = 128; // DAF block
     let n = (mic.len().min(reference.len()) / MBLK) * MBLK;
@@ -124,6 +127,8 @@ pub fn clips(previous: f32, samples: &[f32]) -> impl Iterator<Item = usize> + '_
 impl Streamer {
     pub const HOP: usize = 256;
 
+    /// # Errors
+    /// If the model lacks a DAF tensor or its `stft.win2` is not 512 samples.
     pub fn new(m: &Model) -> Result<Self, String> {
         let _ = ops::simd_tier(); // resolve ISA dispatch off the callback
         let [.., win2] = m.stft_tensors();
@@ -325,6 +330,9 @@ impl Streamer {
 
 /// Whole-signal convenience over the streaming path (16 kHz), for offline use and
 /// parity with `localvqe --stream`.
+///
+/// # Errors
+/// What [`Streamer::new`] refuses.
 pub fn run_aec_stream(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f32>, String> {
     let n = mic.len().min(reference.len());
     let mut s = Streamer::new(m)?;
@@ -444,6 +452,10 @@ fn validate_geometry(geometry: &Geometry) -> Result<(), String> {
 
 impl Model {
     /// Load and check the weights of a GTCRN-AEC `.gguf`.
+    ///
+    /// # Errors
+    /// If the file is not a GGUF file, lacks a hyperparameter or tensor of the schema,
+    /// or its STFT matrices are not a sine-windowed real DFT.
     pub fn load(path: &str) -> Result<Self, String> {
         let mut w = Gguf::load(path)?;
         let size = |key: &str| -> Result<usize, String> {

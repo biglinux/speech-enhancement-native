@@ -67,7 +67,10 @@ impl Plan {
             four: scalar::<4>,
         }
     }
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a kernel takes its buffers, weights and dimensions explicitly"
+    )]
     pub(crate) fn apply(
         &self,
         out: &mut [f32],
@@ -115,7 +118,7 @@ unsafe fn scalar<const B: usize>(
             let mut sum = 0i32;
             for j in 0..cols {
                 let at = (r / 8) * (8 * cols) + (j / 2) * 16 + (r % 8) * 2 + j % 2;
-                sum += w[at] as i32 * q[k * cols + j] as i32;
+                sum += i32::from(w[at]) * i32::from(q[k * cols + j]);
             }
             out[k * rows + r] = (sum as f32 * sw[r]) * sx[k];
         }
@@ -225,7 +228,7 @@ mod tests {
         for k in 0..B {
             for r in 0..rows {
                 let s: i64 = (0..cols)
-                    .map(|j| w[r * cols + j] as i64 * q[k * cols + j] as i64)
+                    .map(|j| i64::from(w[r * cols + j]) * i64::from(q[k * cols + j]))
                     .sum();
                 reference[k * rows + r] = (s as f32 * sw[r]) * sx[k];
             }

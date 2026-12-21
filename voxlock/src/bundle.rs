@@ -7,6 +7,10 @@ use crate::tensors::Tensors;
 use std::path::Path;
 
 /// Writes the bundle of `checkpoint` to `out`, replacing it.
+///
+/// # Errors
+/// If the checkpoint cannot be read or lacks a tensor of the expected shape, or
+/// writing `out` fails.
 pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
     let t = Tensors::read(checkpoint)?;
     let mut header = serde_json::Map::new();

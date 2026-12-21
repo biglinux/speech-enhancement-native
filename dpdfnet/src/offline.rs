@@ -50,6 +50,10 @@ type Sink = SyncSender<Result<Output>>;
 /// Reads interleaved f32 little-endian 48 kHz frames until end of input and
 /// writes the enhanced frames, same length and channel count, without the
 /// plugin's latency. Each channel gets `threads / channels` stage threads.
+///
+/// # Errors
+/// If `channels` or `threads` is 0, `speech_only` is outside 1 to 5, or reading,
+/// processing or writing fails.
 pub fn enhance(
     bundle: &Arc<Bundle>,
     input: impl Read + Send,

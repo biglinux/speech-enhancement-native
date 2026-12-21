@@ -8,8 +8,14 @@
 //! libm math; the SIMD GRU gates and `log10` use range-reduced polynomials. Each
 //! kernel's docs say which tiers give the same bits.
 
-#![allow(clippy::needless_range_loop)] // numeric kernels index by design
-#![allow(clippy::too_many_arguments)] // kernels take weights, bias and dimensions explicitly
+#![expect(
+    clippy::needless_range_loop,
+    reason = "numeric kernels index by design"
+)]
+#![expect(
+    clippy::too_many_arguments,
+    reason = "kernels take weights, bias and dimensions explicitly"
+)]
 
 /// Picks the multiply-add inside the 256-bit kernels: real FMA in the AVX2
 /// expansion, a separate multiply and add in the AVX one. A const generic cannot do
@@ -369,6 +375,9 @@ unsafe fn vdot_avx(a: &[f32], b: &[f32]) -> f32 {
 
 /// f32 dot product. The SIMD tiers reassociate the sum, so they are not
 /// bit-identical to each other or to [`vdot`].
+///
+/// # Panics
+/// If `a` and `b` differ in length.
 #[must_use]
 pub fn vdot_f32(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "vdot_f32: shape mismatch");
@@ -427,6 +436,9 @@ unsafe fn axpy_avx(y: &mut [f32], x: &[f32], a: f32) {
 }
 
 /// In-place AXPY `y += a*x` over equal-length slices.
+///
+/// # Panics
+/// If `y` and `x` differ in length.
 pub fn axpy_f32(y: &mut [f32], x: &[f32], a: f32) {
     assert_eq!(y.len(), x.len(), "axpy_f32: shape mismatch");
     #[cfg(target_arch = "x86_64")]

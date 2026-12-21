@@ -575,8 +575,12 @@ impl Instance {
         }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];
-            // SAFETY: a connected control port points to one float.
-            let value = if p.is_null() { f32::NAN } else { unsafe { *p } };
+            let value = if p.is_null() {
+                f32::NAN
+            } else {
+                // SAFETY: a connected control port points to one float.
+                unsafe { *p }
+            };
             slot.store(value.to_bits(), Ordering::Relaxed);
         }
         let channels_in = w.audio_in.len();

@@ -44,6 +44,9 @@ fn gru_update_on(tier: u8, h: &mut [f32], wx: &[f32], rh: &[f32], b: &[f32]) {
 /// quantized to int16 per product, gates and state stay f32. ONNX gate order
 /// `[z,r,h]`, `linear_before_reset=1`. `scratch` holds at least `6*hs` values and
 /// `xq16` at least `max(input, hs)`.
+///
+/// # Panics
+/// If a slice is shorter than the dimensions need or they overflow `usize`.
 pub fn gru_cell_packed(
     h: &mut [f32],
     x: &[f32],
@@ -84,6 +87,9 @@ pub fn gru_cell_packed(
 /// `x[i*8+lane]` is input feature `i` of a lane and `h[j*8+lane]` its hidden state,
 /// updated in place. `wih`/`whh` are `[3*nh][nin]`/`[3*nh][nh]` row-major, `bih` and
 /// `bhh` hold `3*nh` values, and `nh <= 16`.
+///
+/// # Panics
+/// If `nh` exceeds 16 or a slice is shorter than the dimensions need.
 pub fn gru8(
     x: &[f32],
     nin: usize,

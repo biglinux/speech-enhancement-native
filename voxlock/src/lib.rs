@@ -10,7 +10,10 @@
 //! through it; `voice_source` is where its instances get their voice and keep
 //! one they learn.
 
-#![allow(clippy::needless_range_loop)] // numeric kernels index by design
+#![expect(
+    clippy::needless_range_loop,
+    reason = "numeric kernels index by design"
+)]
 
 mod bundle;
 pub mod diarize;
@@ -79,12 +82,19 @@ enum EnrollWeights {
 
 impl Model {
     /// The separator and the voice enrollment.
+    ///
+    /// # Errors
+    /// If the file cannot be read, a tensor's name, dtype or shape is not the model's,
+    /// or the CPU lacks AVX2 and FMA.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::read(path, false)
     }
 
     /// As [`Model::load`], with the speaker embedding head for [`Model::embed`]:
     /// 15 MB more, which the separator does not use.
+    ///
+    /// # Errors
+    /// As [`Model::load`].
     pub fn load_with_embeddings(path: &Path) -> Result<Self, String> {
         Self::read(path, true)
     }
@@ -126,6 +136,10 @@ impl Model {
 
     /// Enrolls a speaker from at least 3 s of their voice at 16 kHz; a longer
     /// sample gives its loudest 3 s within the first 30 s.
+    ///
+    /// # Errors
+    /// If `sample` is shorter than 3 s, or the enrollment weights cannot be read
+    /// again from the model file.
     pub fn enroll(&self, sample: &[f32]) -> Result<Voice, String> {
         if sample.len() < VOICE_LEN {
             return Err(format!(
@@ -153,6 +167,9 @@ impl Model {
     /// The speaker embedding of `audio`, 16 kHz mono of at least [`MIN_EMBED`]
     /// samples, unit length: two voices' cosine similarity is the dot product.
     /// Needs a model from [`Model::load_with_embeddings`].
+    ///
+    /// # Errors
+    /// If the model has no embedding head or `audio` is shorter than [`MIN_EMBED`].
     pub fn embed(&self, audio: &[f32]) -> Result<[f32; EMBEDDING], String> {
         match &self.enroll {
             EnrollWeights::Resident(w) => enroll::embed(w, &self.fft, audio),
@@ -248,6 +265,9 @@ pub fn default_threads() -> usize {
 }
 
 /// The whole call in, the speaker out, same length, on `threads` threads.
+///
+/// # Errors
+/// If the call is not longer than the padding or holds a non-finite sample.
 pub fn isolate(
     model: &Model,
     voice: &Voice,

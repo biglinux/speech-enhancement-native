@@ -117,7 +117,7 @@ mod tests {
             (7000.0, 2e-2),
         ] {
             let line: Vec<f32> = (0..4096)
-                .map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / 16000.0).sin() as f32)
+                .map(|i| (2.0 * std::f64::consts::PI * freq * f64::from(i) / 16000.0).sin() as f32)
                 .collect();
             for delay in [20.0, 20.25, 20.5, 33.875] {
                 let mut err = 0.0f64;

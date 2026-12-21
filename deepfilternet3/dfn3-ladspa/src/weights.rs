@@ -1,7 +1,10 @@
 //! Where each tensor sits in the weight blob, in the order
 //! `deepfilternet3/scripts/quantize_int8.py` wrote them. Names follow the upstream
 //! ONNX tensors.
-#![allow(non_snake_case)]
+#![expect(
+    non_snake_case,
+    reason = "accessors keep the upstream ONNX tensor names"
+)]
 
 pub(crate) struct W(pub(crate) dfn3_plugin::Tensors);
 

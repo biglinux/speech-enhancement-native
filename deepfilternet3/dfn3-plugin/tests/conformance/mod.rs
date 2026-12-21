@@ -93,12 +93,18 @@ impl Run {
     fn new(controls: &[(c_ulong, f32)]) -> Self {
         let d = &DESCRIPTOR;
         // SAFETY: instantiate() takes no pointer it reads.
-        let h = unsafe { (d.instantiate.unwrap())(d, 48000) };
+        let h = unsafe { (d.instantiate.expect("the descriptor has instantiate"))(d, 48000) };
         assert!(!h.is_null());
         let mut values: Box<[f32]> = controls.iter().map(|&(_, v)| v).collect();
         for (k, &(port, _)) in controls.iter().enumerate() {
             // SAFETY: `h` is live, and the boxed controls stay put while it is.
-            unsafe { (d.connect_port.unwrap())(h, port, values[k..].as_mut_ptr()) };
+            unsafe {
+                (d.connect_port.expect("the descriptor has connect_port"))(
+                    h,
+                    port,
+                    values[k..].as_mut_ptr(),
+                )
+            };
         }
         Self {
             d,
@@ -109,13 +115,18 @@ impl Run {
 
     fn activate(&self) {
         // SAFETY: `h` is live until drop.
-        unsafe { (self.d.activate.unwrap())(self.h) };
+        unsafe { (self.d.activate.expect("the descriptor has activate"))(self.h) };
     }
 
     /// Runs `input` in blocks of `block` through separate input and output buffers,
     /// or through one buffer when `in_place`.
     fn process(&self, input: &[f32], block: usize, in_place: bool) -> Vec<f32> {
-        let (connect, run) = (self.d.connect_port.unwrap(), self.d.run.unwrap());
+        let (connect, run) = (
+            self.d
+                .connect_port
+                .expect("the descriptor has connect_port"),
+            self.d.run.expect("the descriptor has run"),
+        );
         let mut inbuf = vec![0.0f32; block];
         let mut outbuf = vec![0.0f32; block];
         let out_ptr = if in_place {
@@ -143,7 +154,7 @@ impl Run {
 impl Drop for Run {
     fn drop(&mut self) {
         // SAFETY: `h` came from instantiate() and is reclaimed once, here.
-        unsafe { (self.d.cleanup.unwrap())(self.h) };
+        unsafe { (self.d.cleanup.expect("the descriptor has cleanup"))(self.h) };
     }
 }
 
@@ -157,8 +168,9 @@ fn run_with(controls: &[(c_ulong, f32)], input: &[f32]) -> Vec<f32> {
 #[test]
 fn rates_other_than_48k_are_rejected() {
     let d = &DESCRIPTOR;
+    let instantiate = d.instantiate.expect("the descriptor has instantiate");
     // SAFETY: instantiate() takes no pointer it reads.
-    assert!(unsafe { (d.instantiate.unwrap())(d, 44100) }.is_null());
+    assert!(unsafe { instantiate(d, 44100) }.is_null());
 }
 
 #[test]
@@ -314,7 +326,7 @@ fn lag(input: &[f32], output: &[f32]) -> usize {
             };
             score(a).total_cmp(&score(b))
         })
-        .unwrap()
+        .expect("a nonempty range of lags")
 }
 
 #[test]
@@ -606,7 +618,10 @@ fn run_never_allocates() {
                 (VOICE_SENSITIVITY, 5.0),
             ]);
             run.activate();
-            let (connect, plugin_run) = (run.d.connect_port.unwrap(), run.d.run.unwrap());
+            let (connect, plugin_run) = (
+                run.d.connect_port.expect("the descriptor has connect_port"),
+                run.d.run.expect("the descriptor has run"),
+            );
             let mut buf = vec![0.0f32; block];
             // SAFETY: `run.h` is live; `buf` holds `block` samples and outlives the runs.
             unsafe {

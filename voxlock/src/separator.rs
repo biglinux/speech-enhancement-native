@@ -343,7 +343,10 @@ impl<T> Plane<T> {
 
     /// # Safety
     /// No other task of this phase touches `r`.
-    #[allow(clippy::mut_from_ref)]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "each task of a phase takes a disjoint range, as the caller guarantees"
+    )]
     unsafe fn part(&self, r: std::ops::Range<usize>) -> &mut [T] {
         assert!(r.start <= r.end && r.end <= self.len);
         // SAFETY: in bounds by the assert; exclusive by the caller's contract.
@@ -602,6 +605,10 @@ impl Separator {
     /// Separates `out.len() / 512` consecutive frames, at most [`Self::capacity`], for
     /// `voice`: `wav` holds them at a hop of 128 samples, and `out` receives each
     /// Hann-windowed output frame to overlap-add.
+    ///
+    /// # Panics
+    /// If `out` is not 1 to [`Self::capacity`] frames, `wav` does not hold them at
+    /// the hop, or a separator thread failed.
     pub fn frames(&mut self, model: &Model, voice: &Voice, wav: &[f32], out: &mut [f32]) {
         let k = out.len() / N_FFT;
         assert!(

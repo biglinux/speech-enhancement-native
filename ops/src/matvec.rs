@@ -48,7 +48,6 @@ pub fn matmul_t(y: &mut [f32], a: &[f32], x: &[f32], xs: usize, rows: usize, m: 
     matmul_on(simd_tier(), y, a, x, xs, rows, m, n);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn matmul_on(
     tier: u8,
     y: &mut [f32],

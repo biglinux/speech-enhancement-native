@@ -29,7 +29,7 @@ fn ladspa_chain(x: &[f32]) -> Vec<f32> {
     input.reverse();
     input.extend_from_slice(x);
     input.resize(input.len() + LATENCY, 0.0);
-    let mut p = AudioProcessor::new(load()).unwrap();
+    let mut p = AudioProcessor::new(load()).expect("a processor of the test bundle");
     p.set_attenuation_db(48.0);
     p.reset();
     let mut y = vec![0.0; input.len()];

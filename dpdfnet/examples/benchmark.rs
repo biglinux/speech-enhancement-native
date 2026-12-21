@@ -44,7 +44,7 @@ fn go() -> Result<(), String> {
             let start = Instant::now();
             p.process(chunk, &mut out);
             times[n] = start.elapsed().as_secs_f64() * 1e6;
-            checksum += out[HOP / 2] as f64;
+            checksum += f64::from(out[HOP / 2]);
         }
         elapsed = all.elapsed().as_secs_f64();
     });

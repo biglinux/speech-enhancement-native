@@ -67,6 +67,12 @@ fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) ->
 
 /// Who speaks when in `audio`, 16 kHz, among the speakers of `voices` and their
 /// `samples` (each at least 3 s), on `threads` threads.
+///
+/// # Errors
+/// What [`Model::embed`] and [`isolate`] refuse.
+///
+/// # Panics
+/// If `voices` and `samples` differ in length.
 pub fn diarize(
     model: &Model,
     voices: &[Voice],

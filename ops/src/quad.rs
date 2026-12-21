@@ -18,6 +18,9 @@ thread_local! {
 
 /// Repacks a row-major `rows × cols` matrix, `rows` a multiple of 8 and `cols`
 /// of 4.
+///
+/// # Panics
+/// If `rows` or `cols` breaks the layout above or `w` is not `rows × cols` long.
 pub fn pack_quads(w: &[i8], rows: usize, cols: usize) -> Vec<i8> {
     assert!(
         rows.is_multiple_of(8)
@@ -36,6 +39,9 @@ pub fn pack_quads(w: &[i8], rows: usize, cols: usize) -> Vec<i8> {
 /// Quantizes `x` into `out[..x.len()]` and returns `(scale, zero)`:
 /// `q = clamp(round(x / scale) + zero, 0, 255)` with `scale = (max - min) / 255`
 /// and `zero = round(-min / scale)`, rounding half away from zero.
+///
+/// # Panics
+/// If `out` is shorter than `x`.
 pub fn quantize_u8(x: &[f32], out: &mut [u8]) -> (f32, f32) {
     assert!(out.len() >= x.len(), "quantize_u8: output too short");
     #[cfg(target_arch = "x86_64")]
@@ -133,6 +139,9 @@ unsafe fn quantize_avx2(x: &[f32], out: &mut [u8], scale: f32, zero: f32) {
 /// over a quad-packed `rows × cols` matrix whose row sums are `sums`: `rows` a
 /// multiple of 8, `cols` of 4 and at most 4096, so the integer sums are exact. The
 /// zero-point term is taken in f64, exact, and the difference rounded once.
+///
+/// # Panics
+/// If the dimensions break the bounds above or a slice is shorter than they need.
 pub fn matmul_w8a8(
     y: &mut [f32],
     ys: usize,

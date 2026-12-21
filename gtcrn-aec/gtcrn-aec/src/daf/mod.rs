@@ -4,7 +4,10 @@
 //! a GCC-PHAT coarse delay estimate. It produces the error `e` and the echo
 //! estimate `yhat` that feed the GTCRN core.
 
-#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+#![expect(
+    clippy::needless_range_loop,
+    reason = "numeric kernels index by design"
+)]
 
 mod block;
 mod drift;
@@ -160,6 +163,8 @@ pub struct Daf {
 }
 
 impl Daf {
+    /// # Errors
+    /// If the model lacks a DAF tensor.
     pub fn new(gg: &Gguf) -> Result<Self, String> {
         let g = |n: &str| {
             gg.tensor(n)
@@ -538,6 +543,9 @@ impl Daf {
     }
 
     /// Whole-clip GCC to freeze the bulk delay before filtering (removes onset).
+    ///
+    /// # Panics
+    /// If `n` exceeds the length of `mic` or `ref`.
     pub fn prime_delay(&mut self, mic: &[f32], r#ref: &[f32], n: usize) {
         self.reset();
         let (mut best, mut best_conf) = (gcc::DelayEstimate::default(), 0.0f32);

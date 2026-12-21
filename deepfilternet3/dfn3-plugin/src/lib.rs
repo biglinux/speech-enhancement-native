@@ -6,7 +6,10 @@
 //! mask and a deep filter on the lowest bins, iSTFT. Standard NN ops, `realfft` for
 //! the transform, exact libm math.
 
-#![allow(clippy::needless_range_loop)] // numeric kernels index by design
+#![expect(
+    clippy::needless_range_loop,
+    reason = "numeric kernels index by design"
+)]
 
 mod expander;
 pub mod ladspa;

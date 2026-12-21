@@ -10,7 +10,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DFN3_WEIGHTS");
     println!("cargo:rerun-if-changed=../../ops/src/pack_format.rs");
     let path = std::env::var_os("DFN3_WEIGHTS").map_or_else(
-        || PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("dfn3_weights.bin"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dfn3_weights.bin"),
         PathBuf::from,
     );
     println!("cargo:rerun-if-changed={}", path.display());
@@ -22,6 +22,8 @@ fn main() {
     });
     let packed = pack_format::convert(&raw, pack_format::Geometry::DFN3)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("embedded_weights.bin");
+    let out =
+        PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR for a build script"))
+            .join("embedded_weights.bin");
     std::fs::write(&out, packed).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
 }

@@ -152,6 +152,9 @@ impl Silero {
     }
 
     /// Speech probability of the next `CHUNK` samples.
+    ///
+    /// # Panics
+    /// Never: the FFT refuses only buffers of other lengths than its plan's.
     pub fn process(&mut self, chunk: &[f32; CHUNK]) -> f32 {
         // [context | the chunk | the chunk's end reflected].
         self.x[CONTEXT..CONTEXT + CHUNK].copy_from_slice(chunk);
@@ -239,7 +242,7 @@ impl Silero {
 }
 
 /// Conv1d with kernel 3 and padding 1 over `[channel][time]`, then ReLU, as one dot
-/// product per output: `col` gathers the input window in the weights' [in][tap] order.
+/// product per output: `col` gathers the input window in the weights' `[in][tap]` order.
 fn conv(
     (w, bias): &(Vec<f32>, Vec<f32>),
     input: &[f32],

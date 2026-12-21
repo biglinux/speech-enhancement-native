@@ -39,11 +39,20 @@ fn a64(n: usize) -> usize {
     (n + 63) & !63
 }
 fn u32at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    let mut bytes = [0; 4];
+    bytes.copy_from_slice(&b[o..o + 4]);
+    u32::from_le_bytes(bytes)
 }
 fn u64at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(bytes)
 }
+/// The byte ranges of the floats, integers and scales of a raw or `DFNPAIR1` file.
+///
+/// # Errors
+/// A raw file of another length than `g` gives, or a `DFNPAIR1` header that is
+/// truncated, has another geometry, noncanonical offsets or nonzero padding.
 pub fn sections(b: &[u8], g: Geometry) -> Result<Sections, String> {
     if !b.starts_with(MAGIC) {
         if b.len() != g.raw_len() {
@@ -98,6 +107,11 @@ pub fn sections(b: &[u8], g: Geometry) -> Result<Sections, String> {
         packed: true,
     })
 }
+/// Reorders a row-major `rows × cols` int8 matrix into 8-row, 2-column tiles.
+///
+/// # Errors
+/// If `rows` is not a positive multiple of 8, `cols` not a positive even number,
+/// or `src` not `rows × cols` long.
 pub fn pack_matrix(src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
     if rows == 0
         || cols == 0
@@ -133,6 +147,10 @@ pub(crate) fn unpack_matrix(src: &[u8], rows: usize, cols: usize) -> Result<Vec<
     }
     Ok(dst)
 }
+/// A raw weight file as `DFNPAIR1`; a `DFNPAIR1` file is returned as it is.
+///
+/// # Errors
+/// What [`sections`] refuses.
 pub fn convert(raw: &[u8], g: Geometry) -> Result<Vec<u8>, String> {
     let old = sections(raw, g)?;
     if old.packed {

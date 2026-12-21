@@ -193,6 +193,8 @@ impl Silence {
 }
 
 impl AudioProcessor {
+    /// # Errors
+    /// If the bundle's weights do not build the model or its analysis and synthesis windows.
     pub fn new(bundle: Arc<Bundle>) -> Result<Self> {
         let mut model = Model::new(&bundle)?;
         model.set_input_floor(true);
