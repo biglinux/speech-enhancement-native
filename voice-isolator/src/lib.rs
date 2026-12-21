@@ -155,13 +155,7 @@ impl Model {
 /// # Errors
 /// If the checkpoint cannot be read or writing `out` fails.
 pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
-    ops::safetensors::write_bundle(checkpoint, out, |name, dtype, shape| {
-        if weights::read_as_int8(name, dtype, shape) {
-            ops::safetensors::Stored::Int8
-        } else {
-            ops::safetensors::Stored::Copied
-        }
-    })
+    ops::safetensors::write_bundle(checkpoint, out, weights::stored)
 }
 
 #[cfg(test)]

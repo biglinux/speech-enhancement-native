@@ -10,8 +10,10 @@
 //! The integer products of a token range share each weight load among its
 //! tokens.
 
-use crate::attention::{AttendScratch, AttentionPast, Rotation, attention_across, exclusive};
-use crate::lanes::{add, gelu, layer_norm, silu8, softplus};
+use crate::attention::{
+    AttendScratch, AttentionPast, BAND_LANES, Rotation, attention_across, exclusive,
+};
+use crate::lanes::{add, exp8_nonpositive, gelu, layer_norm, silu8, softplus8};
 use crate::weights::{Block, DualMamba, Mamba, Norm, Transformer, Weights};
 use crate::{BANDS, BINS, CONV, DT_RANK, FFN, HEAD_DIM, HEADS, INNER, MAX_BAND, STATES, WIDTH};
 use ops::linear::Work;
@@ -33,7 +35,7 @@ struct TimeState {
     /// The last `CONV - 1` inputs of the convolution, `[CONV - 1][INNER]`,
     /// oldest first.
     tail: Vec<f32>,
-    /// `[STATES][INNER]`.
+    /// `[INNER / 8][STATES][8]`, as [`Mamba::decay`].
     h: Vec<f32>,
 }
 
@@ -50,7 +52,8 @@ struct ThreadScratch {
     /// one head's outputs across the bands.
     queries: Vec<f32>,
     attended: Vec<f32>,
-    scores: Vec<f32>,
+    /// One head's keys across the bands, transposed.
+    keys: Vec<f32>,
     /// `[vector][INNER]`: a Mamba's convolved inputs, then its outputs.
     u: Vec<f32>,
     projected: Vec<f32>,
@@ -207,10 +210,10 @@ impl Network {
                         attend: AttendScratch::new(capacity),
                         queries: vec![0.0; BANDS.max(capacity) * WIDTH],
                         attended: vec![0.0; BANDS.max(capacity) * WIDTH],
-                        scores: vec![0.0; BANDS],
+                        keys: vec![0.0; HEAD_DIM * BAND_LANES],
                         u: vec![0.0; BANDS.max(capacity) * INNER],
                         projected: vec![0.0; BANDS.max(capacity) * PROJECTED],
-                        delta: vec![0.0; INNER],
+                        delta: vec![0.0; BANDS.max(capacity) * INNER],
                         h: vec![0.0; STATES * INNER],
                         tail: vec![0.0; (CONV - 1) * INNER],
                         encoded: vec![0.0; 2 * MAX_BAND],
@@ -582,7 +585,7 @@ unsafe fn band_attention(c: &Call, f: usize, h: usize, s: &mut ThreadScratch) {
     // SAFETY: no task writes the queries, keys and values now.
     let wide = unsafe { &c.wide.all()[f * BANDS * WIDE..(f + 1) * BANDS * WIDE] };
     let out = &mut s.attended[..BANDS * HEAD_DIM];
-    attention_across(wide, WIDE, h, out, &mut s.scores);
+    attention_across(wide, WIDE, h, out, &mut s.keys);
     for (i, head) in out.as_chunks::<HEAD_DIM>().0.iter().enumerate() {
         let t = f * BANDS + i;
         let at = t * WIDTH + h * HEAD_DIM;
@@ -595,22 +598,12 @@ unsafe fn band_attention(c: &Call, f: usize, h: usize, s: &mut ThreadScratch) {
 /// over the last `CONV` inputs, the newest `u`, then SiLU.
 #[target_feature(enable = "avx2,fma")]
 fn convolve(m: &Mamba, tail: &[f32], u: &[f32], out: &mut [f32]) {
+    assert!(tail.len() >= (CONV - 1) * INNER && u.len() >= INNER && out.len() >= INNER);
     for c in (0..INNER).step_by(8) {
-        // SAFETY: `c + 8 <= INNER`; `conv_weight` holds `CONV` taps per channel
-        // and `tail` `CONV - 1` rows of `INNER`.
+        // SAFETY: `c + 8 <= INNER`; `conv_weight` holds `CONV` rows of `INNER`,
+        // `conv_bias` one, and the slices what the assert says.
         unsafe {
-            let tap = |j: usize| {
-                _mm256_setr_ps(
-                    m.conv_weight[c * CONV + j],
-                    m.conv_weight[(c + 1) * CONV + j],
-                    m.conv_weight[(c + 2) * CONV + j],
-                    m.conv_weight[(c + 3) * CONV + j],
-                    m.conv_weight[(c + 4) * CONV + j],
-                    m.conv_weight[(c + 5) * CONV + j],
-                    m.conv_weight[(c + 6) * CONV + j],
-                    m.conv_weight[(c + 7) * CONV + j],
-                )
-            };
+            let tap = |j: usize| _mm256_loadu_ps(m.conv_weight.as_ptr().add(j * INNER + c));
             let mut v = _mm256_fmadd_ps(
                 tap(CONV - 1),
                 _mm256_loadu_ps(u.as_ptr().add(c)),
@@ -630,45 +623,80 @@ fn shift_tail(tail: &mut [f32], u: &[f32]) {
     tail[(CONV - 2) * INNER..].copy_from_slice(&u[..INNER]);
 }
 
-/// The step sizes `softplus(dt_proj · dt + bias)` of one token.
+/// The step sizes `softplus(dt_proj · dt + bias)` of `tokens` tokens, each
+/// `dt` the first `DT_RANK` values of its row of `projected`, into `delta`,
+/// `[token][INNER]`; a run of 32 channels keeps its weights in cache across
+/// the tokens.
 #[target_feature(enable = "avx2,fma")]
-fn steps(m: &Mamba, dt: &[f32], delta: &mut [f32]) {
-    delta.copy_from_slice(&m.dt_bias);
-    for (j, &d) in dt[..DT_RANK].iter().enumerate() {
-        crate::lanes::axpy(delta, d, &m.dt_weight[j * INNER..(j + 1) * INNER]);
+fn steps(m: &Mamba, projected: &[f32], tokens: usize, delta: &mut [f32]) {
+    assert!(projected.len() >= tokens * PROJECTED && delta.len() >= tokens * INNER);
+    for c0 in (0..INNER).step_by(32) {
+        for t in 0..tokens {
+            let dt = &projected[t * PROJECTED..t * PROJECTED + DT_RANK];
+            // SAFETY: `c0 + 32 <= INNER`; `dt_bias` holds `INNER` values,
+            // `dt_weight` `DT_RANK` of each channel, and `delta` `tokens` rows.
+            unsafe {
+                let mut acc: [__m256; 4] =
+                    std::array::from_fn(|k| _mm256_loadu_ps(m.dt_bias.as_ptr().add(c0 + 8 * k)));
+                for (j, &d) in dt.iter().enumerate() {
+                    let d = _mm256_set1_ps(d);
+                    let row = m.dt_weight.as_ptr().add(c0 * DT_RANK + j * 32);
+                    for (k, a) in acc.iter_mut().enumerate() {
+                        *a = _mm256_fmadd_ps(d, _mm256_loadu_ps(row.add(8 * k)), *a);
+                    }
+                }
+                for (k, a) in acc.into_iter().enumerate() {
+                    _mm256_storeu_ps(delta.as_mut_ptr().add(t * INNER + c0 + 8 * k), softplus8(a));
+                }
+            }
+        }
     }
-    softplus(delta);
 }
 
-/// One step of the selective scan for one token, eight channels at a time:
+/// One step of the selective scan for one token:
 /// `h = exp(δ·A) h + δ·u·B`, `y = (C·h + D·u) · silu(z)`, written over `u`.
+/// Two runs of eight channels go through the states together, so their
+/// chains overlap.
 #[target_feature(enable = "avx2,fma")]
 fn scan(m: &Mamba, h: &mut [f32], delta: &[f32], bc: &[f32], u: &mut [f32], z: &[f32]) {
     let (b, c) = bc.split_at(STATES);
     assert!(
         h.len() >= STATES * INNER && delta.len() >= INNER && u.len() >= INNER && z.len() >= INNER
     );
-    for c0 in (0..INNER).step_by(8) {
-        // SAFETY: `c0 + 8 <= INNER`, which every slice read here holds, and `h`
-        // and `decay` hold `STATES` rows of `INNER`.
+    for c0 in (0..INNER).step_by(16) {
+        // SAFETY: `c0 + 16 <= INNER`, which every slice read here holds, and `h`
+        // and `decay` hold `STATES` values of each channel.
         unsafe {
-            let d = _mm256_loadu_ps(delta.as_ptr().add(c0));
-            let x = _mm256_loadu_ps(u.as_ptr().add(c0));
-            let du = _mm256_mul_ps(d, x);
-            let mut y = _mm256_mul_ps(_mm256_loadu_ps(m.skip.as_ptr().add(c0)), x);
+            let lanes = |k: usize| c0 + 8 * k;
+            let d: [__m256; 2] =
+                std::array::from_fn(|k| _mm256_loadu_ps(delta.as_ptr().add(lanes(k))));
+            let x: [__m256; 2] = std::array::from_fn(|k| _mm256_loadu_ps(u.as_ptr().add(lanes(k))));
+            let du: [__m256; 2] = std::array::from_fn(|k| _mm256_mul_ps(d[k], x[k]));
+            let mut y: [__m256; 2] = std::array::from_fn(|k| {
+                _mm256_mul_ps(_mm256_loadu_ps(m.skip.as_ptr().add(lanes(k))), x[k])
+            });
             for n in 0..STATES {
-                let at = n * INNER + c0;
-                let decay = ops::exp8(_mm256_mul_ps(d, _mm256_loadu_ps(m.decay.as_ptr().add(at))));
-                let hn = _mm256_fmadd_ps(
-                    decay,
-                    _mm256_loadu_ps(h.as_ptr().add(at)),
-                    _mm256_mul_ps(du, _mm256_set1_ps(b[n])),
-                );
-                _mm256_storeu_ps(h.as_mut_ptr().add(at), hn);
-                y = _mm256_fmadd_ps(hn, _mm256_set1_ps(c[n]), y);
+                let bn = _mm256_set1_ps(b[n]);
+                let cn = _mm256_set1_ps(c[n]);
+                for k in 0..2 {
+                    let at = lanes(k) * STATES + n * 8;
+                    let decay = exp8_nonpositive(_mm256_mul_ps(
+                        d[k],
+                        _mm256_loadu_ps(m.decay.as_ptr().add(at)),
+                    ));
+                    let hn = _mm256_fmadd_ps(
+                        decay,
+                        _mm256_loadu_ps(h.as_ptr().add(at)),
+                        _mm256_mul_ps(du[k], bn),
+                    );
+                    _mm256_storeu_ps(h.as_mut_ptr().add(at), hn);
+                    y[k] = _mm256_fmadd_ps(hn, cn, y[k]);
+                }
             }
-            let gate = silu8(_mm256_loadu_ps(z.as_ptr().add(c0)));
-            _mm256_storeu_ps(u.as_mut_ptr().add(c0), _mm256_mul_ps(y, gate));
+            for (k, y) in y.into_iter().enumerate() {
+                let gate = silu8(_mm256_loadu_ps(z.as_ptr().add(lanes(k))));
+                _mm256_storeu_ps(u.as_mut_ptr().add(lanes(k)), _mm256_mul_ps(y, gate));
+            }
         }
     }
 }
@@ -697,14 +725,14 @@ unsafe fn time_scan(c: &Call, m: &Mamba, b: usize, state: &mut TimeState, s: &mu
         frames,
         &mut s.work,
     );
+    steps(m, &s.projected, frames, &mut s.delta);
     for f in 0..frames {
         let t = f * BANDS + b;
-        steps(m, &s.projected[f * PROJECTED..], &mut s.delta);
         let u = &mut s.u[f * INNER..(f + 1) * INNER];
         scan(
             m,
             &mut state.h,
-            &s.delta,
+            &s.delta[f * INNER..(f + 1) * INNER],
             &s.projected[f * PROJECTED + DT_RANK..(f + 1) * PROJECTED],
             u,
             &wide[t * WIDE + INNER..t * WIDE + 2 * INNER],
@@ -768,15 +796,15 @@ unsafe fn band_scan(c: &Call, m: &Mamba, f: usize, side: usize, s: &mut ThreadSc
     }
     m.x_proj
         .apply(&s.u, INNER, &mut s.projected, PROJECTED, BANDS, &mut s.work);
+    steps(m, &s.projected, BANDS, &mut s.delta);
     s.h.fill(0.0);
     for i in 0..BANDS {
         let b = order(i);
-        steps(m, &s.projected[b * PROJECTED..], &mut s.delta);
         let u = &mut s.u[b * INNER..(b + 1) * INNER];
         scan(
             m,
             &mut s.h,
-            &s.delta,
+            &s.delta[b * INNER..(b + 1) * INNER],
             &s.projected[b * PROJECTED + DT_RANK..(b + 1) * PROJECTED],
             u,
             &wide[b * WIDE + side * 2 * INNER + INNER..][..INNER],

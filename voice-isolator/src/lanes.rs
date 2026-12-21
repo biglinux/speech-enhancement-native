@@ -1,6 +1,7 @@
 //! Float math of the network, 8 lanes wide: layer norm, GELU, SiLU, softplus
-//! and the reductions they need. `exp` is `ops::exp8`; `erf` is Abramowitz and
-//! Stegun 7.1.26, within 1.5e-7, far below the int8 weights' error.
+//! and the reductions they need. `exp` of a value at most zero is
+//! [`exp8_nonpositive`], within 3e-6; `erf` is Abramowitz and Stegun 7.1.26,
+//! within 1.5e-7 before that `exp`; both far below the int8 weights' error.
 
 use std::arch::x86_64::*;
 
@@ -92,16 +93,17 @@ pub fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], out: &mut [f32]) {
 fn erf8(x: __m256) -> __m256 {
     let sign = _mm256_and_ps(x, _mm256_set1_ps(-0.0));
     let a = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
-    let t = _mm256_div_ps(
-        _mm256_set1_ps(1.0),
-        _mm256_fmadd_ps(_mm256_set1_ps(0.327_591_1), a, _mm256_set1_ps(1.0)),
-    );
+    let u = _mm256_fmadd_ps(_mm256_set1_ps(0.327_591_1), a, _mm256_set1_ps(1.0));
+    // `1 / u` from the 12-bit estimate and a Newton step, `r (2 - u r)`, within
+    // 2e-7 and off the divider.
+    let r = _mm256_rcp_ps(u);
+    let t = _mm256_mul_ps(r, _mm256_fnmadd_ps(u, r, _mm256_set1_ps(2.0)));
     let mut p = _mm256_set1_ps(1.061_405_4);
     for c in [-1.453_152_1, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
         p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(c));
     }
     p = _mm256_mul_ps(p, t);
-    let e = ops::exp8(_mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(a, a)));
+    let e = exp8_nonpositive(_mm256_mul_ps(_mm256_sub_ps(_mm256_setzero_ps(), a), a));
     let y = _mm256_fnmadd_ps(p, e, _mm256_set1_ps(1.0));
     _mm256_or_ps(y, sign)
 }
@@ -122,6 +124,26 @@ pub fn gelu(x: &mut [f32]) {
     });
 }
 
+/// `exp(x)` for `x <= 0`, 8 lanes: the remainder's degree-5 Taylor polynomial
+/// times a power of two set in the exponent bits, within 3e-6 relative, and
+/// clamped at -87 where the power would leave the normal range.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub fn exp8_nonpositive(x: __m256) -> __m256 {
+    let x = _mm256_max_ps(x, _mm256_set1_ps(-87.0));
+    let r = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+        x,
+        _mm256_set1_ps(std::f32::consts::LOG2_E),
+    ));
+    let f = _mm256_fnmadd_ps(r, _mm256_set1_ps(std::f32::consts::LN_2), x);
+    let mut p = _mm256_set1_ps(1.0 / 120.0);
+    for c in [1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
+        p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(c));
+    }
+    let power = _mm256_slli_epi32::<23>(_mm256_cvtps_epi32(r));
+    _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), power))
+}
+
 /// `x / (1 + exp(-x))`, 8 lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -129,68 +151,31 @@ pub fn silu8(x: __m256) -> __m256 {
     _mm256_mul_ps(x, ops::sigmoid8(x))
 }
 
-/// `log(1 + exp(x))`, and `x` itself above 20 as PyTorch takes it, in place.
-#[target_feature(enable = "avx2,fma")]
-pub fn softplus(x: &mut [f32]) {
-    map_lanes(x, |v| {
-        let e = ops::exp8(v);
-        let small = log1p8(e);
-        let big = _mm256_cmp_ps::<_CMP_GT_OQ>(v, _mm256_set1_ps(20.0));
-        _mm256_blendv_ps(small, v, big)
-    });
-}
-
-/// `log(1 + y)` for `y >= 0`: `log(u) + (y - (u - 1)) / u` with `u = 1 + y`,
-/// which corrects the rounding of `u`, and `log` from the exponent and a
-/// degree-7 atanh series of the mantissa in `[√½, √2)`, within 3e-8.
+/// `log(1 + exp(x))`, 8 lanes, as `max(x, 0) + log(1 + y)` with `y =
+/// exp(-|x|)` in `(0, 1]`, where `log(1 + y)` is `y` times a degree-8
+/// polynomial fit on that range, within 3e-7 relative; `x` itself above 20 as
+/// PyTorch takes it.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn log1p8(y: __m256) -> __m256 {
-    let one = _mm256_set1_ps(1.0);
-    let u = _mm256_add_ps(one, y);
-    let bits = _mm256_castps_si256(u);
-    let mut exponent = _mm256_sub_epi32(_mm256_srli_epi32::<23>(bits), _mm256_set1_epi32(127));
-    let mut mantissa = _mm256_castsi256_ps(_mm256_or_si256(
-        _mm256_and_si256(bits, _mm256_set1_epi32(0x007f_ffff)),
-        _mm256_set1_epi32(0x3f80_0000),
-    ));
-    let high = _mm256_cmp_ps::<_CMP_GT_OQ>(mantissa, _mm256_set1_ps(std::f32::consts::SQRT_2));
-    mantissa = _mm256_blendv_ps(mantissa, _mm256_mul_ps(mantissa, _mm256_set1_ps(0.5)), high);
-    exponent = _mm256_sub_epi32(exponent, _mm256_castps_si256(high));
-    // log m = 2 atanh((m - 1) / (m + 1)).
-    let s = _mm256_div_ps(_mm256_sub_ps(mantissa, one), _mm256_add_ps(mantissa, one));
-    let s2 = _mm256_mul_ps(s, s);
-    let mut p = _mm256_set1_ps(2.0 / 7.0);
-    for c in [2.0 / 5.0, 2.0 / 3.0, 2.0] {
-        p = _mm256_fmadd_ps(p, s2, _mm256_set1_ps(c));
+pub fn softplus8(v: __m256) -> __m256 {
+    let magnitude = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+    let y = exp8_nonpositive(_mm256_sub_ps(_mm256_setzero_ps(), magnitude));
+    let mut p = _mm256_set1_ps(0.005_126_102_4);
+    for c in [
+        -0.029_074_065,
+        0.077_516_09,
+        -0.136_022_48,
+        0.190_768_81,
+        -0.248_353_99,
+        0.333_181_2,
+        -0.499_994_46,
+        0.999_999_94,
+    ] {
+        p = _mm256_fmadd_ps(p, y, _mm256_set1_ps(c));
     }
-    let log_m = _mm256_mul_ps(p, s);
-    let log_u = _mm256_fmadd_ps(
-        _mm256_cvtepi32_ps(exponent),
-        _mm256_set1_ps(std::f32::consts::LN_2),
-        log_m,
-    );
-    let correction = _mm256_div_ps(_mm256_sub_ps(y, _mm256_sub_ps(u, one)), u);
-    _mm256_add_ps(log_u, correction)
-}
-
-/// `Σ a·b`.
-#[target_feature(enable = "avx2,fma")]
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = _mm256_setzero_ps();
-    for i in (0..a.len()).step_by(8) {
-        acc = _mm256_fmadd_ps(load_lanes(a, i), load_lanes(b, i), acc);
-    }
-    hsum(acc)
-}
-
-/// `y += a · x`.
-#[target_feature(enable = "avx2,fma")]
-pub fn axpy(y: &mut [f32], a: f32, x: &[f32]) {
-    let s = _mm256_set1_ps(a);
-    for i in (0..y.len()).step_by(8) {
-        store_lanes(y, i, _mm256_fmadd_ps(s, load_lanes(x, i), load_lanes(y, i)));
-    }
+    let small = _mm256_fmadd_ps(p, y, _mm256_max_ps(v, _mm256_setzero_ps()));
+    let big = _mm256_cmp_ps::<_CMP_GT_OQ>(v, _mm256_set1_ps(20.0));
+    _mm256_blendv_ps(small, v, big)
 }
 
 /// `y += x`.
@@ -227,7 +212,7 @@ mod tests {
         unsafe {
             gelu(&mut g);
             map_lanes(&mut s, |v| silu8(v));
-            softplus(&mut p);
+            map_lanes(&mut p, |v| softplus8(v));
         }
         for (i, &v) in x.iter().enumerate() {
             let v64 = f64::from(v);

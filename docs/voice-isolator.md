@@ -28,53 +28,60 @@ audio on one i5-13400 P-core, 9 times real time.
 ## Numerics
 
 Every matrix of a product is int8 per output row, as in the other engines
-here; activations are int16 per vector, a part of up to 1024 columns at a time
-(the feed-forward's second layer takes two), and the integer sums are exact.
-The time attention keeps each band's keys and values of the last 1200 frames
-as int8 per head with an f32 scale, the queries and the softmax weights times
-each value's scale are int16, and the scores and the weighted sum are integer
-products too. Layer norms, GELU (erf within 1.5e-7), the Mamba convolutions,
-step projections, decays and scans, the attention across bands and the STFT
-stay in f32.
+here. The backbone's matrices (the seven blocks') come turned by a randomized
+Hadamard rotation of their input space, `H·D` with `D` fixed signs
+(`ops::rotation`), and each input vector is turned the same way before it is
+quantized, which keeps every product: the rotation spreads a vector's peaks
+over all its values, so 8-bit activations of it lose no more than 16-bit ones
+of the plain vector. They are uint8, asymmetric per vector, which AVX-VNNI's
+`vpdpbusd` multiplies at twice the int16 rate; a CPU without AVX-VNNI takes
+int16 activations of the rotated vectors, as fast as before, and its output
+differs slightly. The band encoders and decoders keep int16 activations: their
+inputs are no power of two wide, and they lose most to 8 bits. The time
+attention keeps each band's keys and values of the last 1200 frames as int8
+per head with an f32 scale; the queries are int8 per head too, the softmax
+weights times each value's scale int16, and the scores and the weighted sum
+are exact integer products. Layer norms, GELU, the Mamba convolutions, step
+sizes, decays and scans, the attention across bands and the STFT stay in f32,
+their `exp`, `erf` and `log1p` polynomials within 3e-6.
 
-SNR of the output against the upstream float32 stream at 20 ms look-ahead.
-The screening fake-quantizes the upstream network in PyTorch, on the first 6 s
-of eight of the demo's recordings (`demo/examples` of the upstream repository):
+SNR of the output against the upstream float32 stream at 20 ms look-ahead,
+the upstream network's linear layers fake-quantized in PyTorch, everything
+else in f32, on the first 6 s of `sample_1` to `sample_3` of the demo
+(`demo/examples` of the upstream repository):
 
-| Numerics | Mean | Minimum |
+| Linear layers | Mean | Minimum |
 |---|---|---|
-| int8 weights, f32 activations | 48.1 dB | 42.8 dB |
-| int8 weights, int16 activations | 48.1 dB | 42.9 dB |
-| as the engine: int8 weights, int16 activations, int8 keys and values | 48.1 dB | 42.6 dB |
+| bf16 inputs, the upstream default on a GPU | 56.9 dB | 54.1 dB |
+| int8 weights, int16 activations | 59.1 dB | 47.9 dB |
+| int8 activations per vector in the backbone | 47.7 dB | 41.1 dB |
+| uint8 activations per vector in the backbone | 52.0 dB | 44.0 dB |
+| int8 activations per 128 columns | 52.7 dB | 45.7 dB |
+| SmoothQuant (α 0.5), int8 activations per vector | 54.1 dB | 47.3 dB |
+| SmoothQuant, int8 activations per 128 columns | 57.4 dB | 50.8 dB |
+| rotation, int8 activations per vector | 58.8 dB | 51.6 dB |
+| rotation, uint8 activations per vector (the engine) | 58.6 dB | 50.6 dB |
+| rotation, int8 activations per 128 columns | 58.9 dB | 50.8 dB |
+
+SmoothQuant needs each layer's activation peaks from calibration audio; the
+rotation needs nothing, and narrower scales gain nothing on top of it.
 
 The engine itself, by `voice-isolator/tools/fidelity.py`, on six of the demo's
-recordings whole, 72 s, three of them longer than the 12 s attention window:
-48.1 dB mean, 43.2 dB minimum. The bundle and the checkpoint give the same output bits, and so do 1 to
-6 threads and any frames per call or push sizes.
+recordings, 12 s each: 48.1 dB mean, 43.1 dB minimum, as with int16
+activations (48.1 and 43.2 dB): the int8 keys and values bound it. The bundle
+and the checkpoint give the same output bits, and so do 1 to 6 threads and any
+frames per call or push sizes.
 
 ### Rejected
 
-uint8 activations, asymmetric per vector, which AVX-VNNI multiplies at twice
-the int16 rate, each layer group alone over the engine's numerics:
+Against the engine's own output over the first 8 s of `sample_1`, where a
+change of rounding alone moves it by 51 to 53 dB:
 
-| uint8 in | Share of the products | Mean | Minimum |
-|---|---|---|---|
-| none | | 48.1 dB | 42.6 dB |
-| attention projections (`proj`, `out_proj`) | 4% | 48.1 dB | 42.2 dB |
-| Mamba `output_proj` | 5% | 48.1 dB | 42.4 dB |
-| Mamba `x_proj` | 1% | 48.1 dB | 42.3 dB |
-| Mamba `out_proj` | 10% | 47.5 dB | 41.8 dB |
-| feed-forward second layer | 17% | 47.4 dB | 42.1 dB |
-| Mamba `in_proj` | 19% | 47.1 dB | 41.6 dB |
-| feed-forward first layer | 17% | 47.0 dB | 41.7 dB |
-| queries, keys and values | 13% | 46.7 dB | 41.6 dB |
-| queries, keys and values and feed-forward first layer | 30% | 45.8 dB | 40.1 dB |
-| band encoders and decoders | 1% | 40.3 dB | 37.6 dB |
-| every layer | 90% | 39.6 dB | 36.0 dB |
-
-The groups that cost nothing hold a tenth of the products, about 3% of the
-time; the rest cost about a decibel each. Either way the output would differ
-between CPUs with and without VNNI.
+| Change | SNR |
+|---|---|
+| 8-bit softmax weights, one `vpdpbusd` pass instead of two | 46.5 dB |
+| 4-bit keys, half the attention's memory traffic | 37.6 dB |
+| 4-bit values | 31.7 dB |
 
 ## Engine
 
@@ -97,28 +104,31 @@ frame and direction for the Mamba across bands. Every thread is pinned to a
 physical core of its own, fastest first, the caller to the first during each
 call: unpinned, the scheduler put two threads on the hardware threads of one
 core, and four threads ran 10 ms blocks slower than two. The workers follow the
-caller's real-time priority. No sum runs in another order with another split,
-so the output does not depend on the threads.
+caller's real-time priority and flush denormals as it does. No sum runs in
+another order with another split, so the output does not depend on the
+threads.
 
-On the i5-13400, with the machine otherwise idle:
+On the i5-13400, with the machine otherwise idle, CPU time per minute of
+audio by `perf stat`:
 
-| Frames per call | Threads | Wall time / audio | CPU per minute of audio | Per call, median and 99th percentile |
+| Frames per call | Threads | Wall time / audio | CPU per minute of audio | Before the rotation and the kernels below |
 |---|---|---|---|---|
-| 8 (`voice-isolator-enhance`) | 1 | 3.5 | 207 s | |
-| 8 | 4 | 0.94 | 216 s | |
-| 8 | 6 | 0.73 | 229 s | |
-| 1 (10 ms) | 4 | 1.06 | 222 s | 10.0, 18.1 ms |
-| 2 (20 ms) | 4 | 0.85 | 197 s | 16.4, 23.1 ms |
-| 4 (40 ms) | 3 | 1.05 | 179 s | 42.2, 46.5 ms |
-| 4 (40 ms) | 4 | 0.84 | 188 s | 32.1, 46.5 ms |
-| 6 (60 ms) | 4 | 0.82 | 184 s | 47.0, 62.3 ms |
-| 8 (80 ms) | 4 | 0.91 | 186 s | 63.6, 111.6 ms |
+| 8 (`voice-isolator-enhance`) | 1 | 1.8 | 108 to 111 s | 193 s |
+| 2 (20 ms) | 3 | 0.81 | 137 s | 1.37, 223 s |
+| 2 (20 ms) | 4 | 0.59 to 0.63 | 143 s | 0.92 to 0.96, 221 s |
+| 4 (40 ms) | 4 | 0.51 to 0.60 | 122 to 132 s | 0.88 to 0.90, 209 s |
 
-Four P-cores keep up from 20 ms a call on; three do not at any length. The
-products take about two thirds of the cycles, at 100 to 115 GMAC/s on the
-model's shapes against the 164 the P-core's `vpdpwssd` reaches. A stream holds
-about 320 MB once 12 s have passed: the weights, 61 MB and shared by the
-streams of a model, and the attention's keys and values, 242 MB.
+Three P-cores keep up from 20 ms a call on, four with 40% to spare. On one
+core the uint8 products take 45% of the cycles, at 58 multiply-adds per cycle,
+nine tenths of what `vpdpbusd` reaches; the Mamba scans 10%, bound by their
+exponentials on the two vector ports; the time attention 15%, and 20% at 20 ms
+a call, where every call reads the 226 MB of keys and values once. More
+threads cost about a fifth more CPU: the all-core clock is lower, and each
+mixing phase reads tokens another core wrote. The scan's states and decays lie
+eight channels at a time, and the step weights 32 at a time, off the 4 KiB
+strides whose loads waited on the stores before them. A stream holds about
+320 MB once 12 s have passed: the weights, 61 MB and shared by the streams of
+a model, and the attention's keys and values, 242 MB.
 
 `voice-isolator-enhance` streams raw f32 48 kHz mono from stdin to stdout;
 `--threads` sets its threads, by default one per core of the fastest kind, at
@@ -131,16 +141,17 @@ ffmpeg -i in.m4a -ar 48000 -ac 1 -f f32le - |
 
 `voice-isolator-bundle CHECKPOINT OUT` writes the engine's model file, 61 MB
 against the checkpoint's 233 MB: the matrices as the int8 rows the engine
-quantizes them to, the rest and the metadata unchanged.
+quantizes them to, the backbone's rotated (`.qr`), the rest and the metadata
+unchanged. The engine refuses a bundle of unrotated backbone rows by name.
 
 ## Plugin
 
 `libvoice_isolator.so` holds the LADSPA plugin `voice_isolator_native` for 48
 kHz mono and `voice_isolator_native_deferred`, which runs it on a worker thread
 (README) at least 20 ms at a time and up to 80 ms when behind. Use the deferred
-label for live audio: a call of one frame takes a P-core and three more for
-10 ms, which a host's audio thread does not have. The output is silent for the
-latency, then the stream's output that late.
+label for live audio: a call of one frame keeps four P-cores busy for about
+7 ms of its 10, which a host's audio thread does not have. The output is silent
+for the latency, then the stream's output that late.
 
 The first five ports are DPDFNet's, so a host drives either through the same
 ones.
