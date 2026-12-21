@@ -107,6 +107,10 @@ impl Team {
                         if let Some(cpu) = pin {
                             ops::cpus::pin(cpu);
                         }
+                        // Tasks run with denormals flushed, as the numeric
+                        // callers run theirs: a decaying state would otherwise
+                        // slow the worker that met it a hundredfold.
+                        let _denormals = ops::DenormalGuard::new();
                         // SAFETY: no preconditions.
                         let tid = unsafe { libc::gettid() };
                         shared.tids[thread - 1].store(tid, Ordering::Release);
