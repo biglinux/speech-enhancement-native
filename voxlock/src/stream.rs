@@ -99,6 +99,12 @@ impl Stream {
         self.sep.rest_absent(on);
     }
 
+    /// The input's share of the separated output while the speaker is present (see
+    /// [`Separator::keep_original`]).
+    pub fn keep_original(&mut self, share: f32) {
+        self.sep.keep_original(share);
+    }
+
     /// See [`Separator::script_presence`].
     #[cfg(test)]
     pub fn script_presence(&mut self, present: crate::presence::Script) {
@@ -402,6 +408,28 @@ mod tests {
             let (mut y, mut sep) = (vec![0.0; x.len()], vec![false; x.len()]);
             stream.process(&model, Some(&voice), which, &x, &mut y, &mut sep);
             assert_eq!(sep[DELAY..].iter().any(|&s| s), separates);
+        }
+    }
+
+    // The original joins the separated voice in time and in sign: a share of 1 is
+    // the delayed input.
+    #[test]
+    fn whole_original_is_the_input() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let x = synthetic_speech(40 * HOP);
+        let mut stream = Stream::new(&model);
+        stream.keep_original(1.0);
+        stream.script_presence(|_| true);
+        let (mut y, mut sep) = (vec![0.0; x.len()], vec![false; x.len()]);
+        stream.process(&model, Some(&voice), Separate::Always, &x, &mut y, &mut sep);
+        // The first frames of a stream overlap ones that never ran.
+        for i in DELAY + N_FFT..x.len() {
+            let want = x[i - DELAY];
+            assert!((y[i] - want).abs() < 1e-5, "sample {i}: {} vs {want}", y[i]);
         }
     }
 

@@ -263,6 +263,26 @@ whole network's output, resting lowers 1.3% of the person's speech by more than 
 dB, 10.8% in the worst stretch, and matches the rest to 24 dB on average. While the
 person speaks it saves nothing.
 
+### Keeping some of the original
+
+`Separator::keep_original`, off by default, mixes a share of the input into each
+frame in which the detector above hears the speaker, in place of as much of the
+separated voice. What the network cuts from their speech then stays audible at that
+level; the frames without them are the network's alone. The overlap-add fades each
+change, and the detector costs 1% more cycles. Over the same 29 stretches:
+
+| Original | The person's speech lowered by more than 20 dB | By more than 10 dB | Others' speech away from the person's, median | Within 0.5 s of it |
+|---|---|---|---|---|
+| none | 1.87% | 2.7% | -46 dB | -23 dB |
+| -20 dB | 0.19% | 2.5% | -41 dB | -17 dB |
+| -15 dB | 0.08% | 2.3% | -41 dB | -13 dB |
+| -12 dB | 0.08% | 1.9% | -41 dB | -11 dB |
+| -9 dB | 0.07% | 0.1% | -41 dB | -8 dB |
+
+The price is the others around the person's words, and wherever the detector takes
+them for the person: at -9 dB a third of their speech away from the person's is
+lowered by less than 10 dB, against 12% with none.
+
 ## Plugin
 
 `libvoxlock.so` holds three LADSPA plugins for 48 kHz mono:
@@ -333,6 +353,7 @@ read at the first run.
 | 9 `Voice detector (0 Silero, 1 FireRedVAD)` | control in | the gate's detector |
 | 10 `Voice sensitivity (1 sensitive, 3 normal, 5 strict)` | control in | the gate's sensitivity, 3 by default |
 | 11 `Rest while the voice is absent (experimental)` | control in | 1: silence, at less cost, while the enrolled voice is absent ([above](#resting-without-the-speaker)); 0 by default |
+| 12 `Original kept with the voice (dB, -40 none)` | control in | -40 (default): none; up to -9, the level at which the input joins the output while the enrolled voice is present ([above](#keeping-some-of-the-original)), read at every run |
 
 `voxlock_native_deferred` and `voxlock_native_raw_deferred` run the capture
 plugins on a worker thread (README) and end with one audio output per audio

@@ -46,7 +46,7 @@ const HINT_DEFAULT_0: c_int = 0x200;
 const HINT_DEFAULT_1: c_int = 0x240;
 // Port indices are public contract: hosts address controls by index, so new ports
 // are only appended.
-const PORT_COUNT: usize = 12;
+const PORT_COUNT: usize = 13;
 /// 48 kHz input to output: the low-pass of each resampler and the stream's delay.
 const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;
 /// Host samples handled at once, the separator's batch of hops; longer runs go
@@ -67,6 +67,9 @@ const LOUD: f32 = 1e-6;
 /// The probability a chunk needs to join the enrollment: Silero's usual
 /// threshold, stricter than the gate's, so the voice sample holds clear speech.
 const SPEECH: f32 = 0.5;
+/// The original's level the port takes, in dB: none at the lowest. At the highest no
+/// cut of the voice reaches 10 dB, and more would undo the isolation while it speaks.
+const ORIGINAL_RANGE: (f32, f32) = (-40.0, -9.0);
 /// The longest `Raw lead` the port takes: a second.
 const MAX_LEAD: usize = 48000;
 // The gate still remembers its decision for the output a whole slice, the
@@ -119,6 +122,7 @@ static PORTS: [c_int; PORT_COUNT] = [
     PORT_INPUT | PORT_CONTROL,
     PORT_INPUT | PORT_CONTROL,
     PORT_INPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
 ];
 static NAMES: Names = Names([
     c"Input".as_ptr(),
@@ -133,6 +137,7 @@ static NAMES: Names = Names([
     c"Voice detector (0 Silero, 1 FireRedVAD)".as_ptr(),
     c"Voice sensitivity (1 sensitive, 3 normal, 5 strict)".as_ptr(),
     c"Rest while the voice is absent (experimental)".as_ptr(),
+    c"Original kept with the voice (dB, -40 none)".as_ptr(),
 ]);
 static HINTS: [Hint; PORT_COUNT] = [
     Hint {
@@ -207,6 +212,13 @@ static HINTS: [Hint; PORT_COUNT] = [
         lower: 0.0,
         upper: 1.0,
     },
+    // None. Above the minimum, the input joins the output at this level while the
+    // presence detector hears the enrolled voice; read every run.
+    Hint {
+        descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_DEFAULT_MINIMUM,
+        lower: ORIGINAL_RANGE.0,
+        upper: ORIGINAL_RANGE.1,
+    },
 ];
 const RAW_PORT: usize = 6;
 const LEAD_PORT: usize = 7;
@@ -214,6 +226,7 @@ const DEPTH_PORT: usize = 8;
 const DETECTOR_PORT: usize = 9;
 const SENSITIVITY_PORT: usize = 10;
 const ABSENT_PORT: usize = 11;
+const ORIGINAL_PORT: usize = 12;
 /// The ports of the plugins without `Raw`: the first ones of the table.
 const MONO_PORTS: usize = RAW_PORT;
 
@@ -584,6 +597,10 @@ impl Instance {
         self.gated = control(gate).is_none_or(|v| v >= 0.5);
         self.stream
             .rest_absent(control(self.ports[ABSENT_PORT]).is_some_and(|v| v >= 0.5));
+        let original = control(self.ports[ORIGINAL_PORT])
+            .filter(|&v| v > ORIGINAL_RANGE.0)
+            .map_or(0.0, |v| 10f32.powf(v.min(ORIGINAL_RANGE.1) / 20.0));
+        self.stream.keep_original(original);
         let depth = control(self.ports[DEPTH_PORT]).map_or(0.0, |v| v.max(0.0));
         // Read once, so a live control change never moves the gate against the output.
         if self.first_run && n > 0 {
@@ -1202,6 +1219,41 @@ mod tests {
         })
     }
 
+    // The control takes effect while the plugin runs, up to its limit, and mixes in
+    // the input as late as the separated voice.
+    #[test]
+    fn original_follows_its_control() {
+        if skipped() {
+            return;
+        }
+        let x = tones(96_000);
+        let half = x.len() / 2;
+        let run = |later: f32| {
+            let mut instance = with_voice();
+            instance.stream.script_presence(|_| true);
+            let mut buf = x.clone();
+            let (first, second) = buf.split_at_mut(half);
+            for (part, share) in [(first, -40.0), (second, later)] {
+                let mut original: f32 = share;
+                instance.ports[ORIGINAL_PORT] = &raw mut original;
+                instance.ports[0] = part.as_mut_ptr();
+                instance.ports[1] = part.as_mut_ptr();
+                // SAFETY: the connected buffers hold the samples and outlive the run.
+                unsafe { instance.run(part.len()) };
+            }
+            buf
+        };
+        let without = run(-40.0);
+        for (level, share) in [(-20.0, 0.1), (0.0, 0.354_813)] {
+            let with = run(level);
+            assert_eq!(with[..half], without[..half]);
+            for i in half + 2 * LATENCY..x.len() {
+                let want = (1.0 - share) * without[i] + share * x[i - LATENCY];
+                assert!((with[i] - want).abs() < 5e-3, "sample {i} at {level} dB");
+            }
+        }
+    }
+
     // Isolating, collecting speech, handing it to the worker and isolating the
     // voice it enrolled all stay off the heap.
     #[test]
@@ -1209,11 +1261,12 @@ mod tests {
         if skipped() {
             return;
         }
-        for (instance, mut rest_absent) in [
-            (with_voice(), 1.0),
+        for (instance, mut rest_absent, mut original) in [
+            (with_voice(), 1.0, -20.0),
             (
                 Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
                 0.0,
+                -40.0,
             ),
         ] {
             let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
@@ -1228,6 +1281,7 @@ mod tests {
                     connect(h, port as c_ulong, &raw mut ports[k]);
                 }
                 connect(h, ABSENT_PORT as c_ulong, &raw mut rest_absent);
+                connect(h, ORIGINAL_PORT as c_ulong, &raw mut original);
                 activate(h);
                 assert_eq!(heap_calls_running(h, &mut speech(4)), 0);
                 let enrollment = Arc::clone(&super::instance(h).unwrap().plugin().enrollment);

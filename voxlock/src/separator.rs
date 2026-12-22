@@ -9,7 +9,7 @@ use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
 use crate::math::{exp_neg, layer_norm, mean_var, normalize, sigmoid, sigmoids, softmax, tanh_all};
 use crate::placement::Placement;
 use crate::presence::Presence;
-use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
+use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, GAIN, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use ops::linear::{Int8, Linear, Work};
 use ops::safetensors::Tensors;
 use plugin_deferred::team::{caller_priority, share_priority};
@@ -445,8 +445,14 @@ struct Job<'a> {
     /// Time-LSTM state, `[band][block][hidden]`.
     h: Plane<f32>,
     c: Plane<f32>,
-    /// The presence detector, if the frames without the speaker stop after it.
+    /// The presence detector, if a control needs it.
     presence: Option<Plane<Presence>>,
+    /// Whether the frames without the speaker stop after it.
+    rest_absent: bool,
+    /// The input's share of the frames with the speaker.
+    original: f32,
+    /// Whether the detector heard the speaker in each frame.
+    present: Plane<bool>,
     /// The frames that go past the detector, in order: the first [`Self::late`]
     /// values, whose vectors then fill `x` as if the call held them alone.
     kept: Plane<usize>,
@@ -590,8 +596,13 @@ pub struct Separator {
     h: Vec<f32>,
     c: Vec<f32>,
     presence: Presence,
+    /// Whether the last call ran the detector.
+    heard: bool,
     /// Whether frames without the speaker stop at the detector.
     rest_absent: bool,
+    /// The input's share of the frames with the speaker.
+    original: f32,
+    present: Vec<bool>,
     kept: Vec<usize>,
     workers: Vec<Worker>,
     /// Frames per call at most.
@@ -676,7 +687,10 @@ impl Separator {
             h: vec![0.0; state],
             c: vec![0.0; state],
             presence: Presence::new(),
+            heard: false,
             rest_absent: false,
+            original: 0.0,
+            present: vec![false; capacity],
             kept: vec![0; capacity],
             workers,
             capacity,
@@ -711,10 +725,15 @@ impl Separator {
     /// detector, after the second of six blocks, and comes out silent; off at
     /// first. The later blocks keep their state across such frames.
     pub fn rest_absent(&mut self, on: bool) {
-        if on && !self.rest_absent {
-            self.presence.reset();
-        }
         self.rest_absent = on;
+    }
+
+    /// Mixes `share` of the input, 0 to 1, into each frame in which the presence
+    /// detector hears the speaker, in place of as much of the separated voice; 0
+    /// at first. It keeps what the network cuts from their speech audible, and lets
+    /// as much of the others through while they speak.
+    pub fn keep_original(&mut self, share: f32) {
+        self.original = share;
     }
 
     /// Makes `present` decide each frame of a stream, by its index, in the presence
@@ -759,6 +778,11 @@ impl Separator {
         for (t, kept) in self.kept[..k].iter_mut().enumerate() {
             *kept = t;
         }
+        let hears = self.rest_absent || self.original > 0.0;
+        if hears && !self.heard {
+            self.presence.reset();
+        }
+        self.heard = hears;
         let job = Job {
             model,
             voice,
@@ -773,9 +797,10 @@ impl Separator {
             both: Plane::new(&mut self.both),
             h: Plane::new(&mut self.h),
             c: Plane::new(&mut self.c),
-            presence: self
-                .rest_absent
-                .then(|| Plane::new(std::slice::from_mut(&mut self.presence))),
+            presence: hears.then(|| Plane::new(std::slice::from_mut(&mut self.presence))),
+            rest_absent: self.rest_absent,
+            original: self.original,
+            present: Plane::new(&mut self.present),
             kept: Plane::new(&mut self.kept),
             late: AtomicUsize::new(k),
             claimed: std::array::from_fn(|_| AtomicUsize::new(0)),
@@ -1030,8 +1055,8 @@ fn group_vectors(job: &Job, g: usize, k: usize) -> std::ops::Range<usize> {
     b.start * k..b.end * k
 }
 
-/// The presence detector over the call's frames: `kept` and `late` become the
-/// frames with the speaker, and `x` their vectors.
+/// The presence detector over the call's frames. If the others rest, `kept` and
+/// `late` become the frames with the speaker, and `x` their vectors.
 ///
 /// # Safety
 /// As [`run_task`]: this phase's only task has every plane to itself.
@@ -1041,9 +1066,10 @@ unsafe fn hear(job: &Job) {
         return;
     };
     // SAFETY: no other task runs in this phase.
-    let (presence, kept, x) = unsafe {
+    let (presence, present, kept, x) = unsafe {
         (
             &mut presence.part(0..1)[0],
+            job.present.part(0..k),
             job.kept.part(0..k),
             job.x.part(0..BANDS * k * FEAT),
         )
@@ -1051,7 +1077,8 @@ unsafe fn hear(job: &Job) {
     let mut late = 0;
     for t in 0..k {
         let band = |i: usize| &x[(i * k + t) * FEAT..(i * k + t + 1) * FEAT];
-        if presence.frame(band, &job.wav[t * HOP..t * HOP + N_FFT], job.voice.level) {
+        present[t] = presence.frame(band, &job.wav[t * HOP..t * HOP + N_FFT], job.voice.level);
+        if present[t] || !job.rest_absent {
             kept[late] = t;
             late += 1;
         }
@@ -1412,6 +1439,15 @@ unsafe fn synthesis(me: &mut Scratch, job: &Job, t: usize) {
     for i in 0..N_FFT {
         out[i] = out[i] / N_FFT as f32 * model.hann[i];
     }
+    // SAFETY: only the presence phase writes the decisions.
+    if job.original > 0.0 && unsafe { job.present.all()[t] } {
+        // Windowed twice as the voice is, and scaled so that `GAIN` restores it.
+        let (voice, input) = (1.0 - job.original, job.original / GAIN);
+        let wav = &job.wav[t * HOP..t * HOP + N_FFT];
+        for ((o, &x), &w) in out.iter_mut().zip(wav).zip(&model.hann) {
+            *o = voice * *o + input * x * w * w;
+        }
+    }
 }
 
 /// The mixture spectrum of one frame, `me.mag`, re-expressed by attention over
@@ -1668,5 +1704,48 @@ mod tests {
         assert_eq!(whole.1, frames);
         assert!(run(2, 5, Some(|_| true)) == whole);
         assert!(run(2, 5, Some(|_| false)) == (vec![0.0; frames * N_FFT], 0));
+    }
+
+    // The frames with the speaker hold the input's share, those without are the
+    // network's alone, or silent if they rest, whatever shares their call.
+    #[test]
+    fn original_joins_present_frames() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let frames = 20;
+        let wav = synthetic_speech((frames - 1) * HOP + N_FFT);
+        let present = |t: usize| (6..13).contains(&t);
+        let run = |threads: usize, share: f32, rest: bool| {
+            let mut sep = Separator::with_threads(&model, threads);
+            sep.keep_original(share);
+            sep.rest_absent(rest);
+            sep.script_presence(present);
+            let mut out = vec![0.0; frames * N_FFT];
+            for at in (0..frames).step_by(5) {
+                let wav = &wav[at * HOP..at * HOP + 4 * HOP + N_FFT];
+                sep.frames(&model, &voice, wav, &mut out[at * N_FFT..(at + 5) * N_FFT]);
+            }
+            out
+        };
+        for rest in [false, true] {
+            let mut want = run(1, 0.0, rest);
+            for (t, frame) in want.as_chunks_mut::<N_FFT>().0.iter_mut().enumerate() {
+                if present(t) {
+                    for (i, o) in frame.iter_mut().enumerate() {
+                        let x = wav[t * HOP + i] * model.hann[i] * model.hann[i];
+                        *o = 0.75 * *o + 0.25 * x / GAIN;
+                    }
+                }
+            }
+            for threads in [1, 2] {
+                let got = run(threads, 0.25, rest);
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert!((a - b).abs() < 1e-5, "rest {rest}, sample {i}: {a} vs {b}");
+                }
+            }
+        }
     }
 }
