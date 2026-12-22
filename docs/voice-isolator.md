@@ -222,7 +222,17 @@ with 7 compute units, is 65 to 70% busy. Four things decide the speed there:
   multiplications; constant offsets from a moving pointer are free.
 
 The products load each weight once for the four invocations that use it, which
-takes 5% off a call on the GTX 1660 Ti and 4% on the Radeon.
+takes 5% off a call on the GTX 1660 Ti and 4% on the Radeon. Steps of 256
+columns instead of 64 take 4% more off on the GTX and add 2% on the Radeon, for
+longer sums in half floats; reading the inputs without shared memory, or 2
+tokens and 8 rows an invocation, is slower on both.
+
+A past of 6 s instead of 12 takes 13% off the Radeon's call, 16 to 24% when
+others fill its memory, and nothing off the GTX's. On a minute of speech in four
+mixes of noise it came within 0.1 dB of 12 s against the clean speech, but it is
+not the model that was trained. Stopping in silence, by a voice detector and
+with 40 ms of the delay as warning, lost 280 to 380 ms of a quiet start in every
+mix.
 
 An integrated GPU has some memory of its own, 512 MB on both laptops, which the
 desktop shares; what does not fit goes to the rest of the memory. There the
@@ -230,7 +240,9 @@ desktop shares; what does not fit goes to the rest of the memory. There the
 differ in size, so only part of the memory spans both channels, the likely
 reason. A 40 ms call takes 22 ms with all of the engine inside, 24.6 with the
 weights outside, 29 with the attention's past outside and 31.5 with both. The
-first stream's buffer is therefore made before the weights.
+first stream's memory is therefore taken before the weights', in a buffer for each
+attention block, 60 MB, so that a desktop that leaves room for some of them slows
+down only the rest: 7% off a call with 321 to 431 MB taken by others.
 
 NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
 call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both

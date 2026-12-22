@@ -392,11 +392,8 @@ impl Loader<'_> {
 /// and of its values, `[band][head][SLOTS / 16][HEAD_DIM][16]`.
 const PAST: usize = BANDS * HEADS * SLOTS * HEAD_DIM;
 
-/// A stream's state of one block: the attention's [`PAST`] keys, and as many
-/// values followed by both's scales, `[band][head][SLOTS][2]` floats; or the time Mamba's past
-/// inputs, `[TAIL][band][INNER]` halves, and states, `[band][INNER][STATES]`
-/// floats.
-type Kept = [u64; 2];
+/// Bytes of the time Mamba's past inputs, `[TAIL][band][INNER]` halves.
+const PAST_INPUTS: usize = TAIL * BANDS * INNER * HALF;
 
 /// The GPU [`Backbone::load`] would open.
 pub fn device_name() -> Result<String, String> {
@@ -416,10 +413,10 @@ fn check_f16c() -> Result<(), String> {
 pub struct Backbone {
     device: Arc<Device>,
     weights: Buffer,
-    /// The first stream's buffer, made before the weights: of an integrated GPU's
+    /// The first stream's memory, taken before the weights': of an integrated GPU's
     /// few hundred MB of its own, what comes last may get none, and the memory
     /// outside them can be half as fast, which the attention feels most.
-    first: Mutex<Option<Buffer>>,
+    first: Mutex<Option<Memory>>,
     blocks: Vec<Block>,
     heads: Vec<(Matrix, Matrix)>,
     /// The pass of the attention over the past, the faster on the GPU's make.
@@ -468,8 +465,7 @@ impl Backbone {
             .packed
             .float(&[&edges.decoder_scale[..], &edges.decoder_shift[..]].concat());
 
-        let size = Parts::plan(&blocks, MAX_FRAMES).1;
-        let first = Mutex::new(Some(Buffer::new(&device, size, Place::Device)?));
+        let first = Mutex::new(Some(Memory::new(&device, &blocks, MAX_FRAMES)?));
         let packed = l.packed.0;
         let weights = Buffer::new(&device, packed.len(), Place::Device)?;
         let mut staging = Buffer::new(&device, packed.len(), Place::Upload)?;
@@ -498,10 +494,36 @@ impl Backbone {
     }
 }
 
-/// The parts of a stream's buffer: what it keeps between calls, and what the
-/// passes of a call hand on, `[token][width]` halves but for `x`.
+/// A stream's memory on the GPU.
+struct Memory {
+    /// What the passes of a call hand on, laid out as [`Parts`].
+    passes: Buffer,
+    /// What each block keeps between calls: the attention's [`PAST`] keys, as many
+    /// values and both's scales, `[band][head][SLOTS][2]` floats; or the time
+    /// Mamba's [`PAST_INPUTS`] and states, `[band][INNER][STATES]` floats. A buffer
+    /// each: one that does not fit the GPU's own memory goes outside it whole.
+    kept: Vec<Buffer>,
+}
+
+impl Memory {
+    fn new(device: &Arc<Device>, blocks: &[Block], capacity: usize) -> Result<Self, String> {
+        let passes = Buffer::new(device, Parts::plan(capacity).1, Place::Device)?;
+        let kept = blocks.iter().map(|block| {
+            let size = match block {
+                Block::Attention { .. } => 2 * PAST + BANDS * HEADS * SLOTS * 2 * FLOAT,
+                Block::Mamba(_) => PAST_INPUTS + BANDS * INNER * STATES * FLOAT,
+            };
+            Buffer::new(device, size, Place::Device)
+        });
+        Ok(Self {
+            passes,
+            kept: kept.collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+/// The parts of [`Memory::passes`], `[token][width]` halves but for `x`.
 struct Parts {
-    kept: Vec<Kept>,
     /// The residual stream, floats.
     x: u64,
     normed: u64,
@@ -520,26 +542,12 @@ struct Parts {
 }
 
 impl Parts {
-    fn plan(blocks: &[Block], capacity: usize) -> (Self, usize) {
+    fn plan(capacity: usize) -> (Self, usize) {
         let mut rooms = Rooms::default();
-        let kept = blocks
-            .iter()
-            .map(|block| match block {
-                Block::Attention { .. } => {
-                    let scales = BANDS * HEADS * SLOTS * 2 * FLOAT;
-                    [rooms.take(PAST), rooms.take(PAST + scales)]
-                }
-                Block::Mamba(_) => [
-                    rooms.take(TAIL * BANDS * INNER * HALF),
-                    rooms.take(BANDS * INNER * STATES * FLOAT),
-                ],
-            })
-            .collect();
         // A product reads eight tokens at a time, and writes those there are.
         let tokens = (capacity * BANDS).next_multiple_of(8);
         let mut halves = |width: usize| rooms.take(tokens * width * HALF);
         let parts = Self {
-            kept,
             normed: halves(WIDTH),
             wide: halves(4 * INNER),
             y1: halves(WIDTH),
@@ -561,7 +569,7 @@ pub struct Gpu {
     // Dropped first: it waits for work that uses the buffers.
     commands: Commands,
     backbone: Arc<Backbone>,
-    buffer: Buffer,
+    memory: Memory,
     /// The call's position (`Position` of the shaders), then its tokens.
     upload: Buffer,
     download: Buffer,
@@ -607,24 +615,23 @@ impl Gpu {
         lookahead: usize,
     ) -> Result<Self, String> {
         let device = &backbone.device;
-        let (parts, size) = Parts::plan(&backbone.blocks, capacity);
         let tokens = capacity * BANDS;
         let first = backbone
             .first
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let buffer = match first {
-            Some(buffer) => buffer,
-            None => Buffer::new(device, size, Place::Device)?,
+        let memory = match first {
+            Some(memory) => memory,
+            None => Memory::new(device, &backbone.blocks, capacity)?,
         };
         Ok(Self {
             commands: Commands::new(device, 1 + capacity)?,
             backbone: Arc::clone(backbone),
-            buffer,
+            memory,
             upload: Buffer::new(device, TOKENS_AT + tokens * WIDTH * FLOAT, Place::Upload)?,
             download: Buffer::new(device, tokens * RAW * HALF, Place::Download)?,
-            parts,
+            parts: Parts::plan(capacity).0,
             position: 0,
             capacity,
             lookahead,
@@ -692,7 +699,10 @@ impl Gpu {
         }
         if self.position == 0 {
             if self.commands.begin(CLEAR)? {
-                self.commands.clear(&self.buffer);
+                self.commands.clear(&self.memory.passes);
+                for kept in &self.memory.kept {
+                    self.commands.clear(kept);
+                }
                 self.commands.barrier();
                 self.commands.end()?;
             }
@@ -752,7 +762,7 @@ impl Gpu {
     }
 
     fn part(&self, offset: u64) -> u64 {
-        self.buffer.address + offset
+        self.memory.passes.address + offset
     }
 
     /// `y = m · x + bias`, through GELU if `gelu`, for `tokens` vectors.
@@ -805,7 +815,7 @@ impl Gpu {
     }
 
     /// One stage of Mamba `s`, from `normed` to its side of `inner`.
-    unsafe fn scan(&self, stage: Stage, s: &Scan, kept: Kept, order: Order, frames: usize) {
+    unsafe fn scan(&self, stage: Stage, s: &Scan, kept: &Buffer, order: Order, frames: usize) {
         let p = &self.parts;
         let side = usize::from(matches!(order, Order::Down));
         let tokens = frames * BANDS;
@@ -826,7 +836,7 @@ impl Gpu {
                             self.upload.address,
                             self.part(wide),
                             self.weight(s.conv),
-                            self.part(kept[0]),
+                            kept.address,
                             self.part(convolved),
                         ],
                         &[stride, order as usize],
@@ -847,7 +857,7 @@ impl Gpu {
                             self.part(projected),
                             self.part(wide + (INNER * HALF) as u64),
                             self.weight(s.w),
-                            self.part(kept[1]),
+                            kept.address + PAST_INPUTS as u64,
                             self.part(p.inner + (side * INNER * HALF) as u64),
                         ],
                         &[stride, 2 * INNER / 4, order as usize, frames],
@@ -869,7 +879,7 @@ impl Gpu {
     unsafe fn transform(
         &self,
         layer: &Layer,
-        kept: Option<Kept>,
+        kept: Option<&Buffer>,
         frames: usize,
         next: (usize, u64),
     ) {
@@ -882,13 +892,14 @@ impl Gpu {
         unsafe {
             self.product(&layer.qkv, normed, qkv, tokens, false);
             c.barrier();
-            if let Some([keys, values]) = kept {
+            if let Some(kept) = kept {
+                let values = kept.address + PAST as u64;
                 let past = [
                     self.upload.address,
                     self.part(p.wide),
-                    self.part(keys),
-                    self.part(values),
-                    self.part(values) + PAST as u64,
+                    kept.address,
+                    values,
+                    values + PAST as u64,
                     self.part(p.inner),
                 ];
                 let push = Push::new(&past[..5], &[qkv.1]);
@@ -916,7 +927,7 @@ impl Gpu {
     }
 
     /// Both Mambas of a block, from `normed`, `x` as it is.
-    unsafe fn mix(&self, m: &Mixer, kept: Kept, frames: usize, next: (usize, u64)) {
+    unsafe fn mix(&self, m: &Mixer, kept: &Buffer, frames: usize, next: (usize, u64)) {
         let (p, c) = (&self.parts, &self.commands);
         let tokens = frames * BANDS;
         let width = WIDTH / 4;
@@ -954,7 +965,13 @@ impl Gpu {
         let (p, c, backbone) = (&self.parts, &self.commands, &self.backbone);
         let tokens = frames * BANDS;
         let size = tokens * WIDTH * FLOAT;
-        c.copy(&self.upload, TOKENS_AT as u64, &self.buffer, p.x, size);
+        c.copy(
+            &self.upload,
+            TOKENS_AT as u64,
+            &self.memory.passes,
+            p.x,
+            size,
+        );
         c.barrier();
         // What a block reads of `x`: normalized, or as it is; the decoders
         // each by a norm of its band's.
@@ -970,7 +987,7 @@ impl Gpu {
         unsafe {
             self.settle(mode, 0, norm, tokens);
             c.barrier();
-            for (i, (block, &kept)) in backbone.blocks.iter().zip(&p.kept).enumerate() {
+            for (i, (block, kept)) in backbone.blocks.iter().zip(&self.memory.kept).enumerate() {
                 let next = entry(i + 1);
                 match block {
                     Block::Attention { time, band } => {
@@ -995,7 +1012,13 @@ impl Gpu {
             }
             c.barrier();
         }
-        c.copy(&self.buffer, p.raw, &self.download, 0, tokens * RAW * HALF);
+        c.copy(
+            &self.memory.passes,
+            p.raw,
+            &self.download,
+            0,
+            tokens * RAW * HALF,
+        );
         c.barrier();
     }
 }
