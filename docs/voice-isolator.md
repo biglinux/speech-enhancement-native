@@ -222,7 +222,17 @@ with 7 compute units, is 65 to 70% busy. Four things decide the speed there:
   multiplications; constant offsets from a moving pointer are free.
 
 The products load each weight once for the four invocations that use it, which
-takes 5% off a call on the GTX 1660 Ti and 4% on the Radeon.
+takes 5% off a call on the GTX 1660 Ti and 4% on the Radeon. Steps of 256
+columns instead of 64 take 4% more off on the GTX and add 2% on the Radeon, for
+longer sums in half floats; reading the inputs without shared memory, or 2
+tokens and 8 rows an invocation, is slower on both.
+
+An integrated GPU attends to the last 6 s instead of the 12 the model was
+trained with, and any other to all 12. That takes 13% off the Radeon's call, 16
+to 24% when others fill its memory, and 110 MB of it; the GTX would gain
+nothing. On a minute of speech in four mixes of noise the output came within 0.1
+dB of that of 12 s against the clean speech, and at worst 1.5 dB below it for a
+second.
 
 An integrated GPU has some memory of its own, 512 MB on both laptops, which the
 desktop shares; what does not fit goes to the rest of the memory. There the
@@ -230,7 +240,9 @@ desktop shares; what does not fit goes to the rest of the memory. There the
 differ in size, so only part of the memory spans both channels, the likely
 reason. A 40 ms call takes 22 ms with all of the engine inside, 24.6 with the
 weights outside, 29 with the attention's past outside and 31.5 with both. The
-first stream's buffer is therefore made before the weights.
+first stream's memory is therefore taken before the weights', in a buffer for each
+attention block, 60 MB, so that a desktop that leaves room for some of them slows
+down only the rest: 7% off a call with 321 to 431 MB taken by others.
 
 NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
 call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both
@@ -279,6 +291,24 @@ ones.
 | 3 `latency` | control out | 2047 + 480 × look-ahead frames: 3007 samples (62.6 ms) at 20 ms |
 | 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate` |
 | 5 `Look-ahead (0 none, 1 20 ms, 2 40 ms)` | control in | 1 by default. A change starts the stream again at the new latency |
+| 6 `Pause in silence` | control in | 0 by default. On, the network [rests while nobody speaks](#pause-in-silence); read every run |
+
+### Pause in silence
+
+With the port on, Silero VAD, as the [voice gate](deepfilternet3.md#voice-gate)
+hears with it at sensitivity 1, listens to the input, and the network stops 1 s
+after the detector last heard speech until it hears it again. Its state waits as
+it is. The frames in between take a mask that removes them whole, so the output
+fades through the synthesis windows and holds what the attenuation limit keeps
+of the input. The latency stays. The network always runs for the first 3 s, to
+learn the background.
+
+In steady noise with nobody speaking it rests all the time after those 3 s; in
+recordings that are mostly speech, 4 to 24% of it. The detector hears a word only
+once it began: a breath 30 dB below the voice before a sentence was lost, 250 ms
+of it, and once the first 60 ms of a word were up to 15 dB softer. At
+sensitivity 2 the start of a word 23 dB below the voice went too.
+`voice-isolator-enhance --pause` does the same to a recording.
 
 The model is `$VOICE_ISOLATOR_NATIVE_MODEL`, else
 `/usr/share/voice-isolator-native/model.safetensors`; `instantiate` fails

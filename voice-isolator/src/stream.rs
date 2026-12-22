@@ -9,6 +9,7 @@ use crate::vulkan::Gpu;
 use crate::{BINS, CORRECTION_BOUND, HOP, LOOKAHEADS, Model, N_FFT};
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use silero_vad::VoiceGate;
 use std::sync::Arc;
 
 /// The largest capacity of a [`Stream`], for whole recordings.
@@ -17,6 +18,13 @@ const HALF: usize = N_FFT / 2;
 /// The longest push whose buffers a new stream holds room for: pushes up to it
 /// never allocate.
 pub const RESERVED_PUSH: usize = 8192;
+
+/// Frames the network runs for before its first pause, to learn the background,
+/// and after the last speech.
+const LISTEN: usize = 300;
+const HOLD: usize = 100;
+/// A decoder output whose mask, `2 tanh` of it, takes the whole bin away.
+const NOTHING: [f32; 4] = [-0.549_306_15, 0.0, 0.0, 0.0];
 
 /// Where the network runs.
 enum Engine {
@@ -76,6 +84,11 @@ pub struct Stream {
     released: usize,
     /// How much of the correction the output takes: 1 for the voice alone.
     correction: f32,
+    /// Hears the raw input while `pauses`.
+    gate: VoiceGate,
+    pauses: bool,
+    /// The frame from which the network rests unless speech is heard.
+    rests_at: usize,
     batch_spectra: Vec<Complex<f32>>,
     batch_raw: Vec<f32>,
     frame: Vec<f32>,
@@ -111,6 +124,9 @@ impl Stream {
                 threads,
             ))),
         };
+        let mut gate = VoiceGate::new(0.0, RESERVED_PUSH);
+        // Hears the faintest voice: at the next level a word's start was cut.
+        gate.set_sensitivity(1);
         let mut planner = RealFftPlanner::new();
         let forward = planner.plan_fft_forward(N_FFT);
         let inverse = planner.plan_fft_inverse(N_FFT);
@@ -141,6 +157,9 @@ impl Stream {
             ola_base: 0,
             released: 0,
             correction: 1.0,
+            gate,
+            pauses: false,
+            rests_at: LISTEN,
             batch_spectra: vec![Complex::default(); capacity * BINS],
             batch_raw: vec![0.0; capacity * BINS * 4],
             frame: vec![0.0; N_FFT],
@@ -172,6 +191,7 @@ impl Stream {
         self.envelope.clear();
         self.ola_base = 0;
         self.released = 0;
+        self.rests_at = LISTEN;
     }
 
     /// Whether the GPU failed since the stream began: its frames pass dry until
@@ -197,6 +217,17 @@ impl Stream {
         };
     }
 
+    /// Whether the network rests from a second after the last speech a voice
+    /// detector hears until the next; the output then holds what
+    /// [`Stream::set_attenuation_db`] keeps of the input. The latency stays. Off
+    /// by default.
+    pub fn set_pauses(&mut self, pauses: bool) {
+        if pauses && !self.pauses {
+            self.rests_at = self.computed + LISTEN;
+        }
+        self.pauses = pauses;
+    }
+
     /// Lets the network's threads ask RTKit for the caller's priority, on a
     /// caller that is no host's audio thread.
     pub fn allow_blocking(&mut self) {
@@ -207,6 +238,17 @@ impl Stream {
 
     /// Feeds `input` and appends the output samples it completes to `out`.
     pub fn push(&mut self, model: &Model, input: &[f32], out: &mut Vec<f32>) {
+        if !self.pauses {
+            return self.take(model, input, out);
+        }
+        // Short enough that the detector's hold outlasts a piece.
+        for piece in input.chunks(RESERVED_PUSH) {
+            self.gate.feed(piece);
+            self.take(model, piece, out);
+        }
+    }
+
+    fn take(&mut self, model: &Model, input: &[f32], out: &mut Vec<f32>) {
         self.audio.extend_from_slice(input);
         let total = self.audio_base + self.audio.len();
         let computable = if total >= HALF {
@@ -247,7 +289,14 @@ impl Stream {
             }
             let raw = &mut self.batch_raw[..count * BINS * 4];
             let spectra = &self.batch_spectra[..count * BINS];
+            if self.pauses && self.gate.is_open() {
+                self.rests_at = self.rests_at.max(self.computed + count + HOLD);
+            }
+            let rests = self.pauses && self.computed >= self.rests_at;
             match &mut self.network {
+                _ if rests && !self.failed => {
+                    raw.as_chunks_mut().0.fill(NOTHING);
+                }
                 // SAFETY: a `Model` exists only on a CPU with AVX2 and FMA.
                 Engine::Cpu(network) => unsafe { network.run(&model.weights, spectra, raw) },
                 Engine::Gpu(_) if self.failed => raw.fill(0.0),

@@ -18,10 +18,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Bytes16 { u
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer Scales { vec2 v[]; };
 
 const uint BANDS = 46;
-const uint WINDOW = 1200;
+// Frames the attention sees, as `history` of `vulkan.rs` says.
+layout(constant_id = 0) const uint WINDOW = 1200;
 // Positions the attention past holds: the window and the frames of one call, by
 // whole loads of `attend.comp`.
-const uint SLOTS = 1216;
+const uint SLOTS = (WINDOW + 8 + 63) / 64 * 64;
 // Frames of inputs the time convolution keeps, a power of two.
 const uint TAIL = 16;
 

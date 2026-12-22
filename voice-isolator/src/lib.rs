@@ -309,6 +309,45 @@ mod tests {
         assert!(out.iter().all(|&v| v == 0.0));
     }
 
+    // Before the first pause and through speech, pausing changes no sample;
+    // after it, what is left of the noise is what the attenuation keeps.
+    #[test]
+    fn pauses_mute_noise_after_speech() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let speech = noisy_speech();
+        let mut state: u32 = 7;
+        let noise: Vec<f32> = (0..7 * 48_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((f64::from(state >> 8) / 16_777_216.0 - 0.5) * 0.02) as f32
+            })
+            .collect();
+        let input = [&speech[..], &noise].concat();
+        let run = |pauses: bool, attenuation: f32| {
+            let mut s = Stream::new(&model, 1, 8, 4).unwrap();
+            s.set_pauses(pauses);
+            s.set_attenuation_db(attenuation);
+            let mut out = Vec::new();
+            for piece in input.chunks(1920) {
+                s.push(&model, piece, &mut out);
+            }
+            out
+        };
+        let always = run(false, 100.0);
+        let paused = run(true, 100.0);
+        assert_eq!(always[..speech.len()], paused[..speech.len()]);
+        let last = paused.len() - 48_000;
+        assert!(always[last..].iter().any(|v| v.abs() > 1e-3));
+        assert!(paused[last..].iter().all(|v| v.abs() < 1e-5));
+        let partly = run(true, 20.0);
+        for (&y, &x) in partly[last..].iter().zip(&input[last..]) {
+            assert!((y - 0.1 * x).abs() < 1e-5, "{y} of {x}");
+        }
+    }
+
     // A reset stream gives what a new one does.
     #[test]
     fn reset_starts_over() {
@@ -341,8 +380,9 @@ mod tests {
             .ok()
     }
 
-    // The CPU engine is the oracle, past the attention window's length, where
-    // the past wraps, and for calls of any number of frames.
+    // The CPU engine is the oracle, for calls of any number of frames, and past
+    // the attention window's length, where the past wraps, on a GPU that sees as
+    // far back.
     #[test]
     fn gpu_agrees_with_cpu() {
         let Some(gpu) = synthetic_gpu_model() else {
@@ -350,7 +390,13 @@ mod tests {
         };
         let cpu = synthetic_model();
         let mut input = noisy_speech().repeat(5);
-        input.truncate((WINDOW + 8 * MAX_FRAMES) * HOP);
+        let window = gpu.gpu.as_ref().unwrap().window;
+        let frames = if window < WINDOW {
+            window
+        } else {
+            WINDOW + 8 * MAX_FRAMES
+        };
+        input.truncate(frames * HOP);
         let want = stream(&cpu, &input, 48_000, 8, 4);
         // What the network took from the input, against what it should have.
         let agreement = |out: &[f32], from: usize, to: usize| {
