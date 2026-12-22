@@ -12,7 +12,6 @@ fn main() {
         ("attend_unrolled", "attend", Some("-DLOADS=unroll")),
         ("convolve", "convolve", None),
         ("matmul", "matmul", None),
-        ("matmul_shared", "matmul_shared", None),
         ("norm", "norm", None),
         ("remember", "remember", None),
         ("scan", "scan", None),

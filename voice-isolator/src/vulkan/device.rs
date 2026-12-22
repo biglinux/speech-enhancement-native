@@ -394,6 +394,12 @@ impl Push {
 pub struct Commands {
     device: Arc<Device>,
     pool: vk::CommandPool,
+    /// Each one's commands, and whether they are recorded. They are recorded once:
+    /// an NVIDIA driver puts shaders a hundred times slower, for a few calls, into
+    /// commands recorded anew each call.
+    programs: Vec<(vk::CommandBuffer, bool)>,
+    /// The number of the one being recorded, and its commands.
+    open: usize,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     /// Signaled once the work a timed out `submit` left is done.
@@ -401,10 +407,13 @@ pub struct Commands {
 }
 
 impl Commands {
-    pub fn new(device: &Arc<Device>) -> Result<Self, String> {
+    /// Room for `programs` recordings, which `submit` takes by their numbers.
+    pub fn new(device: &Arc<Device>, programs: usize) -> Result<Self, String> {
         let mut this = Self {
             device: Arc::clone(device),
             pool: vk::CommandPool::null(),
+            programs: Vec::new(),
+            open: 0,
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
             late: None,
@@ -423,10 +432,13 @@ impl Commands {
                 .map_err(failed("creating a command pool"))?;
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(this.pool)
-                .command_buffer_count(1);
-            this.cmd = d
+                .command_buffer_count(programs as u32);
+            this.programs = d
                 .allocate_command_buffers(&info)
-                .map_err(failed("allocating a command buffer"))?[0];
+                .map_err(failed("allocating command buffers"))?
+                .into_iter()
+                .map(|cmd| (cmd, false))
+                .collect();
             this.fence = d
                 .create_fence(&vk::FenceCreateInfo::default().push_next(&mut export), None)
                 .map_err(failed("creating a fence"))?;
@@ -434,17 +446,27 @@ impl Commands {
         Ok(this)
     }
 
-    /// Records anew; an error while the GPU still works on the last call.
-    pub fn begin(&mut self) -> Result<(), String> {
-        if let Some(fd) = &self.late {
-            wait(fd, 0)?;
-            self.late = None;
+    /// Whether program `number` is still to be recorded, by what follows up to
+    /// [`Self::end`].
+    pub fn begin(&mut self, number: usize) -> Result<bool, String> {
+        let (cmd, recorded) = self.programs[number];
+        if recorded {
+            return Ok(false);
         }
-        let info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: the buffer's last work is done, by `submit`'s wait or the above.
-        unsafe { self.device.device.begin_command_buffer(self.cmd, &info) }
-            .map_err(failed("recording"))
+        (self.open, self.cmd) = (number, cmd);
+        let info = vk::CommandBufferBeginInfo::default();
+        // SAFETY: a program is submitted only once recorded, so this one is not
+        // at work.
+        unsafe { self.device.device.begin_command_buffer(cmd, &info) }
+            .map_err(failed("recording"))?;
+        Ok(true)
+    }
+
+    pub fn end(&mut self) -> Result<(), String> {
+        // SAFETY: recording, by `begin`.
+        unsafe { self.device.device.end_command_buffer(self.cmd) }.map_err(failed("recording"))?;
+        self.programs[self.open].1 = true;
+        Ok(())
     }
 
     /// Copies `size` bytes from `at` in `from` to `into` in `to`.
@@ -509,9 +531,17 @@ impl Commands {
 
     /// Runs what was recorded and sleeps until it is done: `vkWaitForFences`
     /// spins in NVIDIA's driver, `poll` does not.
-    pub fn submit(&mut self) -> Result<(), String> {
+    pub fn submit<const N: usize>(&mut self, programs: [usize; N]) -> Result<(), String> {
+        if let Some(fd) = &self.late {
+            wait(fd, 0)?;
+            self.late = None;
+        }
         let d = &self.device.device;
-        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
+        let commands = programs.map(|n| {
+            let (cmd, recorded) = self.programs[n];
+            assert!(recorded);
+            vk::CommandBufferSubmitInfo::default().command_buffer(cmd)
+        });
         let submit = [vk::SubmitInfo2::default().command_buffer_infos(&commands)];
         // Exporting the fence as a descriptor resets it.
         let export = vk::FenceGetFdInfoKHR::default()
@@ -520,8 +550,6 @@ impl Commands {
         // SAFETY: the queue is locked while it takes the work, whose buffers
         // outlive it, and the fence is unsignaled.
         let fd = unsafe {
-            d.end_command_buffer(self.cmd)
-                .map_err(failed("recording"))?;
             {
                 let queue = self
                     .device

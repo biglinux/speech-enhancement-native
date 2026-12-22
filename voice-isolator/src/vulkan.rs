@@ -25,8 +25,7 @@ use std::sync::Arc;
 const SLOTS: usize = (WINDOW + MAX_FRAMES).next_multiple_of(64);
 /// Frames of the time convolution's inputs, as `TAIL` of the shaders.
 const TAIL: usize = 16;
-/// Tokens and rows one workgroup of a product takes, as `matmul.comp` and
-/// `matmul_shared.comp` have them.
+/// Tokens and rows one workgroup of a product takes, as `matmul.comp` has them.
 const PRODUCT_TOKENS: usize = 32;
 const PRODUCT_ROWS: usize = 64;
 /// Channels one workgroup of a convolution or a scan takes.
@@ -40,6 +39,10 @@ const TOKENS_AT: usize = 4096;
 
 /// The PCI vendor id of NVIDIA's GPUs.
 const NVIDIA: u32 = 0x10de;
+
+/// The program that empties a stream's state; the others are each a call of as
+/// many frames.
+const CLEAR: usize = 0;
 
 // The passes of `norm.comp`.
 const ADD: usize = 1;
@@ -63,7 +66,6 @@ shaders! {
     AttendUnrolled = "attend_unrolled",
     Convolve = "convolve",
     Matmul = "matmul",
-    MatmulShared = "matmul_shared",
     Norm = "norm",
     Remember = "remember",
     Scan = "scan",
@@ -412,9 +414,7 @@ pub struct Backbone {
     weights: Buffer,
     blocks: Vec<Block>,
     heads: Vec<(Matrix, Matrix)>,
-    /// The passes of a product and of the attention over the past, as fast on
-    /// the GPU's make as they get.
-    product: Shader,
+    /// The pass of the attention over the past, the faster on the GPU's make.
     attend: Shader,
     /// Each band's decoder norm, `[band][2][WIDTH]`.
     head_norms: u64,
@@ -464,22 +464,22 @@ impl Backbone {
         let weights = Buffer::new(&device, packed.len(), Place::Device)?;
         let mut staging = Buffer::new(&device, packed.len(), Place::Upload)?;
         staging.write(0, &packed);
-        let mut commands = Commands::new(&device)?;
-        commands.begin()?;
+        let mut commands = Commands::new(&device, 1)?;
+        commands.begin(0)?;
         commands.copy(&staging, 0, &weights, 0, packed.len());
         commands.barrier();
-        commands.submit()?;
-        let (product, attend) = if device.vendor() == NVIDIA {
-            (Shader::Matmul, Shader::AttendUnrolled)
+        commands.end()?;
+        commands.submit([0])?;
+        let attend = if device.vendor() == NVIDIA {
+            Shader::AttendUnrolled
         } else {
-            (Shader::MatmulShared, Shader::Attend)
+            Shader::Attend
         };
         Ok(Self {
             device,
             weights,
             blocks,
             heads,
-            product,
             attend,
             head_norms,
             film,
@@ -599,7 +599,7 @@ impl Gpu {
         let (parts, size) = Parts::plan(&backbone.blocks, capacity);
         let tokens = capacity * BANDS;
         Ok(Self {
-            commands: Commands::new(device)?,
+            commands: Commands::new(device, 1 + capacity)?,
             backbone: Arc::clone(backbone),
             buffer: Buffer::new(device, size, Place::Device)?,
             upload: Buffer::new(device, TOKENS_AT + tokens * WIDTH * FLOAT, Place::Upload)?,
@@ -665,10 +665,21 @@ impl Gpu {
         crate::plugin_faults::hit(&mut self.tokens);
         self.upload
             .write(TOKENS_AT, &self.tokens[..frames * BANDS * WIDTH]);
-        self.commands.begin()?;
-        // SAFETY: `frames` is within the capacity the buffers hold.
-        unsafe { self.record(frames) };
-        self.commands.submit()?;
+        if self.commands.begin(frames)? {
+            // SAFETY: `frames` is within the capacity the buffers hold.
+            unsafe { self.record(frames) };
+            self.commands.end()?;
+        }
+        if self.position == 0 {
+            if self.commands.begin(CLEAR)? {
+                self.commands.clear(&self.buffer);
+                self.commands.barrier();
+                self.commands.end()?;
+            }
+            self.commands.submit([CLEAR, frames])?;
+        } else {
+            self.commands.submit([frames])?;
+        }
         self.position += frames as u64;
 
         let out = self.download.halves(frames * BANDS * RAW);
@@ -746,7 +757,7 @@ impl Gpu {
         // SAFETY: as this function's.
         unsafe {
             self.commands
-                .dispatch(self.backbone.product as usize, &push, groups)
+                .dispatch(Shader::Matmul as usize, &push, groups)
         };
     }
 
@@ -922,10 +933,6 @@ impl Gpu {
     unsafe fn record(&self, frames: usize) {
         let (p, c, backbone) = (&self.parts, &self.commands, &self.backbone);
         let tokens = frames * BANDS;
-        if self.position == 0 {
-            c.clear(&self.buffer);
-            c.barrier();
-        }
         let size = tokens * WIDTH * FLOAT;
         c.copy(&self.upload, TOKENS_AT as u64, &self.buffer, p.x, size);
         c.barrier();

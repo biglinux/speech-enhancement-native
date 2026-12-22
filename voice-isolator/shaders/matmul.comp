@@ -1,36 +1,88 @@
 #version 460
-#include "product.glsl"
+#include "common.glsl"
 
-// y = act(W x + bias): an invocation takes TOKENS vectors by a run of four
-// rows, so each weight it loads serves many products. The loop over the columns
-// stays short on purpose: some seconds into a load, an NVIDIA GPU ran long shader
-// bodies up to a hundred times slower for a second or two, 480 ms for a call of
-// 12. Unrolled over 16 columns and two runs of rows, this one takes a third less
-// time and breaks the voice up there.
+// y = act(W x + bias): an invocation takes TOKENS vectors by a run of four rows,
+// so each weight it loads serves many products, from inputs the workgroup
+// shares. Constant offsets from a moving pointer spare each load its 64-bit
+// address.
 const uint TOKENS = 8;
-layout(local_size_x = 4, local_size_y = 16) in;
+const uint WIDE = 4;
+layout(local_size_x = WIDE, local_size_y = 16) in;
 
-void main() {
-    uint t0 = gl_GlobalInvocationID.x * TOKENS;
-    uint r = gl_GlobalInvocationID.y;
-    if (t0 >= tokens || r >= rows) {
+// Eight half floats a load.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Half8 { uvec4 v[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Half2 { f16vec2 v[]; };
+
+layout(push_constant) uniform Push {
+    Half2 x;
+    Half8 w; // [rows / 4][cols][4]: a column's four rows together
+    Float4 bias;
+    Half4 y;
+    uint cols;
+    uint rows;
+    uint tokens;
+    uint x_stride;
+    uint y_stride;
+    uint gelu;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Columns { uvec4 v[8]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Inputs { uvec4 v; };
+
+// Sixteen columns of every token, those the invocations read at once side by
+// side: a stride of 128 bytes would put them all in one bank.
+shared uvec4 inputs[2][TOKENS][WIDE];
+
+vec4 erf4(vec4 v) {
+    vec4 a = abs(v);
+    vec4 t = 1.0 / (1.0 + 0.3275911 * a);
+    vec4 p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return sign(v) * (1.0 - p * exp(-a * a));
+}
+
+f16vec4 half4(uvec2 v) {
+    return f16vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y));
+}
+
+// Row run `r` of token `t`, from its sums of products.
+void store(uint t, uint r, vec4 v) {
+    if (t >= tokens || r >= rows) {
         return;
     }
+    v += bias.v[r];
+    if (gelu != 0) {
+        v *= 0.5 + 0.5 * erf4(v * 0.70710678);
+    }
+    y.v[t * y_stride + r] = f16vec4(v);
+}
+
+void main() {
+    uint i = gl_LocalInvocationIndex, wide = gl_LocalInvocationID.x;
+    uint first = gl_WorkGroupID.x * TOKENS * WIDE;
+    uint t0 = first + wide * TOKENS;
+    uint r = gl_GlobalInvocationID.y;
     vec4 acc[TOKENS];
     [[unroll]] for (uint t = 0; t < TOKENS; t++) {
         acc[t] = vec4(0);
     }
-    // Half floats take the sums of sixteen columns, floats the rest.
-    for (uint c0 = 0; c0 < cols * 2; c0 += 8) {
+    // An invocation past the last row or token reads the last one's.
+    Columns columns = Columns(w) + min(r, rows - 1) * cols / 4;
+    uint token = i / 2, side = i % 2;
+    Inputs from = Inputs(x) + min(first + token, tokens - 1) * x_stride / 2 + side;
+    for (uint c0 = 0; c0 < cols / 2; c0 += 2) {
+        inputs[side][token % TOKENS][token / TOKENS] = from[c0].v;
+        barrier();
+        // Half floats take the sums of sixteen columns, floats the rest.
         f16vec4 part[TOKENS];
         [[unroll]] for (uint t = 0; t < TOKENS; t++) {
             part[t] = f16vec4(0);
         }
-        [[dont_unroll]] for (uint c = c0; c < c0 + 8; c++) {
-            uvec4 a = w.v[r * cols * 2 + c];
+        [[unroll]] for (uint c = 0; c < 8; c++) {
+            uvec4 a = columns.v[c];
             f16vec4 w0 = half4(a.xy), w1 = half4(a.zw);
             [[unroll]] for (uint t = 0; t < TOKENS; t++) {
-                f16vec2 v = x.v[(t0 + t) * x_stride * 2 + c];
+                f16vec2 v = unpackFloat2x16(inputs[c / 4][t][wide][c % 4]);
                 part[t] = fma(w0, f16vec4(v.x), part[t]);
                 part[t] = fma(w1, f16vec4(v.y), part[t]);
             }
@@ -38,6 +90,8 @@ void main() {
         [[unroll]] for (uint t = 0; t < TOKENS; t++) {
             acc[t] += vec4(part[t]);
         }
+        columns = columns + 1;
+        barrier();
     }
     [[unroll]] for (uint t = 0; t < TOKENS; t++) {
         store(t0 + t, r, acc[t]);

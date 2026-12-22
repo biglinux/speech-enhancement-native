@@ -175,7 +175,7 @@ the memory for 0.4 dB more. Each Mamba's output projections are multiplied into
 the projection after them as they load. On the recordings of the CPU engine's
 49.4 dB, the output is at 49.6 dB mean, 45.1 dB minimum.
 
-A call is one submission of about 110 steps over 8 compute shaders, waited
+A call is one submission of about 110 steps over 7 compute shaders, waited
 for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
 weights are shared by the streams of a model.
 
@@ -187,21 +187,19 @@ Mesa's. On the GTX 1660 Ti, at 30 ms a call:
 
 | | |
 |---|---|
-| CPU per minute of audio | 3 to 10 s, against 139 to 143 s on the CPU |
-| GPU use | about 40%, 12 ms a call |
-| Board power | 48 to 65 W, by the clocks the driver picks, against 35 W idle |
+| CPU per minute of audio | 2 s, against 139 to 143 s on the CPU |
+| GPU use | about 25%, 7 ms a call |
+| Board power | 42 W, against 35 W idle |
 | Video memory | 114 MB of weights, and 264 MB a stream, 242 of them the attention's keys and values |
 
-Between 4 and 11 s into a load, this GPU often runs a few calls up to a hundred
-times slower. With driver 620.85 it follows a recompilation: on an idle machine
-a thread of the driver compiles for some 4 s, and the first calls after it take
-140 to 230 ms instead of 12. Neither a warm shader cache nor
-`VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT` prevents it. The faster the
-products' shader, the longer the break: `matmul_shared.comp`, unrolled or not,
-takes a call of 30 ms from 10.7 to 6.9 ms and the board from 45 to 38 W, and
-broke the voice up for 350 to 400 ms in 5 out of 5 loads that recompiled, where
-`matmul.comp` lost at most 77 ms. NVIDIA's GPUs therefore keep the latter, and
-the plugin computes 30 ms at a time with room for 50.
+A call's commands are recorded once for each number of frames and submitted
+again, which NVIDIA's driver needs. With commands recorded anew each call,
+driver 620.85 on an idle machine swapped in other shaders 5 to 13 s into the
+use, after which it recompiled them: three calls took 150 to 310 ms instead of
+7 and the voice broke up for 350 to 440 ms, in 6 loads out of 7. Neither a warm
+shader cache, a wait before the first call nor
+`VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT` prevented it. Recorded once, it
+happened in none of 15.
 
 On the 5700U's Radeon, 8 compute units that share the laptop's memory, 80 ms
 take 33 ms and 30 ms take 29: the attention reads its whole past, 230 MB, once a
@@ -220,8 +218,7 @@ decide the speed there:
 
 NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
 call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both
-ways, and GPUs but NVIDIA's run the products by `matmul_shared.comp`, unrolled
-over 16 columns.
+ways.
 
 There is no fallback to the CPU. Without such a GPU `load_vulkan` returns an
 error; if the GPU fails later, or does not answer within 2 s, the input passes
