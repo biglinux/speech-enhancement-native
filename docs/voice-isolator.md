@@ -175,15 +175,15 @@ the memory for 0.4 dB more. Each Mamba's output projections are multiplied into
 the projection after them as they load. On the recordings of the CPU engine's
 49.4 dB, the output is at 49.6 dB mean, 45.1 dB minimum.
 
-A call is one submission of about 110 steps over 7 compute shaders, waited
+A call is one submission of about 110 steps over 8 compute shaders, waited
 for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
 weights are shared by the streams of a model.
 
-It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, buffer device
-addresses and `VK_KHR_external_fence_fd`, and a CPU with F16C. It prefers a
-discrete GPU to an integrated one. It has run on a GTX 1660 Ti with NVIDIA's
-driver and on a Ryzen 7 5700U's Radeon with Mesa's, which is too slow for live
-audio: 12 s take it 23 s. On the GTX 1660 Ti, at 30 ms a call:
+It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, bytes in storage,
+subgroup arithmetic, buffer device addresses and `VK_KHR_external_fence_fd`,
+and a CPU with F16C. It prefers a discrete GPU to an integrated one. It has run
+on a GTX 1660 Ti with NVIDIA's driver and on a Ryzen 7 5700U's Radeon with
+Mesa's. On the GTX 1660 Ti, at 30 ms a call:
 
 | | |
 |---|---|
@@ -201,6 +201,26 @@ took 480 ms and the voice broke up for half a second, in every run in which it
 happened. The loop is therefore 2 columns by 4 rows, for a third more GPU time a
 call, and the plugin computes 30 ms at a time with room for 50: 10 runs out of
 10 without a gap, where 40 ms with room for 40 gave 7 out of 8 one of 34 ms.
+
+On the 5700U's Radeon, 8 compute units that share the laptop's memory, 80 ms
+take 33 ms and 30 ms take 29: the attention reads its whole past, 230 MB, once a
+call whatever the frames. Live, in the power-saving profile, that is 64% of the
+GPU, 15 W for the whole processor and 3.2 s of CPU per minute of audio, without
+a gap, and none with a compressor on every core either; four processes that do
+nothing but copy memory cost it 4 to 6 gaps of some 10 ms in 13 s. Three things
+decide the speed there:
+
+- Registers. A loop unrolled until it holds all 256 of them leaves one wave a
+  SIMD unit, waiting for memory: the attention took nine times as long.
+- Banks of the shared memory. Invocations that read 128 bytes apart meet in one
+  bank and queue: side by side, the products took a third less.
+- Addresses. Each computed 64-bit address costs as much as several
+  multiplications; constant offsets from a moving pointer are free.
+
+NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
+call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both
+ways, and GPUs but NVIDIA's run the products by `matmul_shared.comp`, unrolled
+over 16 columns.
 
 There is no fallback to the CPU. Without such a GPU `load_vulkan` returns an
 error; if the GPU fails later, or does not answer within 2 s, the input passes

@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// How long a submission may take before the device counts as lost.
 const TIMEOUT_MS: i32 = 2000;
 /// Shared memory the largest shader takes; Vulkan promises only 16 KiB.
-const SHARED_MEMORY: u32 = 20_480;
+const SHARED_MEMORY: u32 = 22_528;
+/// Invocations of the largest workgroup; Vulkan promises only 128.
+const INVOCATIONS: u32 = 256;
 
 fn failed(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("Vulkan: {what}: {e}")
@@ -87,6 +89,11 @@ impl Device {
             .map_or_else(|_| "GPU".into(), |name| name.to_string_lossy().into_owned())
     }
 
+    pub fn vendor(&self) -> u32 {
+        // SAFETY: `physical` is this instance's.
+        unsafe { self.instance.get_physical_device_properties(self.physical) }.vendor_id
+    }
+
     /// A GPU, discrete before integrated, and its compute queue family, one
     /// without graphics where there is one: work there leaves the desktop's
     /// queue be. A CPU posing as a device is far too slow.
@@ -107,6 +114,8 @@ impl Device {
                 };
                 let fits = p.api_version >= vk::API_VERSION_1_3
                     && p.limits.max_compute_shared_memory_size >= SHARED_MEMORY
+                    && p.limits.max_compute_work_group_invocations >= INVOCATIONS
+                    && p.limits.max_compute_work_group_size[0] >= INVOCATIONS
                     && Self::has_features(instance, d);
                 let family = Self::compute_family(instance, d)?;
                 fits.then_some((rank, d, family))
@@ -114,7 +123,7 @@ impl Device {
             .min_by_key(|&(rank, ..)| rank)
             .map(|(_, d, family)| (d, family))
             .ok_or_else(|| {
-                "no GPU with Vulkan 1.3, 16-bit floats, buffer addresses and exportable fences"
+                "no GPU with Vulkan 1.3, 16-bit floats, 8-bit storage, subgroup arithmetic, buffer addresses and exportable fences"
                     .into()
             })
     }
@@ -127,8 +136,11 @@ impl Device {
             .push_next(&mut v11)
             .push_next(&mut v12)
             .push_next(&mut v13);
-        // SAFETY: `d` is this instance's, and the chain outlives the call.
+        let mut subgroups = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroups);
+        // SAFETY: `d` is this instance's, and the chains outlive the calls.
         let extensions = unsafe {
+            instance.get_physical_device_properties2(d, &mut properties);
             instance.get_physical_device_features2(d, &mut all);
             instance.enumerate_device_extension_properties(d)
         };
@@ -137,7 +149,14 @@ impl Device {
                 .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::external_fence_fd::NAME))
         });
         fences
+            && subgroups
+                .subgroup_supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroups
+                .subgroup_supported_operations
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
             && v11.storage_buffer16_bit_access == vk::TRUE
+            && v12.storage_buffer8_bit_access == vk::TRUE
             && v12.shader_float16 == vk::TRUE
             && v12.buffer_device_address == vk::TRUE
             && v13.synchronization2 == vk::TRUE
@@ -165,6 +184,7 @@ impl Device {
         let mut v11 =
             vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .storage_buffer8_bit_access(true)
             .shader_float16(true)
             .buffer_device_address(true);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);

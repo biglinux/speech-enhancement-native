@@ -9,8 +9,8 @@ layout(local_size_x = 64) in;
 layout(push_constant) uniform Push {
     Position now;
     Half4 qkv;
-    Bytes4 keys; // [band][head][slot][16], as `values`
-    Bytes4 values;
+    Bytes4 keys; // [band][head][slot][16]
+    Byte values; // [band][head][slot / 16][64][16]: a component's slots together
     Scales scales;
     uint stride;
 };
@@ -46,8 +46,12 @@ void main() {
     uint to = slot * 16 + d;
     keys.v[to] = packSnorm4x8(key1 * inverse.x);
     keys.v[to + 8] = packSnorm4x8(key2 * inverse.x);
-    values.v[to] = packSnorm4x8(value1 * inverse.y);
-    values.v[to + 8] = packSnorm4x8(value2 * inverse.y);
+    ivec4 bytes1 = ivec4(round(value1 * inverse.y * 127)), bytes2 = ivec4(round(value2 * inverse.y * 127));
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        uint byte = (slot / 16 * 64 + d * 4 + e) * 16 + slot % 16;
+        values.v[byte] = int8_t(bytes1[e]);
+        values.v[byte + 32 * 16] = int8_t(bytes2[e]);
+    }
     if (d == 0) {
         scales.v[slot] = peak;
     }

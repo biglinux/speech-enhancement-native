@@ -22,10 +22,11 @@ use std::arch::x86_64::*;
 use std::sync::Arc;
 
 /// Positions the attention past holds, as `SLOTS` of the shaders.
-const SLOTS: usize = WINDOW + MAX_FRAMES;
+const SLOTS: usize = (WINDOW + MAX_FRAMES).next_multiple_of(64);
 /// Frames of the time convolution's inputs, as `TAIL` of the shaders.
 const TAIL: usize = 16;
-/// Tokens and rows one workgroup of a product takes, as `matmul.comp` has them.
+/// Tokens and rows one workgroup of a product takes, as `matmul.comp` and
+/// `matmul_shared.comp` have them.
 const PRODUCT_TOKENS: usize = 32;
 const PRODUCT_ROWS: usize = 64;
 /// Channels one workgroup of a convolution or a scan takes.
@@ -36,6 +37,9 @@ const FLOAT: usize = 4;
 const RAW: usize = 4 * MAX_BAND;
 /// Where the tokens start in the upload buffer, after the call's position.
 const TOKENS_AT: usize = 4096;
+
+/// The PCI vendor id of NVIDIA's GPUs.
+const NVIDIA: u32 = 0x10de;
 
 // The passes of `norm.comp`.
 const ADD: usize = 1;
@@ -56,8 +60,10 @@ macro_rules! shaders {
 shaders! {
     Across = "across",
     Attend = "attend",
+    AttendUnrolled = "attend_unrolled",
     Convolve = "convolve",
     Matmul = "matmul",
+    MatmulShared = "matmul_shared",
     Norm = "norm",
     Remember = "remember",
     Scan = "scan",
@@ -377,7 +383,7 @@ impl Loader<'_> {
 }
 
 /// Bytes of an attention block's past keys, `[band][head][SLOTS][HEAD_DIM]`,
-/// and of its values.
+/// and of its values, `[band][head][SLOTS / 16][HEAD_DIM][16]`.
 const PAST: usize = BANDS * HEADS * SLOTS * HEAD_DIM;
 
 /// A stream's state of one block: the attention's [`PAST`] keys, and as many
@@ -406,6 +412,10 @@ pub struct Backbone {
     weights: Buffer,
     blocks: Vec<Block>,
     heads: Vec<(Matrix, Matrix)>,
+    /// The passes of a product and of the attention over the past, as fast on
+    /// the GPU's make as they get.
+    product: Shader,
+    attend: Shader,
     /// Each band's decoder norm, `[band][2][WIDTH]`.
     head_norms: u64,
     /// The decoder's conditioning: scales, then shifts.
@@ -459,11 +469,18 @@ impl Backbone {
         commands.copy(&staging, 0, &weights, 0, packed.len());
         commands.barrier();
         commands.submit()?;
+        let (product, attend) = if device.vendor() == NVIDIA {
+            (Shader::Matmul, Shader::AttendUnrolled)
+        } else {
+            (Shader::MatmulShared, Shader::Attend)
+        };
         Ok(Self {
             device,
             weights,
             blocks,
             heads,
+            product,
+            attend,
             head_norms,
             film,
         })
@@ -729,7 +746,7 @@ impl Gpu {
         // SAFETY: as this function's.
         unsafe {
             self.commands
-                .dispatch(Shader::Matmul as usize, &push, groups)
+                .dispatch(self.backbone.product as usize, &push, groups)
         };
     }
 
@@ -847,8 +864,8 @@ impl Gpu {
                 c.dispatch(Shader::Remember as usize, &push, [tokens, 1, 1]);
                 c.barrier();
                 let push = Push::new(&past, &[qkv.1, frames]);
-                let groups = [BANDS, HEADS, frames.div_ceil(4)];
-                c.dispatch(Shader::Attend as usize, &push, groups);
+                let groups = [BANDS, HEADS, 1];
+                c.dispatch(self.backbone.attend as usize, &push, groups);
             } else {
                 let push = Push::new(&[self.part(p.wide), self.part(p.inner)], &[qkv.1]);
                 c.dispatch(Shader::Across as usize, &push, [frames, HEADS, 1]);

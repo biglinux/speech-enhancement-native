@@ -1,98 +1,171 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "common.glsl"
 
-// One band's head a workgroup, up to four frames' queries over the window;
-// each output loses its component along the frame's own value.
-layout(local_size_x = 64) in;
+// One band's head a workgroup: the queries of up to eight frames over the
+// window, in one reading of the past; each output loses its component along the
+// frame's own value. `LOADS` says whether the loops that load unroll: on an AMD
+// GPU that takes so many registers that a quarter of the invocations run at once
+// and some spill, for three times the time; an NVIDIA one takes nine times as
+// long without.
+const uint FRAMES = 8;
+const uint SLOTS_EACH = SLOTS / 256 + 1;
+layout(local_size_x = 256) in;
 
 layout(push_constant) uniform Push {
     Position now;
     Half4 qkv;
     Bytes16 keys;
-    Bytes4 values;
+    Bytes16 values; // as `remember.comp` stores them
     Scales scales;
-    Half4 o;
+    Half1 o;
     uint stride;
     uint frames;
 };
 
-shared float weight[4][SLOTS];
-shared vec4 part[64];
+shared f16vec4 queries[FRAMES][16];
+// Each slot's weights, a half float a frame; then the sums in the making.
+shared uvec4 room[SLOTS];
+// Two vectors of four frames a subgroup.
+shared vec4 levels[2][64];
+
+// The signed bytes of a word, in the order 0, 2, 1, 3: offset by 128, each is
+// the low bits of a half float from 1024 on, whose step is one.
+f16vec4 bytes4(uint v) {
+    v ^= 0x80808080;
+    uint even = v & 0x00ff00ff | 0x64006400, odd = v >> 8 & 0x00ff00ff | 0x64006400;
+    return f16vec4(unpackFloat2x16(even), unpackFloat2x16(odd)) - f16vec4(1152);
+}
+const uint ORDER[4] = uint[4](0, 2, 1, 3);
+
+float16_t own_value(uint f, uint b, uint component) {
+    return Half1(uvec2(qkv)).v[(f * BANDS + b) * stride * 4 + 2 * 512 + component];
+}
 
 void main() {
     uint i = gl_LocalInvocationID.x;
-    uint b = gl_WorkGroupID.x, h = gl_WorkGroupID.y, f0 = gl_WorkGroupID.z * 4;
-    uint n = min(frames - f0, 4);
+    uint b = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
     uint past = (b * 8 + h) * SLOTS;
-    uint query = (f0 * BANDS + b) * stride + h * 16;
-    uvec4 newest = (uvec4(now.slot + f0) + uvec4(0, 1, 2, 3)) % SLOTS;
-    uvec4 seen = min(uvec4(now.seen + f0) + uvec4(0, 1, 2, 3), uvec4(WINDOW));
-    seen = mix(uvec4(0), seen, lessThan(uvec4(0, 1, 2, 3), uvec4(n)));
-
-    f16vec4 q[4][16];
-    [[unroll]] for (uint f = 0; f < 4; f++) {
-        [[unroll]] for (uint d = 0; d < 16; d++) {
-            q[f][d] = f < n ? qkv.v[query + f * BANDS * stride + d] : f16vec4(0);
-        }
+    if (i < FRAMES * 16) {
+        uint f = i / 16, d = i % 16;
+        // A 128th, so that sums of products by bytes stay in a half float.
+        queries[f][d] = f < frames ? qkv.v[(f * BANDS + b) * stride + h * 16 + d].xzyw * float16_t(1.0 / 128) : f16vec4(0);
     }
-    vec4 peak = vec4(-1e30);
-    for (uint slot = i; slot < SLOTS; slot += 64) {
-        vec4 score = vec4(0);
-        [[unroll]] for (uint d = 0; d < 16; d += 4) {
-            uvec4 bytes = keys.v[(past + slot) * 4 + d / 4];
-            [[unroll]] for (uint e = 0; e < 4; e++) {
-                f16vec4 k = f16vec4(unpackSnorm4x8(bytes[e]));
-                score += vec4(f16vec4(dot(q[0][d + e], k), dot(q[1][d + e], k), dot(q[2][d + e], k), dot(q[3][d + e], k)));
+    barrier();
+
+    vec4 score[SLOTS_EACH][2];
+    vec4 peak[2] = vec4[2](vec4(-1e30), vec4(-1e30));
+    for (uint n = 0; n < SLOTS_EACH; n++) {
+        uint slot = i + n * 256;
+        if (slot >= SLOTS) {
+            break;
+        }
+        vec4 sum[2] = vec4[2](vec4(0), vec4(0));
+        [[LOADS]] for (uint d = 0; d < 16; d += 4) {
+            uvec4 words = keys.v[(past + slot) * 4 + d / 4];
+            f16vec4 k[4] = f16vec4[4](bytes4(words.x), bytes4(words.y), bytes4(words.z), bytes4(words.w));
+            [[unroll]] for (uint f = 0; f < FRAMES; f++) {
+                f16vec4 s = queries[f][d] * k[0];
+                [[unroll]] for (uint e = 1; e < 4; e++) {
+                    s = fma(queries[f][d + e], k[e], s);
+                }
+                sum[f / 4][f % 4] += float(s.x + s.y + s.z + s.w);
             }
         }
-        score *= scales.v[past + slot].x;
-        uvec4 age = (newest + SLOTS - slot) % SLOTS;
-        score = mix(vec4(-1e30), score * 0.125, lessThan(age, seen));
-        peak = max(peak, score);
-        [[unroll]] for (uint f = 0; f < 4; f++) {
-            weight[f][slot] = score[f];
+        // The bytes' 127, the queries' 128 and the square root of a head's 64.
+        float scale = scales.v[past + slot].x * (128.0 / 127 / 8);
+        [[unroll]] for (uint p = 0; p < 2; p++) {
+            uvec4 f = p * 4 + uvec4(0, 1, 2, 3);
+            uvec4 age = (now.slot + f + SLOTS - slot) % SLOTS;
+            uvec4 seen = min(now.seen + f, uvec4(WINDOW));
+            score[n][p] = mix(vec4(-1e30), sum[p] * scale, lessThan(age, seen));
+            peak[p] = max(peak[p], score[n][p]);
         }
     }
-    part[i] = peak;
-    barrier();
-    for (uint k = 0; k < 64; k++) {
-        peak = max(peak, part[k]);
-    }
-    barrier();
-    vec4 total = vec4(0);
-    for (uint slot = i; slot < SLOTS; slot += 64) {
-        float scale = scales.v[past + slot].y;
-        [[unroll]] for (uint f = 0; f < 4; f++) {
-            float w = exp(max(weight[f][slot] - peak[f], -100.0));
-            w = w < 1e-30 ? 0.0 : w;
-            weight[f][slot] = w * scale;
-            total[f] += w;
+    [[unroll]] for (uint p = 0; p < 2; p++) {
+        vec4 most = subgroupMax(peak[p]);
+        if (subgroupElect()) {
+            levels[p][gl_SubgroupID] = most;
         }
     }
-    part[i] = total;
     barrier();
-    total = vec4(0);
-    for (uint k = 0; k < 64; k++) {
-        total += part[k];
+    for (uint k = 0; k < gl_NumSubgroups; k++) {
+        peak[0] = max(peak[0], levels[0][k]);
+        peak[1] = max(peak[1], levels[1][k]);
     }
+    barrier();
+    vec4 total[2] = vec4[2](vec4(0), vec4(0));
+    for (uint n = 0; n < SLOTS_EACH; n++) {
+        uint slot = i + n * 256;
+        if (slot >= SLOTS) {
+            break;
+        }
+        float scale = scales.v[past + slot].y / 127;
+        [[unroll]] for (uint p = 0; p < 2; p++) {
+            vec4 weight = exp(max(score[n][p] - peak[p], vec4(-100)));
+            total[p] += weight;
+            weight *= scale;
+            room[slot][p * 2] = packHalf2x16(weight.xy);
+            room[slot][p * 2 + 1] = packHalf2x16(weight.zw);
+        }
+    }
+    [[unroll]] for (uint p = 0; p < 2; p++) {
+        vec4 all = subgroupAdd(total[p]);
+        if (subgroupElect()) {
+            levels[p][gl_SubgroupID] = all;
+        }
+    }
+    barrier();
+    total = vec4[2](vec4(0), vec4(0));
+    for (uint k = 0; k < gl_NumSubgroups; k++) {
+        total[0] += levels[0][k];
+        total[1] += levels[1][k];
+    }
+
+    // A component of the values an invocation, over a quarter of the slots.
+    uint component = i % 64, quarter = i / 64;
+    vec4 sum[2] = vec4[2](vec4(0), vec4(0));
+    for (uint slot = quarter * SLOTS / 4; slot < (quarter + 1) * SLOTS / 4; slot += 16) {
+        uvec4 words = values.v[(past + slot) * 4 + component];
+        f16vec2 part[4] = f16vec2[4](f16vec2(0), f16vec2(0), f16vec2(0), f16vec2(0));
+        [[LOADS]] for (uint e = 0; e < 4; e++) {
+            f16vec4 v = bytes4(words[e]);
+            [[unroll]] for (uint k = 0; k < 4; k++) {
+                uvec4 weight = room[slot + e * 4 + ORDER[k]];
+                [[unroll]] for (uint p = 0; p < 4; p++) {
+                    part[p] = fma(unpackFloat2x16(weight[p]), f16vec2(v[k]), part[p]);
+                }
+            }
+        }
+        sum[0] += vec4(part[0], part[1]);
+        sum[1] += vec4(part[2], part[3]);
+    }
+    barrier();
+    room[i * 2] = floatBitsToUint(sum[0]);
+    room[i * 2 + 1] = floatBitsToUint(sum[1]);
     barrier();
 
-    uint f = i / 16, d = i % 16;
-    vec4 sum = vec4(0);
-    if (f < n) {
-        for (uint slot = 0; slot < SLOTS; slot++) {
-            sum += weight[f][slot] * unpackSnorm4x8(values.v[(past + slot) * 16 + d]);
-        }
-        sum /= total[f];
+    // From here on, two frames an invocation: `f` and the next.
+    uint f = quarter * 2;
+    vec4 joined = vec4(0);
+    for (uint k = 0; k < 4; k++) {
+        joined += uintBitsToFloat(room[(k * 64 + component) * 2 + f / 4]);
     }
-    vec4 own = f < n ? vec4(qkv.v[query + f * BANDS * stride + 256 + d]) : vec4(0);
-    part[i] = vec4(dot(sum, own), dot(own, own), 0, 0);
+    joined /= total[f / 4];
+    vec2 mean = f % 4 == 0 ? joined.xy : joined.zw;
+    uint at = h * 64 + component;
+    vec2 own = vec2(f < frames ? own_value(f, b, at) : float16_t(0), f + 1 < frames ? own_value(f + 1, b, at) : float16_t(0));
     barrier();
-    vec2 along = vec2(0);
-    for (uint k = f * 16; k < f * 16 + 16; k++) {
-        along += part[k].xy;
+    room[i] = floatBitsToUint(vec4(mean * own, own * own));
+    barrier();
+    vec4 along = vec4(0);
+    for (uint k = quarter * 64; k < quarter * 64 + 64; k++) {
+        along += uintBitsToFloat(room[k]);
     }
-    if (f < n) {
-        o.v[((f0 + f) * BANDS + b) * 128 + h * 16 + d] = f16vec4(sum - along.x / max(along.y, 1e-6) * own);
+    mean -= along.xy / max(along.zw, vec2(1e-6)) * own;
+    [[unroll]] for (uint k = 0; k < 2; k++) {
+        if (f + k < frames) {
+            o.v[((f + k) * BANDS + b) * 512 + at] = float16_t(mean[k]);
+        }
     }
 }
