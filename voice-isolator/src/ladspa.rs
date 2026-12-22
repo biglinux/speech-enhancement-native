@@ -26,11 +26,12 @@ const HINT_DEFAULT_MIDDLE: c_int = 0xC0;
 const HINT_DEFAULT_MAXIMUM: c_int = 0x140;
 // Port indices are public contract: hosts address controls by index, so new
 // ports are only appended.
-const PORT_COUNT: usize = 6;
+const PORT_COUNT: usize = 7;
 const ATTENUATION_PORT: usize = 2;
 const LATENCY_PORT: usize = 3;
 const FAULT_PORT: usize = 4;
 const LOOKAHEAD_PORT: usize = 5;
+const PAUSE_PORT: usize = 6;
 /// Frames one network call computes at most: a deferred worker's longest run.
 const FRAMES_PER_CALL: usize = 8;
 /// Host samples taken into the stream at once.
@@ -83,6 +84,7 @@ static PORTS: [c_int; PORT_COUNT] = [
     PORT_OUTPUT | PORT_CONTROL,
     PORT_OUTPUT | PORT_CONTROL,
     PORT_INPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
 ];
 
 static NAMES: Names = Names([
@@ -92,6 +94,7 @@ static NAMES: Names = Names([
     c"latency".as_ptr(),
     c"Processing fault".as_ptr(),
     c"Look-ahead (0 none, 1 20 ms, 2 40 ms)".as_ptr(),
+    c"Pause in silence".as_ptr(),
 ]);
 
 static HINTS: [Hint; PORT_COUNT] = [
@@ -126,6 +129,11 @@ static HINTS: [Hint; PORT_COUNT] = [
         descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_INTEGER | HINT_DEFAULT_MIDDLE,
         lower: 0.0,
         upper: 2.0,
+    },
+    Hint {
+        descriptor: HINT_TOGGLED,
+        lower: 0.0,
+        upper: 1.0,
     },
 ];
 
@@ -246,6 +254,8 @@ impl Instance {
         // Read every run and applied without a ramp, as DPDFNet's.
         self.stream
             .set_attenuation_db(self.control(ATTENUATION_PORT).unwrap_or(100.0));
+        self.stream
+            .set_pauses(self.control(PAUSE_PORT).is_some_and(|v| v > 0.0));
         let latency = self.stream.latency();
         for start in (0..n).step_by(SLICE) {
             let len = SLICE.min(n - start);
@@ -379,7 +389,7 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
     let Some(i) = (unsafe { instance(h) }) else {
         return;
     };
-    let [input, output, _, latency, fault, _] = i.plugin().ports;
+    let [input, output, _, latency, fault, ..] = i.plugin().ports;
     if input.is_null() || output.is_null() {
         return;
     }
@@ -624,12 +634,14 @@ mod tests {
         }
         let h = synthetic_instance();
         let mut input = noisy_speech();
+        let mut pause = 1.0f32;
         // SAFETY: `h` is live until cleanup.
         unsafe {
             activate(h);
             run_blocks(h, &mut input[..9600], 480, 1.0, 100.0);
             let calls = crate::heap_calls::heap_calls(|| {
                 run_blocks(h, &mut input[9600..96_000], 4096, 1.0, 100.0);
+                connect(h, PAUSE_PORT as c_ulong, &raw mut pause);
                 run_blocks(h, &mut input[96_000..105_600], 1, 1.0, 100.0);
                 run_blocks(h, &mut input[105_600..], 7, 1.0, 100.0);
             });

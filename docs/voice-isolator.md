@@ -234,10 +234,6 @@ nothing. On a minute of speech in four mixes of noise the output came within 0.1
 dB of that of 12 s against the clean speech, and at worst 1.5 dB below it for a
 second.
 
-Stopping in silence, by a voice detector with 40 ms of the delay as warning,
-muted up to 70 ms of a start, 17 dB or more below the speech, and once let a
-burst of noise through as it resumed.
-
 An integrated GPU has some memory of its own, 512 MB on both laptops, which the
 desktop shares; what does not fit goes to the rest of the memory. There the
 5700U reads 20 GB/s instead of 36, more than one channel carries: its modules
@@ -295,6 +291,24 @@ ones.
 | 3 `latency` | control out | 2047 + 480 × look-ahead frames: 3007 samples (62.6 ms) at 20 ms |
 | 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate` |
 | 5 `Look-ahead (0 none, 1 20 ms, 2 40 ms)` | control in | 1 by default. A change starts the stream again at the new latency |
+| 6 `Pause in silence` | control in | 0 by default. On, the network [rests while nobody speaks](#pause-in-silence); read every run |
+
+### Pause in silence
+
+With the port on, Silero VAD, as the [voice gate](deepfilternet3.md#voice-gate)
+hears with it at sensitivity 1, listens to the input, and the network stops 1 s
+after the detector last heard speech until it hears it again. Its state waits as
+it is. The frames in between take a mask that removes them whole, so the output
+fades through the synthesis windows and holds what the attenuation limit keeps
+of the input. The latency stays. The network always runs for the first 3 s, to
+learn the background.
+
+In steady noise with nobody speaking it rests all the time after those 3 s; in
+recordings that are mostly speech, 4 to 24% of it. The detector hears a word only
+once it began: a breath 30 dB below the voice before a sentence was lost, 250 ms
+of it, and once the first 60 ms of a word were up to 15 dB softer. At
+sensitivity 2 the start of a word 23 dB below the voice went too.
+`voice-isolator-enhance --pause` does the same to a recording.
 
 The model is `$VOICE_ISOLATOR_NATIVE_MODEL`, else
 `/usr/share/voice-isolator-native/model.safetensors`; `instantiate` fails

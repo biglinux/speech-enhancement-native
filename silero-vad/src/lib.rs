@@ -579,6 +579,12 @@ impl VoiceGate {
         });
     }
 
+    /// Whether the newest decision hears speech.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.hysteresis.is_open
+    }
+
     /// The decisions `open_over(t0, t1)` combines: the chunk holding `t0` through
     /// the first one that ends 32 ms past `t1`.
     fn chunks(t0: i64, t1: i64) -> (i64, i64) {

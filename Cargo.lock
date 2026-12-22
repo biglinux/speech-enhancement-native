@@ -396,6 +396,7 @@ dependencies = [
  "plugin-guard",
  "realfft",
  "serde_json",
+ "silero-vad",
 ]
 
 [[package]]
