@@ -94,6 +94,11 @@ Left out for what they cost against what they save:
 - Each band Mamba's output projections multiplied into the projection after
   them, 2% of the multiply-adds, exact but for the quantization: 1% of the
   cycles, for a second model file format.
+- One level of Strassen, seven block products for eight, its sums in f32
+  before each is quantized: on 46 tokens, a thread's share of a live call, the
+  seven products alone take 3% less time than the eight, the additions make
+  the whole a third slower, and each product loses 5 dB. `vpdpbusd` adds as it
+  multiplies, so trading multiplications for additions gains nothing.
 
 ## Engine
 
