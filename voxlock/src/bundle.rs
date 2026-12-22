@@ -1,6 +1,7 @@
 //! The engine's model file: the release checkpoint less what the engine does not
 //! read, with every matrix of the separator and of the speaker encoder's
-//! embedding head stored as the int8 rows the engine quantizes it to. The engine
+//! embedding head stored as the int8 rows the engine quantizes it to, rotated
+//! first where its layer takes a rotated input. The engine
 //! loads either file to the same bits.
 
 use ops::safetensors::Stored;
@@ -17,6 +18,8 @@ pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
     ops::safetensors::write_bundle(checkpoint, out, |name, dtype, shape| {
         if unread(name) {
             Stored::Dropped
+        } else if dtype == "F32" && shape.len() >= 2 && crate::separator::rotated(name) {
+            Stored::RotatedInt8
         } else if (name.starts_with("sep_model.") || HEAD.contains(&name))
             && dtype == "F32"
             && shape.len() >= 2
@@ -57,7 +60,10 @@ mod tests {
         data.extend(f32s(&[1.0, 2.0]));
         data.extend(f32s(&[3.0]));
         data.extend(f32s(&[4.0, -8.0]));
+        let proj = [0.5f32, -1.0, 0.25, 2.0, 0.0, -0.75, 1.5, 3.0];
+        data.extend(f32s(&proj));
         let header = r#"{"sep_model.a.weight":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},
+            "sep_model.b.band_rnn.proj.weight":{"dtype":"F32","shape":[1,8],"data_offsets":[44,76]},
             "spk_ft.context.encoder.spk_model.bn.num_batches_tracked":{"dtype":"F32","shape":[2],"data_offsets":[24,32]},
             "spk_ft.b":{"dtype":"F32","shape":[1],"data_offsets":[32,36]},
             "spk_ft.context.encoder.spk_model.linear.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[36,44]}}"#;
@@ -78,6 +84,8 @@ mod tests {
             [
                 "sep_model.a.weight.q",
                 "sep_model.a.weight.scale",
+                "sep_model.b.band_rnn.proj.weight.qr",
+                "sep_model.b.band_rnn.proj.weight.scale",
                 "spk_ft.b",
                 "spk_ft.context.encoder.spk_model.linear.weight.q",
                 "spk_ft.context.encoder.spk_model.linear.weight.scale",
@@ -86,6 +94,14 @@ mod tests {
         let (got, want) = (
             t.int8("sep_model.a.weight", &[2, 3]).unwrap(),
             Int8::quantize(&w, 2, 3),
+        );
+        assert_eq!((got.q, got.scale), (want.q, want.scale));
+        let mut turned = proj;
+        ops::rotation::rotate(&mut turned);
+        let (got, want) = (
+            t.int8_rotated("sep_model.b.band_rnn.proj.weight", &[1, 8])
+                .unwrap(),
+            Int8::quantize(&turned, 1, 8),
         );
         assert_eq!((got.q, got.scale), (want.q, want.scale));
         assert_eq!(t.get("spk_ft.b", &[1]).unwrap(), [3.0]);

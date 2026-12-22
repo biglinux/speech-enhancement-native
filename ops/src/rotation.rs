@@ -71,14 +71,14 @@ pub fn rotate_rows(w: &mut [f32], cols: usize) {
 
 /// `x` rotated as [`rotate`] does, through `turned`, then quantized into
 /// `out[..x.len()]` as asymmetric uint8, `q = clamp(round(t / scale) + zero, 0,
-/// 255)` over the rotated values `t` before their `1/√n`, rounding half to even;
+/// peak)` over the rotated values `t` before their `1/√n`, rounding half to even;
 /// returns `(scale / √n, zero)`, the scale of the rotated `x`. A range that is
 /// not finite gives a NaN scale, so the product it scales is NaN too.
 ///
 /// # Panics
 /// If `x.len()` is not a length [`rotate`] takes, or `turned` or `out` is
 /// shorter.
-pub fn quantize_rotated(x: &[f32], turned: &mut [f32], out: &mut [u8]) -> (f32, f32) {
+pub fn quantize_rotated(x: &[f32], turned: &mut [f32], out: &mut [u8], peak: u8) -> (f32, f32) {
     let n = x.len();
     check(n);
     assert!(
@@ -106,24 +106,28 @@ pub fn quantize_rotated(x: &[f32], turned: &mut [f32], out: &mut [u8]) -> (f32, 
         out.fill(0);
         return (f32::NAN, 0.0);
     }
-    let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
+    let scale = if hi > lo {
+        (hi - lo) / f32::from(peak)
+    } else {
+        1.0
+    };
     let zero = (-lo / scale).round();
     let inv = 1.0 / scale;
     #[cfg(target_arch = "x86_64")]
     if crate::simd_levels().avx2 {
         // SAFETY: `simd_levels` found AVX2; `out` holds `n` values, a multiple
         // of 8.
-        unsafe { quantize_avx2(t, out, inv, zero) };
+        unsafe { quantize_avx2(t, out, inv, zero, peak) };
         return (scale / (n as f32).sqrt(), zero);
     }
-    quantize_scalar(t, out, inv, zero);
+    quantize_scalar(t, out, inv, zero, peak);
     (scale / (n as f32).sqrt(), zero)
 }
 
 /// [`quantize_rotated`]'s quantizer without SIMD.
-fn quantize_scalar(t: &[f32], out: &mut [u8], inv: f32, zero: f32) {
+fn quantize_scalar(t: &[f32], out: &mut [u8], inv: f32, zero: f32, peak: u8) {
     for (o, &v) in out.iter_mut().zip(t) {
-        *o = ((v * inv).round_ties_even() + zero).clamp(0.0, 255.0) as u8;
+        *o = ((v * inv).round_ties_even() + zero).clamp(0.0, f32::from(peak)) as u8;
     }
 }
 
@@ -262,16 +266,17 @@ unsafe fn turn_avx2(src: *const f32, dst: *mut f32, n: usize) -> (f32, f32) {
 
 /// [`quantize_rotated`]'s quantizer: `cvtps` rounds half to even as the
 /// scalar path does, and the signed then unsigned packs saturate to `0..=255`
-/// as its clamp does.
+/// before the minimum with `peak`, as its clamp does.
 ///
 /// # Safety
 /// The CPU must support AVX2; `t` and `out` must have one length, a multiple
 /// of 8.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn quantize_avx2(t: &[f32], out: &mut [u8], inv: f32, zero: f32) {
+unsafe fn quantize_avx2(t: &[f32], out: &mut [u8], inv: f32, zero: f32, peak: u8) {
     let n = t.len();
     let (inv, zero) = (_mm256_set1_ps(inv), _mm256_set1_epi32(zero as i32));
+    let peak = _mm256_set1_epi8(peak as i8);
     // SAFETY: every read and write is below `n`, the length of both.
     unsafe {
         let q = |i: usize| {
@@ -288,13 +293,13 @@ unsafe fn quantize_avx2(t: &[f32], out: &mut [u8], inv: f32, zero: f32) {
             let low = _mm256_packs_epi32(q(i), q(i + 8));
             let high = _mm256_packs_epi32(q(i + 16), q(i + 24));
             let bytes = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(low, high), order);
-            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), bytes);
+            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), _mm256_min_epu8(bytes, peak));
             i += 32;
         }
         while i < n {
             let v = q(i);
             let w = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-            let b = _mm_packus_epi16(w, w);
+            let b = _mm_min_epu8(_mm_packus_epi16(w, w), _mm256_castsi256_si128(peak));
             std::ptr::write_unaligned(out.as_mut_ptr().add(i).cast::<i64>(), _mm_cvtsi128_si64(b));
             i += 8;
         }
@@ -379,16 +384,18 @@ mod tests {
                 .map(|v| v * 4.0 + offset)
                 .collect();
             let (mut turned, mut fast) = (vec![0.0; n], vec![0u8; n]);
-            let got = quantize_rotated(&x, &mut turned, &mut fast);
-            let mut t = x;
+            let mut t = x.clone();
             turn_scalar(&mut t);
             let (lo, hi) = crate::quad::range(&t);
-            let scale = (hi - lo) / 255.0;
-            let zero = (-lo / scale).round();
-            let mut slow = vec![0u8; n];
-            quantize_scalar(&t, &mut slow, 1.0 / scale, zero);
-            assert_eq!(fast, slow, "{n}");
-            assert_eq!(got, (scale / (n as f32).sqrt(), zero), "{n}");
+            for peak in [255, 127] {
+                let got = quantize_rotated(&x, &mut turned, &mut fast, peak);
+                let scale = (hi - lo) / f32::from(peak);
+                let zero = (-lo / scale).round();
+                let mut slow = vec![0u8; n];
+                quantize_scalar(&t, &mut slow, 1.0 / scale, zero, peak);
+                assert_eq!(fast, slow, "{n} values up to {peak}");
+                assert_eq!(got, (scale / (n as f32).sqrt(), zero), "{n}");
+            }
         }
     }
 
@@ -398,7 +405,7 @@ mod tests {
         let mut x = vec![1.0; 64];
         x[5] = f32::NAN;
         let (mut turned, mut out) = (vec![0.0; 64], vec![0u8; 64]);
-        assert!(quantize_rotated(&x, &mut turned, &mut out).0.is_nan());
+        assert!(quantize_rotated(&x, &mut turned, &mut out, 255).0.is_nan());
     }
 
     /// The AVX2 path gives the scalar path's bits.

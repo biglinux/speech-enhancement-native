@@ -1,7 +1,9 @@
-//! Exact W8A8 products for AVX-VNNI: int8 weights with one scale per row against
-//! asymmetric uint8 activations with one scale and zero point per vector.
+//! Exact W8A8 products: int8 weights with one scale per row against asymmetric
+//! uint8 activations with one scale and zero point per vector. AVX-VNNI's
 //! `vpdpbusd` multiplies 4 uint8 × int8 pairs per 32-bit lane, so the matrices
-//! are quad-packed, `[rows/8, cols/4, lane, quad member]`.
+//! are quad-packed, `[rows/8, cols/4, lane, quad member]`. AVX2's `vpmaddubsw`
+//! adds such products in pairs in 16 bits, which hold them only for activations
+//! of 7 bits.
 //!
 //! The scalar quantizer and product define the results; the SIMD paths give
 //! their bits.
@@ -36,34 +38,48 @@ pub fn pack_quads(w: &[i8], rows: usize, cols: usize) -> Vec<i8> {
     out
 }
 
+/// The greatest activation `vpmaddubsw` takes exactly: 2 · 127 · 128 < 2¹⁵.
+const PEAK_7_BIT: u8 = 127;
+
+/// The greatest uint8 activation this CPU multiplies fast by [`matmul_w8a8`]: 8
+/// bits with AVX-VNNI, else 7.
+pub fn fast_peak() -> u8 {
+    if crate::simd_levels().avx_vnni {
+        u8::MAX
+    } else {
+        PEAK_7_BIT
+    }
+}
+
 /// Quantizes `x` into `out[..x.len()]` and returns `(scale, zero)`:
-/// `q = clamp(round(x / scale) + zero, 0, 255)` with `scale = (max - min) / 255`
+/// `q = clamp(round(x / scale) + zero, 0, peak)` with `scale = (max - min) / peak`
 /// and `zero = round(-min / scale)`, rounding half away from zero.
 ///
 /// # Panics
 /// If `out` is shorter than `x`.
-pub fn quantize_u8(x: &[f32], out: &mut [u8]) -> (f32, f32) {
+pub fn quantize_u8(x: &[f32], out: &mut [u8], peak: u8) -> (f32, f32) {
     assert!(out.len() >= x.len(), "quantize_u8: output too short");
+    let peak = f32::from(peak);
     #[cfg(target_arch = "x86_64")]
     if crate::simd_levels().avx2 {
         #[cfg(test)]
         SIMD_CALLS.set(SIMD_CALLS.get() + 1);
         // SAFETY: `simd_levels` found AVX2.
         let (lo, hi) = unsafe { range_avx2(x) };
-        let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
+        let scale = if hi > lo { (hi - lo) / peak } else { 1.0 };
         let zero = (-lo / scale).round();
         if lo.is_finite() && hi.is_finite() && scale.is_normal() {
             // SAFETY: `simd_levels` found AVX2, and `out` holds `x.len()` values.
-            unsafe { quantize_avx2(x, out, scale, zero) };
+            unsafe { quantize_avx2(x, out, scale, zero, peak) };
             return (scale, zero);
         }
     }
     let lo = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
     let hi = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-    let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
+    let scale = if hi > lo { (hi - lo) / peak } else { 1.0 };
     let zero = (-lo / scale).round();
     for (o, &v) in out.iter_mut().zip(x) {
-        *o = ((v / scale).round() + zero).clamp(0.0, 255.0) as u8;
+        *o = ((v / scale).round() + zero).clamp(0.0, peak) as u8;
     }
     (scale, zero)
 }
@@ -113,14 +129,14 @@ fn range_avx2(x: &[f32]) -> (f32, f32) {
 /// The CPU must support AVX2, and `out` must be at least as long as `x`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn quantize_avx2(x: &[f32], out: &mut [u8], scale: f32, zero: f32) {
+unsafe fn quantize_avx2(x: &[f32], out: &mut [u8], scale: f32, zero: f32, peak: f32) {
     let s = _mm256_set1_ps(scale);
     let z = _mm256_set1_ps(zero);
     let half = _mm256_set1_ps(0.5);
     let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
     let sign = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
     let one = _mm256_set1_ps(1.0);
-    let (lo, hi) = (_mm256_setzero_ps(), _mm256_set1_ps(255.0));
+    let (lo, hi) = (_mm256_setzero_ps(), _mm256_set1_ps(peak));
     let mut i = 0;
     while i + 8 <= x.len() {
         // SAFETY: `i + 8 <= x.len() <= out.len()`.
@@ -143,14 +159,15 @@ unsafe fn quantize_avx2(x: &[f32], out: &mut [u8], scale: f32, zero: f32) {
         i += 8;
     }
     for (o, &v) in out[i..x.len()].iter_mut().zip(&x[i..]) {
-        *o = ((v / scale).round() + zero).clamp(0.0, 255.0) as u8;
+        *o = ((v / scale).round() + zero).clamp(0.0, peak) as u8;
     }
 }
 
 /// `y[n·ys + r] = ((Σj w[r,j] · q[n·qs + j]) − zero[n] · sums[r]) · s[r] · sx[n]`
 /// over a quad-packed `rows × cols` matrix whose row sums are `sums`: `rows` a
 /// multiple of 8, `cols` of 4 and at most 4096, so the integer sums are exact. The
-/// zero-point term is taken in f64, exact, and the difference rounded once.
+/// zero-point term is taken in f64, exact, and the difference rounded once. No
+/// value of `q` is above `peak`; without AVX-VNNI, a `peak` above 127 is slow.
 ///
 /// # Panics
 /// If the dimensions break the bounds above or a slice is shorter than they need.
@@ -166,6 +183,7 @@ pub fn matmul_w8a8(
     zero: &[f32],
     rows: usize,
     cols: usize,
+    peak: u8,
 ) {
     let n = sx.len();
     assert!(
@@ -184,6 +202,14 @@ pub fn matmul_w8a8(
         // SAFETY: `simd_levels` found AVX2 and AVX-VNNI; the asserts above give the
         // shapes.
         unsafe { vnni_many(y, ys, w, sums, s, q, qs, sx, zero, rows, cols) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_levels().avx2 && peak <= PEAK_7_BIT {
+        #[cfg(test)]
+        SIMD_CALLS.set(SIMD_CALLS.get() + 1);
+        // SAFETY: `simd_levels` found AVX2; the asserts above give the shapes.
+        unsafe { avx2_many(y, ys, w, sums, s, q, qs, sx, zero, rows, cols) };
         return;
     }
     for v in 0..n {
@@ -235,35 +261,19 @@ type TileArgs<'a> = (
     usize,
 );
 
-/// Rows `r0..r0 + 8·RB` of vectors `v0..v0 + NV`.
+/// Scales the sums of a tile into `y`, as [`finish`] does for one.
 ///
 /// # Safety
-/// The CPU must support AVX2 and AVX-VNNI. The tile's rows and vectors must lie
-/// inside the shapes [`matmul_w8a8`] asserts.
+/// The CPU must support AVX2. The tile's rows and vectors must lie inside the
+/// shapes [`matmul_w8a8`] asserts.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn vnni_tile<const RB: usize, const NV: usize>(a: TileArgs) {
-    let (y, ys, w, sums, s, q, qs, sx, zero, r0, v0, cols) = a;
-    // SAFETY: the tile reads `8·RB` packed rows from `w[r0*cols..]`, quads below
-    // `cols` of vectors `v0..v0 + NV` of `q`, and writes those rows of the same
-    // vectors of `y`, inside the lengths `matmul_w8a8` asserts.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn finish_tile<const RB: usize, const NV: usize>(acc: &[[__m256i; NV]; RB], a: TileArgs) {
+    let (y, ys, _, sums, s, _, _, sx, zero, r0, v0, _) = a;
+    // SAFETY: rows `r0..r0 + 8·RB` of `sums` and `s`, and of vectors
+    // `v0..v0 + NV` of `y`, are inside the lengths `matmul_w8a8` asserts.
     unsafe {
-        let mut acc = [[_mm256_setzero_si256(); NV]; RB];
-        let wp = w.as_ptr().add(r0 * cols);
-        let qp = q.as_ptr().add(v0 * qs);
-        for j in (0..cols).step_by(4) {
-            let mut wv = [_mm256_setzero_si256(); RB];
-            for b in 0..RB {
-                wv[b] = _mm256_loadu_si256(wp.add(b * 8 * cols + j * 8).cast());
-            }
-            for v in 0..NV {
-                let x =
-                    _mm256_set1_epi32(std::ptr::read_unaligned(qp.add(v * qs + j).cast::<i32>()));
-                for b in 0..RB {
-                    acc[b][v] = dpbusd!(acc[b][v], x, wv[b]);
-                }
-            }
-        }
         for v in 0..NV {
             let z = _mm256_set1_pd(f64::from(zero[v0 + v]));
             let xs = _mm256_set1_ps(sx[v0 + v]);
@@ -292,6 +302,75 @@ unsafe fn vnni_tile<const RB: usize, const NV: usize>(a: TileArgs) {
                 );
             }
         }
+    }
+}
+
+/// Rows `r0..r0 + 8·RB` of vectors `v0..v0 + NV`.
+///
+/// # Safety
+/// The CPU must support AVX2 and AVX-VNNI. The tile's rows and vectors must lie
+/// inside the shapes [`matmul_w8a8`] asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vnni_tile<const RB: usize, const NV: usize>(a: TileArgs) {
+    let (_, _, w, _, _, q, qs, _, _, r0, v0, cols) = a;
+    // SAFETY: the tile reads `8·RB` packed rows from `w[r0*cols..]`, quads below
+    // `cols` of vectors `v0..v0 + NV` of `q`, inside the lengths `matmul_w8a8`
+    // asserts, as are the rows `finish_tile` writes.
+    unsafe {
+        let mut acc = [[_mm256_setzero_si256(); NV]; RB];
+        let wp = w.as_ptr().add(r0 * cols);
+        let qp = q.as_ptr().add(v0 * qs);
+        for j in (0..cols).step_by(4) {
+            let mut wv = [_mm256_setzero_si256(); RB];
+            for b in 0..RB {
+                wv[b] = _mm256_loadu_si256(wp.add(b * 8 * cols + j * 8).cast());
+            }
+            for v in 0..NV {
+                let x =
+                    _mm256_set1_epi32(std::ptr::read_unaligned(qp.add(v * qs + j).cast::<i32>()));
+                for b in 0..RB {
+                    acc[b][v] = dpbusd!(acc[b][v], x, wv[b]);
+                }
+            }
+        }
+        finish_tile(&acc, a);
+    }
+}
+
+/// As [`vnni_tile`], each sum of 4 products taken in two steps, exact for
+/// activations up to [`PEAK_7_BIT`].
+///
+/// # Safety
+/// The CPU must support AVX2. The tile's rows and vectors must lie inside the
+/// shapes [`matmul_w8a8`] asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_tile<const RB: usize, const NV: usize>(a: TileArgs) {
+    let (_, _, w, _, _, q, qs, _, _, r0, v0, cols) = a;
+    // SAFETY: the tile reads `8·RB` packed rows from `w[r0*cols..]`, quads below
+    // `cols` of vectors `v0..v0 + NV` of `q`, inside the lengths `matmul_w8a8`
+    // asserts, as are the rows `finish_tile` writes.
+    unsafe {
+        let mut acc = [[_mm256_setzero_si256(); NV]; RB];
+        let wp = w.as_ptr().add(r0 * cols);
+        let qp = q.as_ptr().add(v0 * qs);
+        for j in (0..cols).step_by(4) {
+            let mut wv = [_mm256_setzero_si256(); RB];
+            for b in 0..RB {
+                wv[b] = _mm256_loadu_si256(wp.add(b * 8 * cols + j * 8).cast());
+            }
+            for v in 0..NV {
+                let x =
+                    _mm256_set1_epi32(std::ptr::read_unaligned(qp.add(v * qs + j).cast::<i32>()));
+                for b in 0..RB {
+                    let pairs = _mm256_maddubs_epi16(x, wv[b]);
+                    let quads = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+                    acc[b][v] = _mm256_add_epi32(acc[b][v], quads);
+                }
+            }
+        }
+        finish_tile(&acc, a);
     }
 }
 
@@ -345,6 +424,52 @@ unsafe fn vnni_many(
     }
 }
 
+/// Walks [`matmul_w8a8`] in tiles of 16 rows by 4 vectors.
+///
+/// # Safety
+/// The CPU must support AVX2; the shapes must pass [`matmul_w8a8`]'s asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_many(
+    y: &mut [f32],
+    ys: usize,
+    w: &[i8],
+    sums: &[i32],
+    s: &[f32],
+    q: &[u8],
+    qs: usize,
+    sx: &[f32],
+    zero: &[f32],
+    rows: usize,
+    cols: usize,
+) {
+    let n = sx.len();
+    let mut r0 = 0;
+    while r0 < rows {
+        let rb = if rows - r0 >= 16 { 2 } else { 1 };
+        let mut v0 = 0;
+        while v0 < n {
+            let nv = (n - v0).min(4);
+            let args = (&mut *y, ys, w, sums, s, q, qs, sx, zero, r0, v0, cols);
+            // SAFETY: every tile lies inside `rows` and `sx.len()` vectors.
+            unsafe {
+                match (rb, nv) {
+                    (2, 4) => avx2_tile::<2, 4>(args),
+                    (2, 3) => avx2_tile::<2, 3>(args),
+                    (2, 2) => avx2_tile::<2, 2>(args),
+                    (2, _) => avx2_tile::<2, 1>(args),
+                    (_, 4) => avx2_tile::<1, 4>(args),
+                    (_, 3) => avx2_tile::<1, 3>(args),
+                    (_, 2) => avx2_tile::<1, 2>(args),
+                    _ => avx2_tile::<1, 1>(args),
+                }
+            }
+            v0 += nv;
+        }
+        r0 += 8 * rb;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,24 +491,27 @@ mod tests {
         let capped = cfg!(any(feature = "force-sse41", feature = "force-avx1"));
         let avx2 = !capped && is_x86_feature_detected!("avx2");
         let vnni = avx2 && is_x86_feature_detected!("avxvnni");
-        quantize_u8(&[0.0, 1.0], &mut [0; 2]);
+        quantize_u8(&[0.0, 1.0], &mut [0; 2], 255);
         assert_eq!(SIMD_CALLS.get(), usize::from(avx2), "quantize_u8");
-        let (mut y, w, q) = ([0.0; 8], [1; 32], [1; 4]);
-        matmul_w8a8(
-            &mut y,
-            8,
-            &w,
-            &[4; 8],
-            &[1.0; 8],
-            &q,
-            4,
-            &[1.0],
-            &[0.0],
-            8,
-            4,
-        );
-        let simd = usize::from(avx2) + usize::from(vnni);
-        assert_eq!(SIMD_CALLS.get(), simd, "matmul_w8a8");
+        for (peak, fast) in [(255, vnni), (127, avx2)] {
+            SIMD_CALLS.set(0);
+            let (mut y, w, q) = ([0.0; 8], [1; 32], [1; 4]);
+            matmul_w8a8(
+                &mut y,
+                8,
+                &w,
+                &[4; 8],
+                &[1.0; 8],
+                &q,
+                4,
+                &[1.0],
+                &[0.0],
+                8,
+                4,
+                peak,
+            );
+            assert_eq!(SIMD_CALLS.get(), usize::from(fast), "up to {peak}");
+        }
     }
 
     // The SIMD quantizer gives the formula's bits. `0..=255` makes the scale 1,
@@ -409,22 +537,25 @@ mod tests {
                 );
             }
         }
-        for x in cases {
+        for (x, peak) in cases.iter().flat_map(|x| [(x, 255), (x, 127)]) {
             let mut got = vec![0u8; x.len()];
-            let (scale, zero) = quantize_u8(&x, &mut got);
+            let (scale, zero) = quantize_u8(x, &mut got, peak);
+            let peak = f32::from(peak);
             let lo = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
             let hi = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-            let want_scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
+            let want_scale = if hi > lo { (hi - lo) / peak } else { 1.0 };
             assert_eq!((scale, zero), (want_scale, (-lo / want_scale).round()));
             let want: Vec<u8> = x
                 .iter()
-                .map(|&v| ((v / scale).round() + zero).clamp(0.0, 255.0) as u8)
+                .map(|&v| ((v / scale).round() + zero).clamp(0.0, peak) as u8)
                 .collect();
-            assert_eq!(got, want, "{x:?}");
+            assert_eq!(got, want, "up to {peak}: {x:?}");
         }
     }
 
-    // Every vector of a batch gives the scalar product's bits.
+    // Every vector of a batch gives the scalar product's bits. The first row and
+    // vector hold the extreme weights and activations, whose pairs `vpmaddubsw`
+    // must not saturate.
     #[test]
     fn product_matches_scalar() {
         let mut next = rng(0x7f4a_7c15);
@@ -436,7 +567,8 @@ mod tests {
             (64, 512, 13),
         ] {
             let (ys, qs) = (rows + 8, cols + 4);
-            let w: Vec<i8> = (0..rows * cols).map(|_| next() as i8).collect();
+            let mut w: Vec<i8> = (0..rows * cols).map(|_| next() as i8).collect();
+            w[..cols].fill(i8::MIN);
             let sums: Vec<i32> = (0..rows)
                 .map(|r| {
                     w[r * cols..(r + 1) * cols]
@@ -447,26 +579,41 @@ mod tests {
                 .collect();
             let packed = pack_quads(&w, rows, cols);
             let s: Vec<f32> = (0..rows).map(|i| 0.001 * (i % 9 + 1) as f32).collect();
-            let q: Vec<u8> = (0..n * qs).map(|_| next() as u8).collect();
             let sx: Vec<f32> = (0..n).map(|v| 0.004 + 0.001 * v as f32).collect();
             let zero: Vec<f32> = (0..n)
                 .map(|v| [0.0, 17.0, 255.0, -3.0, 1e6][v % 5])
                 .collect();
-            let mut want = vec![0.0; n * ys];
-            for v in 0..n {
-                for r in 0..rows {
-                    let acc: i32 = (0..cols)
-                        .map(|j| i32::from(w[r * cols + j]) * i32::from(q[v * qs + j]))
-                        .sum();
-                    want[v * ys + r] = finish(acc, zero[v], sums[r], s[r], sx[v]);
+            for peak in [255, PEAK_7_BIT] {
+                let mut q: Vec<u8> = (0..n * qs).map(|_| next() as u8 & peak).collect();
+                q[..cols].fill(peak);
+                let mut want = vec![0.0; n * ys];
+                for v in 0..n {
+                    for r in 0..rows {
+                        let acc: i32 = (0..cols)
+                            .map(|j| i32::from(w[r * cols + j]) * i32::from(q[v * qs + j]))
+                            .sum();
+                        want[v * ys + r] = finish(acc, zero[v], sums[r], s[r], sx[v]);
+                    }
+                }
+                let bits = |y: &[f32]| y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                let mut got = vec![0.0; n * ys];
+                matmul_w8a8(
+                    &mut got, ys, &packed, &sums, &s, &q, qs, &sx, &zero, rows, cols, peak,
+                );
+                assert_eq!(bits(&got), bits(&want), "{rows}x{cols}x{n} up to {peak}");
+                // A CPU with AVX-VNNI never takes this path by itself.
+                #[cfg(target_arch = "x86_64")]
+                if peak == PEAK_7_BIT && is_x86_feature_detected!("avx2") {
+                    got.fill(0.0);
+                    // SAFETY: the CPU has AVX2; the product above took these shapes.
+                    unsafe {
+                        avx2_many(
+                            &mut got, ys, &packed, &sums, &s, &q, qs, &sx, &zero, rows, cols,
+                        );
+                    }
+                    assert_eq!(bits(&got), bits(&want), "{rows}x{cols}x{n} on AVX2");
                 }
             }
-            let mut got = vec![0.0; n * ys];
-            matmul_w8a8(
-                &mut got, ys, &packed, &sums, &s, &q, qs, &sx, &zero, rows, cols,
-            );
-            let bits = |y: &[f32]| y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(&got), bits(&want), "{rows}x{cols}x{n}");
         }
     }
 }

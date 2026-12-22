@@ -34,10 +34,10 @@ pub struct Voice {
     pub(crate) spec: Vec<i16>,
     pub(crate) spec_t: Vec<i16>,
     pub(crate) spec_scale: Vec<f32>,
-    /// `[band][head][d][frame]` keys, one scale per `d`.
+    /// `[band][head][d / 2][frame][d % 2]` keys, one scale per `d`.
     pub(crate) k: Vec<i16>,
     pub(crate) k_scale: Vec<f32>,
-    /// `[band][head][frame][d]` values, one scale per frame.
+    /// `[band][head][frame / 2][d][frame % 2]` values, one scale per frame.
     pub(crate) v: Vec<i16>,
     pub(crate) v_scale: Vec<f32>,
 }
@@ -634,6 +634,19 @@ fn quantize_rows(x: &[f32], len: usize) -> (Vec<i16>, Vec<f32>) {
     (q, scales)
 }
 
+/// The `len`-long rows of `q` two by two, each pair's values side by side as
+/// `vpmaddwd` multiplies them.
+fn interleave_pairs(q: &[i16], len: usize) -> Vec<i16> {
+    let pairs = q.chunks_exact(2 * len);
+    assert!(pairs.remainder().is_empty());
+    pairs
+        .flat_map(|pair| {
+            let (even, odd) = pair.split_at(len);
+            even.iter().zip(odd).flat_map(|(&a, &b)| [a, b])
+        })
+        .collect()
+}
+
 impl Voice {
     /// Enrolls exactly [`VOICE_LEN`] samples of the speaker at 16 kHz.
     pub(crate) fn enroll(
@@ -721,9 +734,9 @@ impl Voice {
             spec,
             spec_t,
             spec_scale,
-            k,
+            k: interleave_pairs(&k, SPK_FRAMES),
             k_scale,
-            v,
+            v: interleave_pairs(&v, DH),
             v_scale,
         })
     }

@@ -6,7 +6,7 @@
 //! but their recurrent one takes all bands of all frames as one batch.
 
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
-use crate::math::{layer_norm, sigmoid, softmax, tanh_all};
+use crate::math::{exp_neg, layer_norm, mean_var, normalize, sigmoid, sigmoids, softmax, tanh_all};
 use crate::placement::Placement;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use ops::linear::{Int8, Linear, Work};
@@ -66,36 +66,61 @@ pub(crate) struct Weights {
     blocks: Vec<Block>,
 }
 
+/// Whether the layer of matrix `name` takes its input rotated: the time LSTMs, the
+/// projections and the masker, whose activations' peaks 8 bits do not hold
+/// otherwise. The band BiLSTM's need no rotation, and the subbands' widths allow
+/// none.
+pub(crate) fn rotated(name: &str) -> bool {
+    [
+        ".band_rnn.rnn.",
+        ".band_rnn.proj.",
+        ".band_comm.proj.",
+        ".band_masker.",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+/// The layer of the matrix `name`: rotated with uint8 activations if [`rotated`]
+/// says so, else with uint8 or int16 ones.
+fn layer(
+    t: &Tensors,
+    name: &str,
+    shape: &[usize],
+    bias: Vec<f32>,
+    uint8: bool,
+) -> Result<Linear, String> {
+    Ok(if rotated(name) {
+        Linear::rotated_uint8(&t.int8_rotated(name, shape)?, bias)
+    } else {
+        Linear::new(&t.int8(name, shape)?, bias, uint8)
+    })
+}
+
 /// The linear layer `name`, its weight shaped `[rows, cols]` or `[rows, cols, 1]`.
 fn linear(t: &Tensors, name: &str, shape: &[usize]) -> Result<Linear, String> {
-    let w = t.int8(&format!("{name}.weight"), shape)?;
     let b = t.get(&format!("{name}.bias"), &shape[..1])?;
-    Ok(Linear::new(&w, b, false))
+    layer(t, &format!("{name}.weight"), shape, b, false)
 }
 
 impl Lstm {
-    /// `uint8` gives both matrices uint8 activations.
-    fn load(t: &Tensors, rnn: &str, suffix: &str, uint8: bool) -> Result<Self, String> {
+    fn load(t: &Tensors, rnn: &str, suffix: &str) -> Result<Self, String> {
         let b_ih = t.get(&format!("{rnn}.bias_ih_l0{suffix}"), &[GATES])?;
         let b_hh = t.get(&format!("{rnn}.bias_hh_l0{suffix}"), &[GATES])?;
-        let ih = t.int8(&format!("{rnn}.weight_ih_l0{suffix}"), &[GATES, FEAT])?;
-        let hh = t.int8(&format!("{rnn}.weight_hh_l0{suffix}"), &[GATES, HIDDEN])?;
+        let b = b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect();
+        let (ih, hh) = (
+            format!("{rnn}.weight_ih_l0{suffix}"),
+            format!("{rnn}.weight_hh_l0{suffix}"),
+        );
         Ok(Self {
-            ih: Linear::new(
-                &ih,
-                b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect(),
-                uint8,
-            ),
-            hh: Linear::new(&hh, Vec::new(), uint8),
+            ih: layer(t, &ih, &[GATES, FEAT], b, true)?,
+            hh: layer(t, &hh, &[GATES, HIDDEN], Vec::new(), true)?,
         })
     }
 }
 
 impl Weights {
     pub fn load(t: &Tensors) -> Result<Self, String> {
-        // The band BiLSTM takes uint8 activations where `vpdpbusd` multiplies them
-        // exactly; plain AVX2 has only the saturating `vpmaddubsw`.
-        let band_u8 = std::is_x86_feature_detected!("avxvnni");
         let mut bands = Vec::with_capacity(BANDS);
         let mut start = 0;
         for (i, &width) in BAND_WIDTHS.iter().enumerate() {
@@ -167,12 +192,12 @@ impl Weights {
             blocks.push(Block {
                 time_g: t.get(&format!("{p}.band_rnn.norm.weight"), &[FEAT])?,
                 time_b: t.get(&format!("{p}.band_rnn.norm.bias"), &[FEAT])?,
-                time: Lstm::load(t, &format!("{p}.band_rnn.rnn"), "", false)?,
+                time: Lstm::load(t, &format!("{p}.band_rnn.rnn"), "")?,
                 time_proj: linear(t, &format!("{p}.band_rnn.proj"), &[FEAT, HIDDEN])?,
                 band_g: t.get(&format!("{p}.band_comm.norm.weight"), &[FEAT])?,
                 band_b: t.get(&format!("{p}.band_comm.norm.bias"), &[FEAT])?,
-                forward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "", band_u8)?,
-                backward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "_reverse", band_u8)?,
+                forward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "")?,
+                backward: Lstm::load(t, &format!("{p}.band_comm.rnn"), "_reverse")?,
                 band_proj: linear(t, &format!("{p}.band_comm.proj"), &[FEAT, 2 * HIDDEN])?,
             });
         }
@@ -186,12 +211,12 @@ impl Weights {
 }
 
 /// One LSTM step of one vector: `g` holds its input products with both biases,
-/// `r` its recurrent ones. `ops::sigmoid8` and `tanh8` give `math::sigmoid` and
-/// `tanh` lane for lane.
-#[target_feature(enable = "avx")]
+/// `r` its recurrent ones.
+#[target_feature(enable = "avx2,fma")]
 fn cell(g: &[f32], r: &[f32], h: &mut [f32], c: &mut [f32]) {
     let (g, r) = (&g[..GATES], &r[..GATES]);
     let (h, c) = (&mut h[..HIDDEN], &mut c[..HIDDEN]);
+    let (one, two) = (_mm256_set1_ps(1.0), _mm256_set1_ps(2.0));
     for j in (0..HIDDEN).step_by(8) {
         // SAFETY: `j + 8 <= HIDDEN`, so every load and store stays inside the
         // `GATES` and `HIDDEN` slices above.
@@ -204,73 +229,109 @@ fn cell(g: &[f32], r: &[f32], h: &mut [f32], c: &mut [f32]) {
                     _mm256_loadu_ps(rp.add(k * HIDDEN)),
                 )
             });
-            let i = ops::sigmoid8(gate[0]);
-            let f = ops::sigmoid8(gate[1]);
-            let u = ops::tanh8(gate[2]);
-            let o = ops::sigmoid8(gate[3]);
-            let cn = _mm256_add_ps(
-                _mm256_mul_ps(f, _mm256_loadu_ps(c.as_ptr().add(j))),
-                _mm256_mul_ps(i, u),
-            );
+            let (i, f) = sigmoids(gate[0], gate[1]);
+            // tanh(x) = 2 sigmoid(2x) - 1
+            let (u, o) = sigmoids(_mm256_add_ps(gate[2], gate[2]), gate[3]);
+            let u = _mm256_fmsub_ps(u, two, one);
+            let cn = _mm256_fmadd_ps(f, _mm256_loadu_ps(c.as_ptr().add(j)), _mm256_mul_ps(i, u));
             _mm256_storeu_ps(c.as_mut_ptr().add(j), cn);
-            _mm256_storeu_ps(h.as_mut_ptr().add(j), _mm256_mul_ps(o, ops::tanh8(cn)));
+            // tanh(c) = (1 - e) / (1 + e) with e = exp(-2c)
+            let e = exp_neg(_mm256_add_ps(cn, cn));
+            let up = _mm256_mul_ps(o, _mm256_sub_ps(one, e));
+            _mm256_storeu_ps(
+                h.as_mut_ptr().add(j),
+                _mm256_div_ps(up, _mm256_add_ps(one, e)),
+            );
         }
     }
 }
 
-/// One head's attention from query `q` over the voice sample's frames into `out`:
-/// keys `[d][frame]` and values `[frame][d]` of `head`, int16 with their scales.
-/// Each accumulator sums in the order of the plain loops, so the bits match them.
-#[target_feature(enable = "avx2")]
+/// The int32 lane `vpmaddwd` takes `x` and `y` from.
+fn pair(x: i16, y: i16) -> i32 {
+    i32::from(x as u16) | (i32::from(y) << 16)
+}
+
+/// One head's attention from query `q` over the voice sample's frames into
+/// `out`, in exact int32 sums: the query and then the softmax weights become
+/// int16, scaled so that no sum over keys or values of at most 16383 leaves i32.
+#[target_feature(enable = "avx2,fma")]
 fn attend(q: &[f32], voice: &Voice, head: usize, scores: &mut [f32], out: &mut [f32]) {
+    /// Bound of a sum of int16 weights, `SUM_TOP · 16383 < 2³¹` with room for
+    /// the rounding of each.
+    const SUM_TOP: f32 = 130_000.0;
     let k = &voice.k[head * DH * SPK_FRAMES..(head + 1) * DH * SPK_FRAMES];
     let v = &voice.v[head * SPK_FRAMES * DH..(head + 1) * SPK_FRAMES * DH];
     let v_scale = &voice.v_scale[head * SPK_FRAMES..(head + 1) * SPK_FRAMES];
     let a: [f32; DH] = std::array::from_fn(|d| q[d] * voice.k_scale[head * DH + d]);
+    let (sum, top) = a
+        .iter()
+        .fold((0f32, 0f32), |(s, m), v| (s + v.abs(), m.max(v.abs())));
+    let up = if top > 0.0 {
+        (SUM_TOP / sum).min(32767.0 / top)
+    } else {
+        1.0
+    };
+    let a = a.map(|v| (v * up).round_ties_even() as i16);
     let att = &mut scores[..SPK_FRAMES];
+    let down = _mm256_set1_ps(1.0 / up);
     let mut t0 = 0;
     while t0 + 8 <= SPK_FRAMES {
-        let c = if t0 + 32 <= SPK_FRAMES { 4 } else { 1 };
-        let mut acc = [_mm256_setzero_ps(); 4];
-        for d in 0..DH {
-            let ad = _mm256_set1_ps(a[d]);
+        let c = if t0 + 64 <= SPK_FRAMES { 8 } else { 1 };
+        let mut acc = [_mm256_setzero_si256(); 8];
+        for d in 0..DH / 2 {
+            let ad = _mm256_set1_epi32(pair(a[2 * d], a[2 * d + 1]));
+            let row = &k[2 * (d * SPK_FRAMES + t0)..][..16 * c];
             for j in 0..c {
-                let row = &k[d * SPK_FRAMES + t0 + 8 * j..][..8];
-                // SAFETY: `row` holds 8 values.
-                let kv = unsafe { _mm_loadu_si128(row.as_ptr().cast()) };
-                let kv = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(kv));
-                acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(ad, kv));
+                // SAFETY: `row` holds `16·c` values.
+                let kv = unsafe { _mm256_loadu_si256(row.as_ptr().add(16 * j).cast()) };
+                acc[j] = _mm256_add_epi32(acc[j], _mm256_madd_epi16(ad, kv));
             }
         }
         for j in 0..c {
+            let s = _mm256_mul_ps(_mm256_cvtepi32_ps(acc[j]), down);
             // SAFETY: `t0 + 8·c <= SPK_FRAMES`.
-            unsafe { _mm256_storeu_ps(att.as_mut_ptr().add(t0 + 8 * j), acc[j]) };
+            unsafe { _mm256_storeu_ps(att.as_mut_ptr().add(t0 + 8 * j), s) };
         }
         t0 += 8 * c;
     }
     for t in t0..SPK_FRAMES {
-        let mut s = 0.0;
-        for d in 0..DH {
-            s += a[d] * f32::from(k[d * SPK_FRAMES + t]);
-        }
-        att[t] = s;
+        let sum: i32 = (0..DH)
+            .map(|d| i32::from(a[d]) * i32::from(k[2 * (d / 2 * SPK_FRAMES + t) + d % 2]))
+            .sum();
+        att[t] = sum as f32 * (1.0 / up);
     }
     softmax(att);
-    let mut acc = [_mm256_setzero_ps(); DH / 8];
-    for t in 0..SPK_FRAMES {
-        let p = _mm256_set1_ps(att[t] * v_scale[t]);
+    let mut sum = 0f32;
+    for (p, scale) in att.iter_mut().zip(v_scale) {
+        *p *= scale;
+        sum += *p;
+    }
+    // The weights are positive: one of them is at most their sum.
+    let up = 32000.0 / sum;
+    let mut acc = [_mm256_setzero_si256(); DH / 8];
+    for t in 0..SPK_FRAMES / 2 {
+        let p = [att[2 * t], att[2 * t + 1]].map(|p| (p * up).round_ties_even() as i16);
+        if p == [0, 0] {
+            continue;
+        }
+        let p = _mm256_set1_epi32(pair(p[0], p[1]));
+        let row = &v[2 * t * DH..][..2 * DH];
         for j in 0..DH / 8 {
-            let row = &v[t * DH + 8 * j..][..8];
-            // SAFETY: `row` holds 8 values.
-            let vv = unsafe { _mm_loadu_si128(row.as_ptr().cast()) };
-            let vv = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(vv));
-            acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(p, vv));
+            // SAFETY: `row` holds `2·DH` values.
+            let vv = unsafe { _mm256_loadu_si256(row.as_ptr().add(16 * j).cast()) };
+            acc[j] = _mm256_add_epi32(acc[j], _mm256_madd_epi16(p, vv));
         }
     }
+    let down = _mm256_set1_ps(1.0 / up);
     for j in 0..DH / 8 {
         let o = &mut out[8 * j..][..8];
         // SAFETY: `o` holds 8 values.
-        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), acc[j]) };
+        unsafe {
+            _mm256_storeu_ps(
+                o.as_mut_ptr(),
+                _mm256_mul_ps(_mm256_cvtepi32_ps(acc[j]), down),
+            )
+        };
     }
 }
 
@@ -1045,20 +1106,11 @@ unsafe fn band_lstm(me: &mut Scratch, job: &Job, task: usize, j: usize) {
     for tg in 0..kg {
         let t = first + tg;
         let frame = |i: usize| &all[(i * k + t) * FEAT..(i * k + t + 1) * FEAT];
-        let count = (BANDS * FEAT) as f32;
-        let mean = (0..BANDS).flat_map(frame).sum::<f32>() / count;
-        let var = (0..BANDS)
-            .flat_map(frame)
-            .map(|&v| (v - mean) * (v - mean))
-            .sum::<f32>()
-            / count;
-        let sd = (var + 1e-5).sqrt();
+        let moments = mean_var((0..BANDS).map(frame));
         for i in 0..BANDS {
-            let (v, u) = (i * k + t, i * kg + tg);
-            for e in 0..FEAT {
-                me.normed[u * FEAT + e] =
-                    (all[v * FEAT + e] - mean) / sd * blk.band_g[e] + blk.band_b[e];
-            }
+            let u = i * kg + tg;
+            let out = &mut me.normed[u * FEAT..(u + 1) * FEAT];
+            normalize(frame(i), moments, 1e-5, &blk.band_g, &blk.band_b, out);
         }
     }
     let lstm = if d == 0 { &blk.forward } else { &blk.backward };
@@ -1253,6 +1305,57 @@ fn tf_map(me: &mut Scratch, voice: &Voice, tf: &mut [f32]) {
 mod tests {
     use super::*;
     use crate::tests::{skipped, synthetic_model, synthetic_speech};
+
+    // The int32 sums of a head stay near the f64 attention over the same keys and
+    // values, for a query of any size.
+    #[test]
+    fn attention_matches_f64() {
+        if skipped() {
+            return;
+        }
+        let voice = synthetic_model()
+            .enroll(&synthetic_speech(crate::VOICE_LEN))
+            .unwrap();
+        let mut scores = vec![0.0; SPK_FRAMES];
+        for (head, size) in [(0, 0.3f32), (17, 3.0), (2 * BANDS - 1, 0.0)] {
+            let q: [f32; DH] = std::array::from_fn(|d| size * ((d * 37 % 19) as f32 / 9.0 - 1.0));
+            let at = head * DH * SPK_FRAMES;
+            let logits: Vec<f64> = (0..SPK_FRAMES)
+                .map(|t| {
+                    (0..DH)
+                        .map(|d| {
+                            let k = voice.k[at + 2 * (d / 2 * SPK_FRAMES + t) + d % 2];
+                            f64::from(q[d]) * f64::from(k) * f64::from(voice.k_scale[head * DH + d])
+                        })
+                        .sum()
+                })
+                .collect();
+            let top = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let total: f64 = logits.iter().map(|s| (s - top).exp()).sum();
+            let want: Vec<f64> = (0..DH)
+                .map(|d| {
+                    (0..SPK_FRAMES)
+                        .map(|t| {
+                            let v = voice.v[at + 2 * (t / 2 * DH + d) + t % 2];
+                            (logits[t] - top).exp() / total
+                                * f64::from(v)
+                                * f64::from(voice.v_scale[head * SPK_FRAMES + t])
+                        })
+                        .sum()
+                })
+                .collect();
+            let mut out = [0f32; DH];
+            // SAFETY: the CPU has AVX2 and FMA.
+            unsafe { attend(&q, &voice, head, &mut scores, &mut out) };
+            let peak = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+            for (got, want) in out.iter().zip(&want) {
+                assert!(
+                    (f64::from(*got) - want).abs() < 1e-3 * peak,
+                    "head {head}, size {size}: {got} vs {want}"
+                );
+            }
+        }
+    }
 
     // Every task a worker never takes, the caller runs, with the same bits.
     #[test]
