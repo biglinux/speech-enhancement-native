@@ -430,20 +430,19 @@ unsafe fn before_run(h: *mut c_void, _overdue: usize) {
 /// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
 /// input's delayed copy appended. The deferred plugin computes 40 ms at a time;
 /// the next one 20 ms, for 40 ms less delay at a sixth more CPU time; the last
-/// one 30 ms, on a GPU.
+/// one 40 ms, on a GPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 3] = [const { OnceLock::new() }; 3];
     // On four P-cores 40 ms take 26 ms to compute, 34 ms at the 99th
     // percentile, and 20 ms take 16 and 22: each gets its own length again. A
-    // GPU's 30 ms take 6 on a GTX 1660 Ti, 20 on a laptop's Radeon.
-    let (inner, label, id, least_blocks, compute_blocks) = match index {
+    // GPU's 40 ms take 7 on a GTX 1660 Ti, 21 on a laptop's Radeon.
+    let (inner, label, id, blocks) = match index {
         0 => return &raw const DESC,
         1 => (
             &raw const DESC,
             c"voice_isolator_native_deferred",
             0x00B6_5661,
-            4,
             4,
         ),
         2 => (
@@ -451,14 +450,12 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
             c"voice_isolator_native_deferred_20ms",
             0x00B6_5662,
             2,
-            2,
         ),
         3 => (
             &raw const VULKAN_DESC,
             c"voice_isolator_vulkan_deferred",
             0x00B6_5663,
-            3,
-            5,
+            4,
         ),
         _ => return std::ptr::null(),
     };
@@ -468,8 +465,8 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     DEFERRED[index as usize - 1]
         .get_or_init(|| {
             let pacing = plugin_deferred::Pacing {
-                least_blocks,
-                compute_blocks,
+                least_blocks: blocks,
+                compute_blocks: blocks,
                 most_blocks: plugin_deferred::BATCH_BLOCKS,
                 before_run: Some(before_run),
             };

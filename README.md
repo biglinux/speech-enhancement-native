@@ -48,7 +48,7 @@ runs on a worker thread of its own
 only copies samples, so a model late under load delays the voice instead of
 making the audio server's cycle late. The delay starts the largest host block
 and 20 ms over the model's own (50 ms for VoxLock and 80 ms for the Voice
-Isolator, which run on 40 ms at a time, 30 ms on a GPU), grows while the worker is behind, and
+Isolator, which run on 40 ms at a time), grows while the worker is behind, and
 returns in quiet stretches once the worker has kept up through 5 s of sound; `latency` adds that starting
 delay. A VoxLock worker behind runs every 10 ms block waiting, up to 80 ms, at
 once, which costs it less per second, and past 60 ms behind VoxLock rests its

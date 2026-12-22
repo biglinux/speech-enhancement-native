@@ -206,9 +206,12 @@ On the 5700U's Radeon, 8 compute units that share the laptop's memory, a call's
 passes take 19 ms for 30 ms of audio, 21 for 40 and 32 for 80. The attention's
 6.3 are the same whatever the frames: it reads its whole past, 230 MB, once a
 call, and an eighth of its arithmetic takes as long. Live, in the power-saving
-profile, 30 ms a call are 60% of the GPU, 15 W for the whole processor and 3.3 s
+profile, 40 ms a call are 59% of the GPU, 15 W for the whole processor and 3.3 s
 of CPU per minute of audio, without a gap; four
-processes that do nothing but copy memory cost it short ones. Four things decide the speed there:
+processes that do nothing but copy memory cost it short ones. On a Ryzen 5 5600H
+with one 8 GB and one 32 GB module, the attention takes twice as long and the GPU
+is 82 to 94% busy: while a kernel built there, some runs of 20 s had gaps, 35 ms
+in all at most. Four things decide the speed there:
 
 - Waves at once. The products are bound by their arithmetic, and one wave alone
   cannot keep a SIMD unit busy: 1 workgroup of multiplications takes 134 us, 36
@@ -250,7 +253,7 @@ time, for 40 ms less delay. On the i5-13400 with four threads, 20 ms
 calls take a fifth more CPU than 40 ms ones, and up to 5% of them ran past
 their 20 ms when fed in real time. On the CPU, prefer the 40 ms label.
 
-`voice_isolator_vulkan_deferred` runs the network [on a GPU](#on-a-gpu), 30 ms at
+`voice_isolator_vulkan_deferred` runs the network [on a GPU](#on-a-gpu), 40 ms at
 a time. `instantiate` fails without one the network runs on, with the reason on
 stderr, so a host can offer the CPU's label instead. There is no label without
 the worker: a run sleeps until the GPU is done, which no audio thread may do.
