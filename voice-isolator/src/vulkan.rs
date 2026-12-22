@@ -19,7 +19,7 @@ use ops::linear::{Int8, Work};
 use ops::safetensors::Tensors;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Positions the attention past holds, as `SLOTS` of the shaders.
 const SLOTS: usize = (WINDOW + MAX_FRAMES).next_multiple_of(64);
@@ -416,6 +416,10 @@ fn check_f16c() -> Result<(), String> {
 pub struct Backbone {
     device: Arc<Device>,
     weights: Buffer,
+    /// The first stream's buffer, made before the weights: of an integrated GPU's
+    /// few hundred MB of its own, what comes last may get none, and the memory
+    /// outside them can be half as fast, which the attention feels most.
+    first: Mutex<Option<Buffer>>,
     blocks: Vec<Block>,
     heads: Vec<(Matrix, Matrix)>,
     /// The pass of the attention over the past, the faster on the GPU's make.
@@ -464,6 +468,8 @@ impl Backbone {
             .packed
             .float(&[&edges.decoder_scale[..], &edges.decoder_shift[..]].concat());
 
+        let size = Parts::plan(&blocks, MAX_FRAMES).1;
+        let first = Mutex::new(Some(Buffer::new(&device, size, Place::Device)?));
         let packed = l.packed.0;
         let weights = Buffer::new(&device, packed.len(), Place::Device)?;
         let mut staging = Buffer::new(&device, packed.len(), Place::Upload)?;
@@ -482,6 +488,7 @@ impl Backbone {
         Ok(Self {
             device,
             weights,
+            first,
             blocks,
             heads,
             attend,
@@ -602,10 +609,19 @@ impl Gpu {
         let device = &backbone.device;
         let (parts, size) = Parts::plan(&backbone.blocks, capacity);
         let tokens = capacity * BANDS;
+        let first = backbone
+            .first
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let buffer = match first {
+            Some(buffer) => buffer,
+            None => Buffer::new(device, size, Place::Device)?,
+        };
         Ok(Self {
             commands: Commands::new(device, 1 + capacity)?,
             backbone: Arc::clone(backbone),
-            buffer: Buffer::new(device, size, Place::Device)?,
+            buffer,
             upload: Buffer::new(device, TOKENS_AT + tokens * WIDTH * FLOAT, Place::Upload)?,
             download: Buffer::new(device, tokens * RAW * HALF, Place::Download)?,
             parts,

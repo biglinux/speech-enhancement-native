@@ -208,10 +208,8 @@ passes take 19 ms for 30 ms of audio, 21 for 40 and 32 for 80. The attention's
 call, and an eighth of its arithmetic takes as long. Live, in the power-saving
 profile, 40 ms a call are 59% of the GPU, 15 W for the whole processor and 3.3 s
 of CPU per minute of audio, without a gap; four
-processes that do nothing but copy memory cost it short ones. On a Ryzen 5 5600H
-with one 8 GB and one 32 GB module, the attention takes twice as long and the GPU
-is 82 to 94% busy: while a kernel built there, some runs of 20 s had gaps, 35 ms
-in all at most. Four things decide the speed there:
+processes that do nothing but copy memory cost it short ones. A Ryzen 5 5600H,
+with 7 compute units, is 65 to 70% busy. Four things decide the speed there:
 
 - Waves at once. The products are bound by their arithmetic, and one wave alone
   cannot keep a SIMD unit busy: 1 workgroup of multiplications takes 134 us, 36
@@ -225,6 +223,14 @@ in all at most. Four things decide the speed there:
 
 The products load each weight once for the four invocations that use it, which
 takes 5% off a call on the GTX 1660 Ti and 4% on the Radeon.
+
+An integrated GPU has some memory of its own, 512 MB on both laptops, which the
+desktop shares; what does not fit goes to the rest of the memory. There the
+5700U reads 20 GB/s instead of 36, more than one channel carries: its modules
+differ in size, so only part of the memory spans both channels, the likely
+reason. A 40 ms call takes 22 ms with all of the engine inside, 24.6 with the
+weights outside, 29 with the attention's past outside and 31.5 with both. The
+first stream's buffer is therefore made before the weights.
 
 NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
 call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both
