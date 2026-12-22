@@ -43,7 +43,9 @@ per head with an f32 scale; the queries are int8 per head too, the softmax
 weights times each value's scale int16, and the scores and the weighted sum
 are exact integer products. Layer norms, GELU, the Mamba convolutions, step
 sizes, decays and scans, the attention across bands and the STFT stay in f32,
-their `exp`, `erf` and `log1p` polynomials within 3e-6.
+their `exp`, `erf` and `log1p` polynomials within 3e-6, but for the `exp` of
+the scan's decays and of the softmax over the window: a cubic within 8e-5,
+which takes 2% off the engine's cycles and leaves its SNR where it was.
 
 SNR of the output against the upstream float32 stream at 20 ms look-ahead,
 the upstream network's linear layers fake-quantized in PyTorch, everything
@@ -66,9 +68,9 @@ else in f32, on the first 6 s of `sample_1` to `sample_3` of the demo
 SmoothQuant needs each layer's activation peaks from calibration audio; the
 rotation needs nothing, and narrower scales gain nothing on top of it.
 
-The engine itself, by `voice-isolator/tools/fidelity.py`, on six of the demo's
-recordings, 12 s each: 48.1 dB mean, 43.1 dB minimum, as with int16
-activations (48.1 and 43.2 dB): the int8 keys and values bound it. The bundle
+The engine itself, by `voice-isolator/tools/fidelity.py`, on `sample_1` to
+`sample_5` and `sample_10`, 12 s each: 49.4 dB mean, 44.1 dB minimum. Int16
+activations gain nothing over it: the int8 keys and values bound it. The bundle
 and the checkpoint give the same output bits, and so do 1 to 6 threads and any
 frames per call or push sizes.
 
@@ -82,6 +84,16 @@ change of rounding alone moves it by 51 to 53 dB:
 | 8-bit softmax weights, one `vpdpbusd` pass instead of two | 46.5 dB |
 | 4-bit keys, half the attention's memory traffic | 37.6 dB |
 | 4-bit values | 31.7 dB |
+
+Left out for what they cost against what they save:
+
+- The feed-forward units that hardly move the output, 11% of them, at 58 to
+  70 dB: only recordings tell which they are, the weights alone do not, and a
+  voice unlike those recordings would lose without notice. About 2% of the
+  cycles.
+- Each band Mamba's output projections multiplied into the projection after
+  them, 2% of the multiply-adds, exact but for the quantization: 1% of the
+  cycles, for a second model file format.
 
 ## Engine
 
@@ -108,23 +120,25 @@ caller's real-time priority and flush denormals as it does. No sum runs in
 another order with another split, so the output does not depend on the
 threads.
 
-On the i5-13400, with the machine otherwise idle, CPU time per minute of
-audio by `perf stat`:
+On the i5-13400, once the 12 s window is full, CPU time per minute of audio by
+`perf stat`, with other processes on 0.6 to 3 cores:
 
-| Frames per call | Threads | Wall time / audio | CPU per minute of audio | Before the rotation and the kernels below |
-|---|---|---|---|---|
-| 8 (`voice-isolator-enhance`) | 1 | 1.8 | 108 to 111 s | 193 s |
-| 2 (20 ms) | 3 | 0.81 | 137 s | 1.37, 223 s |
-| 2 (20 ms) | 4 | 0.59 to 0.63 | 143 s | 0.92 to 0.96, 221 s |
-| 4 (40 ms) | 4 | 0.51 to 0.60 | 122 to 132 s | 0.88 to 0.90, 209 s |
+| Frames per call | Threads | Wall time / audio | CPU per minute of audio |
+|---|---|---|---|
+| 8 (80 ms) | 1 | 1.9 | 113 s |
+| 4 (40 ms) | 1 | 2.1 | 123 s |
+| 4 (40 ms) | 3 | 0.76 | 132 s |
+| 4 (40 ms) | 4 | 0.59 to 0.61 | 139 to 143 s |
+| 2 (20 ms) | 4 | 0.72 | 171 s |
 
-Three P-cores keep up from 20 ms a call on, four with 40% to spare. On one
-core the uint8 products take 45% of the cycles, at 58 multiply-adds per cycle,
-nine tenths of what `vpdpbusd` reaches; the Mamba scans 10%, bound by their
-exponentials on the two vector ports; the time attention 15%, and 20% at 20 ms
-a call, where every call reads the 226 MB of keys and values once. More
-threads cost about a fifth more CPU: the all-core clock is lower, and each
-mixing phase reads tokens another core wrote. The scan's states and decays lie
+Three P-cores keep up from 40 ms a call on, four with 40% to spare. A stream's
+first 12 s cost less, while the window fills: measure past them. On one core
+at 40 ms a call the uint8 products take 41% of the cycles, at 58 multiply-adds
+per cycle, nine tenths of what `vpdpbusd` reaches; the time attention about a
+quarter, bound by memory, since every call reads the 226 MB of keys and values
+once, whatever its frames; the Mamba scans 10%, bound by their exponentials.
+More threads cost up to a sixth more CPU: the all-core clock is lower, and
+each mixing phase reads tokens another core wrote. The scan's states and decays lie
 eight channels at a time, and the step weights 32 at a time, off the 4 KiB
 strides whose loads waited on the stores before them. A stream holds about
 320 MB once 12 s have passed: the weights, 61 MB and shared by the streams of
@@ -154,10 +168,9 @@ label for live audio: a call of one frame keeps four P-cores busy for about
 for the latency, then the stream's output that late.
 
 `voice_isolator_native_deferred_20ms` is the same plugin at least 20 ms at a
-time, for 40 ms less delay. Fed in real time on the i5-13400 with four threads,
-20 ms calls took 182 to 188 s of CPU per minute of audio and up to 5% of them
-ran past their 20 ms; 40 ms calls took 152 to 163 s. On the CPU, prefer the
-40 ms label.
+time, for 40 ms less delay. On the i5-13400 with four threads, 20 ms
+calls take a fifth more CPU than 40 ms ones, and up to 5% of them ran past
+their 20 ms when fed in real time. On the CPU, prefer the 40 ms label.
 
 The worker's queue adds the host block, the least run and as long again for its
 computing: 80 ms over the host block, 40 ms under the 20 ms label. With 10 ms

@@ -11,7 +11,7 @@
 //! and a weight as its two bytes; the exact sums equal those of the AVX2
 //! products.
 
-use crate::lanes::exp8_nonpositive;
+use crate::lanes::{exp8_cubic, exp8_nonpositive};
 use crate::{BANDS, HEAD_DIM, HEADS, WIDTH, WINDOW};
 use std::arch::x86_64::*;
 use std::ops::Range;
@@ -293,7 +293,7 @@ impl Head<'_> {
             // SAFETY: a chunk holds eight values, and a group's eight slots lie
             // inside `value_scales`, whose length is a multiple of eight.
             unsafe {
-                let e = exp8_nonpositive(_mm256_sub_ps(_mm256_loadu_ps(chunk.as_ptr()), peak));
+                let e = exp8_cubic(_mm256_sub_ps(_mm256_loadu_ps(chunk.as_ptr()), peak));
                 total = _mm256_add_ps(total, e);
                 let w = _mm256_mul_ps(e, _mm256_loadu_ps(self.value_scales.as_ptr().add(slot)));
                 top = _mm256_max_ps(top, w);

@@ -71,7 +71,7 @@ CPU seconds per minute of audio, one core, measured with `perf stat`
 | Voice gate with Silero, added to any engine | 0.33 | not measured |
 | Voice gate with FireRedVAD, added to any engine | 0.55 | not measured |
 | VoxLock ([by block size](docs/voxlock.md#engine)) | 23 | does not run (no AVX2) |
-| Voice Isolator, 80 ms a call ([on several threads](docs/voice-isolator.md#engine)) | 110 | does not run (no AVX2) |
+| Voice Isolator, 80 ms a call ([on several threads](docs/voice-isolator.md#engine)) | 113 | does not run (no AVX2) |
 
 ## Build
 

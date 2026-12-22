@@ -2,6 +2,7 @@
 //! and the reductions they need. `exp` of a value at most zero is
 //! [`exp8_nonpositive`], within 3e-6; `erf` is Abramowitz and Stegun 7.1.26,
 //! within 1.5e-7 before that `exp`; both far below the int8 weights' error.
+//! [`exp8_cubic`] is the shorter one of the two hottest loops.
 
 use std::arch::x86_64::*;
 
@@ -144,6 +145,27 @@ pub fn exp8_nonpositive(x: __m256) -> __m256 {
     _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), power))
 }
 
+/// `exp(x)` for `x <= 0`, 8 lanes, within 8e-5 relative: the minimax cubic of
+/// `2^f` on `[-0.5, 0.5]`. For the scan's decays and the softmax over the
+/// window, whose int8 operands err far more. Clamped at -86.6, before the
+/// power leaves the normal range.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub fn exp8_cubic(x: __m256) -> __m256 {
+    let x = _mm256_max_ps(x, _mm256_set1_ps(-86.6));
+    let log2_e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    // At 1.5 · 2²³ the sum rounds to an integer, held in its low bits.
+    let magic = _mm256_set1_ps(12_582_912.0);
+    let shifted = _mm256_fmadd_ps(x, log2_e, magic);
+    let f = _mm256_fmsub_ps(x, log2_e, _mm256_sub_ps(shifted, magic));
+    let mut p = _mm256_set1_ps(0.055_171_775);
+    for c in [0.242_611_37, 0.693_260_97, 0.999_928_03] {
+        p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(c));
+    }
+    let power = _mm256_slli_epi32::<23>(_mm256_castps_si256(shifted));
+    _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), power))
+}
+
 /// `x / (1 + exp(-x))`, 8 lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -228,6 +250,22 @@ mod tests {
                 (f64::from(p[i]) - want_p).abs() < 2e-6 * want_p.max(1.0),
                 "softplus({v})"
             );
+        }
+    }
+
+    #[test]
+    fn exp_cubic_matches_f64() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let mut x: Vec<f32> = (0..8656).map(|i| i as f32 * -0.01).collect();
+        x.extend([-86.6, -87.0, -200.0, f32::NEG_INFINITY]);
+        let mut y = x.clone();
+        // SAFETY: the CPU has AVX2 and FMA.
+        unsafe { map_lanes(&mut y, |v| exp8_cubic(v)) };
+        for (&x, &y) in x.iter().zip(&y) {
+            let want = f64::from(x.max(-86.6)).exp();
+            assert!((f64::from(y) / want - 1.0).abs() < 8e-5, "exp({x}) = {y}");
         }
     }
 

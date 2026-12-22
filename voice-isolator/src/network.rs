@@ -13,7 +13,7 @@
 use crate::attention::{
     AttendScratch, AttentionPast, BAND_LANES, Rotation, attention_across, exclusive,
 };
-use crate::lanes::{add, exp8_nonpositive, gelu, layer_norm, silu8, softplus8};
+use crate::lanes::{add, exp8_cubic, gelu, layer_norm, silu8, softplus8};
 use crate::weights::{Block, DualMamba, Mamba, Norm, Transformer, Weights};
 use crate::{BANDS, BINS, CONV, DT_RANK, FFN, HEAD_DIM, HEADS, INNER, MAX_BAND, STATES, WIDTH};
 use ops::linear::Work;
@@ -680,7 +680,7 @@ fn scan(m: &Mamba, h: &mut [f32], delta: &[f32], bc: &[f32], u: &mut [f32], z: &
                 let cn = _mm256_set1_ps(c[n]);
                 for k in 0..2 {
                     let at = lanes(k) * STATES + n * 8;
-                    let decay = exp8_nonpositive(_mm256_mul_ps(
+                    let decay = exp8_cubic(_mm256_mul_ps(
                         d[k],
                         _mm256_loadu_ps(m.decay.as_ptr().add(at)),
                     ));
