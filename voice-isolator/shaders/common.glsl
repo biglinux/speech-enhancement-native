@@ -6,6 +6,12 @@
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer Half4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Float4 { vec4 v[]; };
 
+// Four signed normalized bytes a word, and vectors of such words.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Bytes4 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Bytes16 { uvec4 v[]; };
+// The attention past's scales, a key's and a value's, [band][head][slot].
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Scales { vec2 v[]; };
+
 const uint BANDS = 46;
 const uint WINDOW = 1200;
 // Positions the attention past holds: the window and the frames of one call.

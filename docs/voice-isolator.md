@@ -168,11 +168,12 @@ unchanged. The engine refuses a bundle of unrotated backbone rows by name.
 `Model::load_vulkan` moves the backbone and the decoders to a GPU through
 Vulkan compute; the STFT and the band encoders stay on the CPU. The model file
 is the same: its int8 rows are turned back from their rotation and stored as
-half floats, which the GPU multiplies directly. Activations, keys and values
-are half floats too, sums and the Mamba states floats. Each Mamba's output
-projections are multiplied into the projection after them as they load. On the
-recordings of the CPU engine's 49.4 dB, the output is at 50.0 dB mean, 45.6 dB
-minimum.
+half floats, which the GPU multiplies directly. Activations are half floats
+too, sums and the Mamba states floats. The attention's keys and values are kept
+as on the CPU, int8 per head with a float scale: as half floats they took twice
+the memory for 0.4 dB more. Each Mamba's output projections are multiplied into
+the projection after them as they load. On the recordings of the CPU engine's
+49.4 dB, the output is at 49.6 dB mean, 45.1 dB minimum.
 
 A call is one submission of about 110 steps over 7 compute shaders, waited
 for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
@@ -180,15 +181,16 @@ weights are shared by the streams of a model.
 
 It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, buffer device
 addresses and `VK_KHR_external_fence_fd`, and a CPU with F16C. It prefers a
-discrete GPU to an integrated one, and has run on one GPU only, a GTX 1660 Ti
-with NVIDIA's driver. There, at 30 ms a call:
+discrete GPU to an integrated one. It has run on a GTX 1660 Ti with NVIDIA's
+driver and on a Ryzen 7 5700U's Radeon with Mesa's, which is too slow for live
+audio: 12 s take it 23 s. On the GTX 1660 Ti, at 30 ms a call:
 
 | | |
 |---|---|
 | CPU per minute of audio | 3 to 10 s, against 139 to 143 s on the CPU |
 | GPU use | about 40%, 12 ms a call |
 | Board power | 48 to 65 W, by the clocks the driver picks, against 35 W idle |
-| Video memory | 114 MB of weights, and 477 MB a stream |
+| Video memory | 114 MB of weights, and 264 MB a stream, 242 of them the attention's keys and values |
 
 Between 4 and 11 s into a load, this GPU often ran the matrix products up to a
 hundred times slower for a second or two, whatever the audio, the queue, the

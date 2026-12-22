@@ -1,9 +1,9 @@
 //! The network on a GPU, through Vulkan. The weights are the int8 rows the CPU
 //! engine multiplies, turned back and widened to half floats, which GPUs
-//! multiply twice as fast as floats; keys, values and activations are half
-//! floats too, sums and the Mamba states floats. The band encoders stay on the
-//! CPU; everything after them, the decoders included, is one submission a
-//! call.
+//! multiply twice as fast as floats; activations are half floats too, sums and
+//! the Mamba states floats, past keys and values int8 per head with a scale.
+//! The band encoders stay on the CPU; everything after them, the decoders
+//! included, is one submission a call.
 
 mod device;
 
@@ -376,8 +376,12 @@ impl Loader<'_> {
     }
 }
 
-/// A stream's state of one block: the attention's keys and values,
-/// `[band][head][SLOTS][HEAD_DIM]` halves each, or the time Mamba's past
+/// Bytes of an attention block's past keys, `[band][head][SLOTS][HEAD_DIM]`,
+/// and of its values.
+const PAST: usize = BANDS * HEADS * SLOTS * HEAD_DIM;
+
+/// A stream's state of one block: the attention's [`PAST`] keys, and as many
+/// values followed by both's scales, `[band][head][SLOTS][2]` floats; or the time Mamba's past
 /// inputs, `[TAIL][band][INNER]` halves, and states, `[band][INNER][STATES]`
 /// floats.
 type Kept = [u64; 2];
@@ -494,8 +498,8 @@ impl Parts {
             .iter()
             .map(|block| match block {
                 Block::Attention { .. } => {
-                    let past = BANDS * HEADS * SLOTS * HEAD_DIM * HALF;
-                    [rooms.take(past), rooms.take(past)]
+                    let scales = BANDS * HEADS * SLOTS * 2 * FLOAT;
+                    [rooms.take(PAST), rooms.take(PAST + scales)]
                 }
                 Block::Mamba(_) => [
                     rooms.take(TAIL * BANDS * INNER * HALF),
@@ -836,9 +840,10 @@ impl Gpu {
                     self.part(p.wide),
                     self.part(keys),
                     self.part(values),
+                    self.part(values) + PAST as u64,
                     self.part(p.inner),
                 ];
-                let push = Push::new(&past[..4], &[qkv.1]);
+                let push = Push::new(&past[..5], &[qkv.1]);
                 c.dispatch(Shader::Remember as usize, &push, [tokens, 1, 1]);
                 c.barrier();
                 let push = Push::new(&past, &[qkv.1, frames]);

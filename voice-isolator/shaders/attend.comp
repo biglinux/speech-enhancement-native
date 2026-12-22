@@ -8,8 +8,9 @@ layout(local_size_x = 64) in;
 layout(push_constant) uniform Push {
     Position now;
     Half4 qkv;
-    Half4 keys;
-    Half4 values;
+    Bytes16 keys;
+    Bytes4 values;
+    Scales scales;
     Half4 o;
     uint stride;
     uint frames;
@@ -22,7 +23,7 @@ void main() {
     uint i = gl_LocalInvocationID.x;
     uint b = gl_WorkGroupID.x, h = gl_WorkGroupID.y, f0 = gl_WorkGroupID.z * 4;
     uint n = min(frames - f0, 4);
-    uint past = (b * 8 + h) * SLOTS * 16;
+    uint past = (b * 8 + h) * SLOTS;
     uint query = (f0 * BANDS + b) * stride + h * 16;
     uvec4 newest = (uvec4(now.slot + f0) + uvec4(0, 1, 2, 3)) % SLOTS;
     uvec4 seen = min(uvec4(now.seen + f0) + uvec4(0, 1, 2, 3), uvec4(WINDOW));
@@ -37,10 +38,14 @@ void main() {
     vec4 peak = vec4(-1e30);
     for (uint slot = i; slot < SLOTS; slot += 64) {
         vec4 score = vec4(0);
-        [[unroll]] for (uint d = 0; d < 16; d++) {
-            f16vec4 k = keys.v[past + slot * 16 + d];
-            score += vec4(f16vec4(dot(q[0][d], k), dot(q[1][d], k), dot(q[2][d], k), dot(q[3][d], k)));
+        [[unroll]] for (uint d = 0; d < 16; d += 4) {
+            uvec4 bytes = keys.v[(past + slot) * 4 + d / 4];
+            [[unroll]] for (uint e = 0; e < 4; e++) {
+                f16vec4 k = f16vec4(unpackSnorm4x8(bytes[e]));
+                score += vec4(f16vec4(dot(q[0][d + e], k), dot(q[1][d + e], k), dot(q[2][d + e], k), dot(q[3][d + e], k)));
+            }
         }
+        score *= scales.v[past + slot].x;
         uvec4 age = (newest + SLOTS - slot) % SLOTS;
         score = mix(vec4(-1e30), score * 0.125, lessThan(age, seen));
         peak = max(peak, score);
@@ -56,10 +61,11 @@ void main() {
     barrier();
     vec4 total = vec4(0);
     for (uint slot = i; slot < SLOTS; slot += 64) {
+        float scale = scales.v[past + slot].y;
         [[unroll]] for (uint f = 0; f < 4; f++) {
             float w = exp(max(weight[f][slot] - peak[f], -100.0));
             w = w < 1e-30 ? 0.0 : w;
-            weight[f][slot] = w;
+            weight[f][slot] = w * scale;
             total[f] += w;
         }
     }
@@ -75,7 +81,7 @@ void main() {
     vec4 sum = vec4(0);
     if (f < n) {
         for (uint slot = 0; slot < SLOTS; slot++) {
-            sum += weight[f][slot] * vec4(values.v[past + slot * 16 + d]);
+            sum += weight[f][slot] * unpackSnorm4x8(values.v[(past + slot) * 16 + d]);
         }
         sum /= total[f];
     }
