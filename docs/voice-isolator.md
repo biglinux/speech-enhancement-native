@@ -227,12 +227,16 @@ columns instead of 64 take 4% more off on the GTX and add 2% on the Radeon, for
 longer sums in half floats; reading the inputs without shared memory, or 2
 tokens and 8 rows an invocation, is slower on both.
 
-A past of 6 s instead of 12 takes 13% off the Radeon's call, 16 to 24% when
-others fill its memory, and nothing off the GTX's. On a minute of speech in four
-mixes of noise it came within 0.1 dB of 12 s against the clean speech, but it is
-not the model that was trained. Stopping in silence, by a voice detector and
-with 40 ms of the delay as warning, lost 280 to 380 ms of a quiet start in every
-mix.
+An integrated GPU attends to the last 6 s instead of the 12 the model was
+trained with, and any other to all 12. That takes 13% off the Radeon's call, 16
+to 24% when others fill its memory, and 110 MB of it; the GTX would gain
+nothing. On a minute of speech in four mixes of noise the output came within 0.1
+dB of that of 12 s against the clean speech, and at worst 1.5 dB below it for a
+second.
+
+Stopping in silence, by a voice detector with 40 ms of the delay as warning,
+muted up to 70 ms of a start, 17 dB or more below the speech, and once let a
+burst of noise through as it resumed.
 
 An integrated GPU has some memory of its own, 512 MB on both laptops, which the
 desktop shares; what does not fit goes to the rest of the memory. There the

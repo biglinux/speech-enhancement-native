@@ -21,8 +21,21 @@ use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Positions the attention past holds, as `SLOTS` of the shaders.
-const SLOTS: usize = (WINDOW + MAX_FRAMES).next_multiple_of(64);
+/// Positions the attention's past holds for a `window`, as `SLOTS` of the shaders.
+fn slots(window: usize) -> usize {
+    (window + MAX_FRAMES).next_multiple_of(64)
+}
+
+/// Frames the attention sees on `device`. An integrated GPU reads the past from
+/// the memory the processor uses too, and slowly: it sees half of [`WINDOW`],
+/// which speech in noise came out of as well.
+fn history(device: &Device) -> usize {
+    if device.integrated() {
+        WINDOW / 2
+    } else {
+        WINDOW
+    }
+}
 /// Frames of the time convolution's inputs, as `TAIL` of the shaders.
 const TAIL: usize = 16;
 /// Tokens and rows one workgroup of a product takes, and the columns of one of
@@ -388,9 +401,11 @@ impl Loader<'_> {
     }
 }
 
-/// Bytes of an attention block's past keys, `[band][head][SLOTS][HEAD_DIM]`,
-/// and of its values, `[band][head][SLOTS / 16][HEAD_DIM][16]`.
-const PAST: usize = BANDS * HEADS * SLOTS * HEAD_DIM;
+/// Bytes of an attention block's past keys, `[band][head][slot][HEAD_DIM]`, and
+/// of its values, `[band][head][slot / 16][HEAD_DIM][16]`.
+fn past_size(window: usize) -> usize {
+    BANDS * HEADS * slots(window) * HEAD_DIM
+}
 
 /// Bytes of the time Mamba's past inputs, `[TAIL][band][INNER]` halves.
 const PAST_INPUTS: usize = TAIL * BANDS * INNER * HALF;
@@ -398,7 +413,7 @@ const PAST_INPUTS: usize = TAIL * BANDS * INNER * HALF;
 /// The GPU [`Backbone::load`] would open.
 pub fn device_name() -> Result<String, String> {
     check_f16c()?;
-    Ok(Device::open(&[], &[])?.name())
+    Ok(Device::open()?.name())
 }
 
 fn check_f16c() -> Result<(), String> {
@@ -412,6 +427,8 @@ fn check_f16c() -> Result<(), String> {
 /// The network's weights on a GPU, shared by its streams.
 pub struct Backbone {
     device: Arc<Device>,
+    /// Frames the attention sees.
+    pub window: usize,
     weights: Buffer,
     /// The first stream's memory, taken before the weights': of an integrated GPU's
     /// few hundred MB of its own, what comes last may get none, and the memory
@@ -431,7 +448,10 @@ impl Backbone {
     /// Opens a GPU and moves the weights there.
     pub fn load(t: &Tensors, edges: &Weights) -> Result<Self, String> {
         check_f16c()?;
-        let device = Device::open(SHADERS, &[Shader::Matmul as usize])?;
+        let mut device = Device::open()?;
+        let window = history(&device);
+        device.compile(SHADERS, &[Shader::Matmul as usize], window as u32)?;
+        let device = Arc::new(device);
         let mut l = Loader {
             t,
             packed: Packed::default(),
@@ -465,7 +485,7 @@ impl Backbone {
             .packed
             .float(&[&edges.decoder_scale[..], &edges.decoder_shift[..]].concat());
 
-        let first = Mutex::new(Some(Memory::new(&device, &blocks, MAX_FRAMES)?));
+        let first = Mutex::new(Some(Memory::new(&device, &blocks, window, MAX_FRAMES)?));
         let packed = l.packed.0;
         let weights = Buffer::new(&device, packed.len(), Place::Device)?;
         let mut staging = Buffer::new(&device, packed.len(), Place::Upload)?;
@@ -483,6 +503,7 @@ impl Backbone {
         };
         Ok(Self {
             device,
+            window,
             weights,
             first,
             blocks,
@@ -498,19 +519,26 @@ impl Backbone {
 struct Memory {
     /// What the passes of a call hand on, laid out as [`Parts`].
     passes: Buffer,
-    /// What each block keeps between calls: the attention's [`PAST`] keys, as many
-    /// values and both's scales, `[band][head][SLOTS][2]` floats; or the time
+    /// What each block keeps between calls: the attention's keys, as many
+    /// values ([`past_size`]) and both's scales, `[band][head][slot][2]` floats; or the time
     /// Mamba's [`PAST_INPUTS`] and states, `[band][INNER][STATES]` floats. A buffer
     /// each: one that does not fit the GPU's own memory goes outside it whole.
     kept: Vec<Buffer>,
 }
 
 impl Memory {
-    fn new(device: &Arc<Device>, blocks: &[Block], capacity: usize) -> Result<Self, String> {
+    fn new(
+        device: &Arc<Device>,
+        blocks: &[Block],
+        window: usize,
+        capacity: usize,
+    ) -> Result<Self, String> {
         let passes = Buffer::new(device, Parts::plan(capacity).1, Place::Device)?;
         let kept = blocks.iter().map(|block| {
             let size = match block {
-                Block::Attention { .. } => 2 * PAST + BANDS * HEADS * SLOTS * 2 * FLOAT,
+                Block::Attention { .. } => {
+                    2 * past_size(window) + BANDS * HEADS * slots(window) * 2 * FLOAT
+                }
                 Block::Mamba(_) => PAST_INPUTS + BANDS * INNER * STATES * FLOAT,
             };
             Buffer::new(device, size, Place::Device)
@@ -623,7 +651,7 @@ impl Gpu {
             .take();
         let memory = match first {
             Some(memory) => memory,
-            None => Memory::new(device, &backbone.blocks, capacity)?,
+            None => Memory::new(device, &backbone.blocks, backbone.window, capacity)?,
         };
         Ok(Self {
             commands: Commands::new(device, 1 + capacity)?,
@@ -672,12 +700,13 @@ impl Gpu {
         let frames = spectra.len() / BINS;
         assert!((1..=self.capacity).contains(&frames) && raw.len() >= frames * BINS * 4);
         let p = self.position;
+        let window = self.backbone.window;
         self.upload.write(
             0,
             &[
-                (p % SLOTS as u64) as u32,
+                (p % slots(window) as u64) as u32,
                 (p % TAIL as u64) as u32,
-                (p + 1).min(WINDOW as u64) as u32,
+                (p + 1).min(window as u64) as u32,
                 0,
             ],
         );
@@ -893,13 +922,14 @@ impl Gpu {
             self.product(&layer.qkv, normed, qkv, tokens, false);
             c.barrier();
             if let Some(kept) = kept {
-                let values = kept.address + PAST as u64;
+                let size = past_size(self.backbone.window) as u64;
+                let values = kept.address + size;
                 let past = [
                     self.upload.address,
                     self.part(p.wide),
                     kept.address,
                     values,
-                    values + PAST as u64,
+                    values + size,
                     self.part(p.inner),
                 ];
                 let push = Push::new(&past[..5], &[qkv.1]);

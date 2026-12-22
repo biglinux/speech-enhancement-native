@@ -341,8 +341,9 @@ mod tests {
             .ok()
     }
 
-    // The CPU engine is the oracle, past the attention window's length, where
-    // the past wraps, and for calls of any number of frames.
+    // The CPU engine is the oracle, for calls of any number of frames, and past
+    // the attention window's length, where the past wraps, on a GPU that sees as
+    // far back.
     #[test]
     fn gpu_agrees_with_cpu() {
         let Some(gpu) = synthetic_gpu_model() else {
@@ -350,7 +351,13 @@ mod tests {
         };
         let cpu = synthetic_model();
         let mut input = noisy_speech().repeat(5);
-        input.truncate((WINDOW + 8 * MAX_FRAMES) * HOP);
+        let window = gpu.gpu.as_ref().unwrap().window;
+        let frames = if window < WINDOW {
+            window
+        } else {
+            WINDOW + 8 * MAX_FRAMES
+        };
+        input.truncate(frames * HOP);
         let want = stream(&cpu, &input, 48_000, 8, 4);
         // What the network took from the input, against what it should have.
         let agreement = |out: &[f32], from: usize, to: usize| {

@@ -32,10 +32,8 @@ pub struct Device {
 }
 
 impl Device {
-    /// Opens the fastest kind of GPU that has what the shaders need, with a
-    /// pipeline for each of `shaders`, SPIR-V; those numbered in `full` get full
-    /// subgroups.
-    pub fn open(shaders: &[&[u8]], full: &[usize]) -> Result<Arc<Self>, String> {
+    /// Opens the fastest kind of GPU that has what the shaders need.
+    pub fn open() -> Result<Self, String> {
         // SAFETY: the system's Vulkan loader, which other programs load too.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -78,16 +76,27 @@ impl Device {
         // SAFETY: `info` and what it points to outlive the call.
         this.layout = unsafe { this.device.create_pipeline_layout(&info, None) }
             .map_err(failed("creating a pipeline layout"))?;
+        Ok(this)
+    }
+
+    /// Makes a pipeline of each of `shaders`, SPIR-V, with `constant` as their
+    /// specialization constant 0; those numbered in `full` get full subgroups.
+    pub fn compile(
+        &mut self,
+        shaders: &[&[u8]],
+        full: &[usize],
+        constant: u32,
+    ) -> Result<(), String> {
         for (i, code) in shaders.iter().enumerate() {
             let flags = if full.contains(&i) {
                 vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
             } else {
                 vk::PipelineShaderStageCreateFlags::empty()
             };
-            let pipeline = this.pipeline(code, flags)?;
-            this.pipelines.push(pipeline);
+            let pipeline = self.pipeline(code, flags, constant)?;
+            self.pipelines.push(pipeline);
         }
-        Ok(Arc::new(this))
+        Ok(())
     }
 
     pub fn name(&self) -> String {
@@ -100,6 +109,13 @@ impl Device {
     pub fn vendor(&self) -> u32 {
         // SAFETY: `physical` is this instance's.
         unsafe { self.instance.get_physical_device_properties(self.physical) }.vendor_id
+    }
+
+    /// Whether the GPU shares the processor's memory.
+    pub fn integrated(&self) -> bool {
+        // SAFETY: `physical` is this instance's.
+        let p = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        p.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
     }
 
     /// A GPU, discrete before integrated, and its compute queue family, one
@@ -218,10 +234,16 @@ impl Device {
         &self,
         code: &[u8],
         flags: vk::PipelineShaderStageCreateFlags,
+        constant: u32,
     ) -> Result<vk::Pipeline, String> {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))
             .map_err(|e| format!("a shader: {e}"))?;
         let info = vk::ShaderModuleCreateInfo::default().code(&words);
+        let value = constant.to_ne_bytes();
+        let entry = [vk::SpecializationMapEntry::default().size(value.len())];
+        let constants = vk::SpecializationInfo::default()
+            .map_entries(&entry)
+            .data(&value);
         // SAFETY: `glslc` compiled `code`; the module outlives the pipeline's
         // creation, which is all that reads it.
         unsafe {
@@ -233,7 +255,8 @@ impl Device {
                 .flags(flags)
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
-                .name(c"main");
+                .name(c"main")
+                .specialization_info(&constants);
             let info = [vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(self.layout)];
