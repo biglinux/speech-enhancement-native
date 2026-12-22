@@ -192,15 +192,16 @@ Mesa's. On the GTX 1660 Ti, at 30 ms a call:
 | Board power | 48 to 65 W, by the clocks the driver picks, against 35 W idle |
 | Video memory | 114 MB of weights, and 264 MB a stream, 242 of them the attention's keys and values |
 
-Between 4 and 11 s into a load, this GPU often ran the matrix products up to a
-hundred times slower for a second or two, whatever the audio, the queue, the
-memory they read or its priority. The clocks it reported stayed up and no other
-program was at work; the cause is unknown. The longer a shader's loop, the
-worse: with the products' loop unrolled over 16 columns by 8 rows, a 12 ms call
-took 480 ms and the voice broke up for half a second, in every run in which it
-happened. The loop is therefore 2 columns by 4 rows, for a third more GPU time a
-call, and the plugin computes 30 ms at a time with room for 50: 10 runs out of
-10 without a gap, where 40 ms with room for 40 gave 7 out of 8 one of 34 ms.
+Between 4 and 11 s into a load, this GPU often runs a few calls up to a hundred
+times slower. With driver 620.85 it follows a recompilation: on an idle machine
+a thread of the driver compiles for some 4 s, and the first calls after it take
+140 to 230 ms instead of 12. Neither a warm shader cache nor
+`VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT` prevents it. The faster the
+products' shader, the longer the break: `matmul_shared.comp`, unrolled or not,
+takes a call of 30 ms from 10.7 to 6.9 ms and the board from 45 to 38 W, and
+broke the voice up for 350 to 400 ms in 5 out of 5 loads that recompiled, where
+`matmul.comp` lost at most 77 ms. NVIDIA's GPUs therefore keep the latter, and
+the plugin computes 30 ms at a time with room for 50.
 
 On the 5700U's Radeon, 8 compute units that share the laptop's memory, 80 ms
 take 33 ms and 30 ms take 29: the attention reads its whole past, 230 MB, once a
