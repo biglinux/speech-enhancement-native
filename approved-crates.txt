@@ -1,3 +1,4 @@
+ash
 autocfg
 block-buffer
 cfg-if
@@ -8,6 +9,7 @@ digest
 hybrid-array
 itoa
 libc
+libloading
 memchr
 num-complex
 num-integer
@@ -27,4 +29,5 @@ syn
 transpose
 typenum
 unicode-ident
+windows-link
 zmij
