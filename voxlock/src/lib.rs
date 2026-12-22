@@ -21,6 +21,7 @@ mod enroll;
 mod ladspa;
 mod math;
 mod placement;
+mod presence;
 mod separator;
 mod stream;
 mod voice_source;

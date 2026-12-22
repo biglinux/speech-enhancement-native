@@ -1,8 +1,8 @@
 //! W8A16 linear layer: int8 weights with one scale per output row, int16
 //! activations with one scale per input vector, exact i32 sums
 //! (`crate::matmul_w8a16`) and an f32 bias, or asymmetric uint8 activations
-//! instead (`crate::matmul_w8a8`, AVX-VNNI), which [`Linear::rotated`] takes
-//! after a Hadamard rotation ([`crate::rotation`]).
+//! instead (`crate::matmul_w8a8`), of 8 bits with AVX-VNNI and of 7 without it,
+//! which a rotated layer takes after a Hadamard rotation ([`crate::rotation`]).
 
 /// Columns whose int16 product sums exactly in i32: 1024 · 127 · 16383 < 2³¹. A
 /// wider layer sums such parts in f32, each with its own activation scale.
@@ -16,6 +16,8 @@ pub struct Linear {
     w: Vec<i8>,
     /// Row sums of the int8 weights of a uint8 layer, empty otherwise.
     sums: Vec<i32>,
+    /// The greatest activation of a uint8 layer.
+    peak: u8,
     /// Whether the rows are rotated, so each input is too before it is
     /// quantized.
     rotated: bool,
@@ -110,8 +112,8 @@ impl Int8 {
 
 impl Linear {
     /// `bias` has one value per row, or none. `uint8` takes asymmetric uint8
-    /// activations, which needs AVX-VNNI to be fast, and at most 4096 columns;
-    /// else int16.
+    /// activations, of as many bits as [`crate::fast_peak`] tells, and at most
+    /// 4096 columns; else int16.
     ///
     /// # Panics
     /// If `m` is not `rows × cols` values with a scale per row, has no rows or
@@ -152,6 +154,7 @@ impl Linear {
         Self {
             w,
             sums,
+            peak: crate::fast_peak(),
             scale,
             bias,
             rotated: false,
@@ -171,6 +174,20 @@ impl Linear {
     /// [`crate::rotation::rotate`] takes.
     #[must_use]
     pub fn rotated(m: &Int8, bias: Vec<f32>) -> Self {
+        Self::turned(m, bias, crate::simd_levels().avx_vnni)
+    }
+
+    /// As [`Linear::rotated`], with uint8 activations on every CPU: about as fast
+    /// as with AVX-VNNI where the CPU lacks it, for a coarser activation.
+    ///
+    /// # Panics
+    /// As [`Linear::rotated`] does.
+    #[must_use]
+    pub fn rotated_uint8(m: &Int8, bias: Vec<f32>) -> Self {
+        Self::turned(m, bias, true)
+    }
+
+    fn turned(m: &Int8, bias: Vec<f32>, uint8: bool) -> Self {
         assert!(
             m.cols.is_power_of_two() && (8..=crate::rotation::MAX_LEN).contains(&m.cols),
             "a rotated layer of {} columns",
@@ -178,7 +195,7 @@ impl Linear {
         );
         Self {
             rotated: true,
-            ..Self::new(m, bias, crate::simd_levels().avx_vnni)
+            ..Self::new(m, bias, uint8)
         }
     }
 
@@ -271,9 +288,9 @@ impl Linear {
                 let q = &mut work.q8[v * cols_p..(v + 1) * cols_p];
                 let input = &x[v * xs..v * xs + self.cols];
                 (work.sx[v], work.zero[v]) = if self.rotated {
-                    crate::rotation::quantize_rotated(input, &mut work.turned, q)
+                    crate::rotation::quantize_rotated(input, &mut work.turned, q, self.peak)
                 } else {
-                    crate::quantize_u8(input, q)
+                    crate::quantize_u8(input, q, self.peak)
                 };
                 // Zero weights pad the columns, so any padding value works.
                 q[self.cols..].fill(0);
@@ -290,6 +307,7 @@ impl Linear {
                 &work.zero[..n],
                 rows_p,
                 cols_p,
+                self.peak,
             );
         }
         if !self.bias.is_empty() {
@@ -307,16 +325,16 @@ mod tests {
     use super::*;
 
     /// `W·x + b` in f64 over the weights and input as the layer quantizes them:
-    /// int8 per row, then int16 per vector or asymmetric uint8.
-    fn dequantized(w: &[f32], b: &[f32], x: &[f32], cols: usize, uint8: bool) -> Vec<f64> {
-        let xq: Vec<f64> = if uint8 {
+    /// int8 per row, then asymmetric uint8 up to `peak` per vector, or int16.
+    fn dequantized(w: &[f32], b: &[f32], x: &[f32], cols: usize, peak: Option<u8>) -> Vec<f64> {
+        let xq: Vec<f64> = if let Some(peak) = peak.map(f32::from) {
             let lo = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
             let hi = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-            let scale = (hi - lo) / 255.0;
+            let scale = (hi - lo) / peak;
             let zero = (-lo / scale).round();
             x.iter()
                 .map(|&v| {
-                    let q = ((v / scale).round() + zero).clamp(0.0, 255.0);
+                    let q = ((v / scale).round() + zero).clamp(0.0, peak);
                     f64::from(q - zero) * f64::from(scale)
                 })
                 .collect()
@@ -361,18 +379,23 @@ mod tests {
             .map(|i| (i as f32 - 4.0) / 3.0 * if i % 2 == 0 { 1.0 } else { -0.5 })
             .collect();
         let bias: Vec<f32> = (0..rows).map(|r| r as f32).collect();
-        for uint8 in [false, true] {
-            let layer = Linear::new(&Int8::quantize(&w, rows, cols), bias.clone(), uint8);
+        for peak in [None, Some(255), Some(127)] {
+            let mut layer = Linear::new(
+                &Int8::quantize(&w, rows, cols),
+                bias.clone(),
+                peak.is_some(),
+            );
+            layer.peak = peak.unwrap_or_default();
             let ys = 16;
             let mut y = vec![0.0; n * ys];
             layer.apply(&x, cols, &mut y, ys, n, &mut Work::new(n, cols, rows));
             for v in 0..n {
-                let want = dequantized(&w, &bias, &x[v * cols..(v + 1) * cols], cols, uint8);
+                let want = dequantized(&w, &bias, &x[v * cols..(v + 1) * cols], cols, peak);
                 for r in 0..rows {
                     let got = f64::from(y[v * ys + r]);
                     assert!(
                         (got - want[r]).abs() < 1e-5 * want[r].abs().max(1.0),
-                        "uint8 {uint8} cols {cols} vector {v} row {r}: {got} vs {}",
+                        "uint8 {peak:?} cols {cols} vector {v} row {r}: {got} vs {}",
                         want[r]
                     );
                 }
@@ -382,7 +405,7 @@ mod tests {
 
     /// A rotated layer gives the exact product of its rotated int8 rows and its
     /// input rotated and quantized, uint8 as [`crate::rotation::quantize_rotated`]
-    /// makes it or int16, and either stays near the plain product.
+    /// makes it, of 8 bits or 7, or int16, and either stays near the plain product.
     #[test]
     fn rotated_layer_keeps_the_product() {
         let (rows, cols, n) = (16, 512, 3);
@@ -407,9 +430,13 @@ mod tests {
             rotated: true,
             ..Linear::new(&m, bias.clone(), false)
         };
-        let mut layers = vec![(int16, false)];
-        if crate::simd_levels().avx_vnni {
-            layers.push((Linear::rotated(&m, bias.clone()), true));
+        let mut layers = vec![(int16, None)];
+        for peak in [255, 127] {
+            let layer = Linear {
+                peak,
+                ..Linear::rotated_uint8(&m, bias.clone())
+            };
+            layers.push((layer, Some(peak)));
         }
         let norm = |v: &[f32]| {
             v.iter()
@@ -417,16 +444,16 @@ mod tests {
                 .sum::<f64>()
                 .sqrt()
         };
-        for (layer, uint8) in layers {
+        for (layer, peak) in layers {
             let ys = 16;
             let mut y = vec![0.0; n * ys];
             layer.apply(&x, cols, &mut y, ys, n, &mut Work::new(n, cols, rows));
             let (mut scratch, mut q) = (vec![0.0; cols], vec![0u8; cols]);
             for v in 0..n {
                 let input = &x[v * cols..(v + 1) * cols];
-                let exact: Vec<f64> = if uint8 {
+                let exact: Vec<f64> = if let Some(peak) = peak {
                     let (scale, zero) =
-                        crate::rotation::quantize_rotated(input, &mut scratch, &mut q);
+                        crate::rotation::quantize_rotated(input, &mut scratch, &mut q, peak);
                     (0..rows)
                         .map(|r| {
                             let dot: f64 = m.q[r * cols..(r + 1) * cols]
@@ -440,7 +467,7 @@ mod tests {
                 } else {
                     let mut turned_x = input.to_vec();
                     crate::rotation::rotate(&mut turned_x);
-                    dequantized(&turned, &bias, &turned_x, cols, false)
+                    dequantized(&turned, &bias, &turned_x, cols, None)
                 };
                 for r in 0..rows {
                     let got = f64::from(y[v * ys + r]);
@@ -452,7 +479,7 @@ mod tests {
                         + f64::from(bias[r]);
                     assert!(
                         (got - exact[r]).abs() < 1e-5 * exact[r].abs().max(1.0),
-                        "uint8 {uint8} row {r}: {got} vs {}",
+                        "uint8 {peak:?} row {r}: {got} vs {}",
                         exact[r]
                     );
                     // Within 1% of the product's Cauchy–Schwarz bound, which a
@@ -460,7 +487,7 @@ mod tests {
                     let bound = 0.01 * norm(&w[r * cols..(r + 1) * cols]) * norm(input);
                     assert!(
                         (got - plain).abs() < bound,
-                        "uint8 {uint8} row {r}: {got} vs {plain}"
+                        "uint8 {peak:?} row {r}: {got} vs {plain}"
                     );
                 }
             }
