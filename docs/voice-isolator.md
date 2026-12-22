@@ -180,7 +180,8 @@ for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
 weights are shared by the streams of a model.
 
 It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, bytes in storage,
-subgroup arithmetic, buffer device addresses and `VK_KHR_external_fence_fd`,
+full subgroups of 4 to 64 invocations with arithmetic and quad operations,
+buffer device addresses and `VK_KHR_external_fence_fd`,
 and a CPU with F16C. It prefers a discrete GPU to an integrated one. It has run
 on a GTX 1660 Ti with NVIDIA's driver and on a Ryzen 7 5700U's Radeon with
 Mesa's. On the GTX 1660 Ti, at 30 ms a call:
@@ -188,7 +189,7 @@ Mesa's. On the GTX 1660 Ti, at 30 ms a call:
 | | |
 |---|---|
 | CPU per minute of audio | 2 s, against 139 to 143 s on the CPU |
-| GPU use | about 25%, 7 ms a call |
+| GPU use | about 22%, 6.3 ms a call |
 | Board power | 42 W, against 35 W idle |
 | Video memory | 114 MB of weights, and 264 MB a stream, 242 of them the attention's keys and values |
 
@@ -196,25 +197,31 @@ A call's commands are recorded once for each number of frames and submitted
 again, which NVIDIA's driver needs. With commands recorded anew each call,
 driver 620.85 on an idle machine swapped in other shaders 5 to 13 s into the
 use, after which it recompiled them: three calls took 150 to 310 ms instead of
-7 and the voice broke up for 350 to 440 ms, in 6 loads out of 7. Neither a warm
+7, and the voice broke up for 350 to 440 ms, in 6 loads out of 7. Neither a warm
 shader cache, a wait before the first call nor
 `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT` prevented it. Recorded once, it
 happened in none of 15.
 
-On the 5700U's Radeon, 8 compute units that share the laptop's memory, 80 ms
-take 33 ms and 30 ms take 29: the attention reads its whole past, 230 MB, once a
-call whatever the frames. Live, in the power-saving profile, that is 64% of the
-GPU, 15 W for the whole processor and 3.2 s of CPU per minute of audio, without
-a gap, and none with a compressor on every core either; four processes that do
-nothing but copy memory cost it 4 to 6 gaps of some 10 ms in 13 s. Three things
-decide the speed there:
+On the 5700U's Radeon, 8 compute units that share the laptop's memory, a call's
+passes take 19 ms for 30 ms of audio, 21 for 40 and 32 for 80. The attention's
+6.3 are the same whatever the frames: it reads its whole past, 230 MB, once a
+call, and an eighth of its arithmetic takes as long. Live, in the power-saving
+profile, 30 ms a call are 60% of the GPU, 15 W for the whole processor and 3.3 s
+of CPU per minute of audio, without a gap; four
+processes that do nothing but copy memory cost it short ones. Four things decide the speed there:
 
+- Waves at once. The products are bound by their arithmetic, and one wave alone
+  cannot keep a SIMD unit busy: 1 workgroup of multiplications takes 134 us, 36
+  take 153. 4 tokens an invocation, in 64 registers, beat 8 and 12.
 - Registers. A loop unrolled until it holds all 256 of them leaves one wave a
   SIMD unit, waiting for memory: the attention took nine times as long.
 - Banks of the shared memory. Invocations that read 128 bytes apart meet in one
   bank and queue: side by side, the products took a third less.
 - Addresses. Each computed 64-bit address costs as much as several
   multiplications; constant offsets from a moving pointer are free.
+
+The products load each weight once for the four invocations that use it, which
+takes 5% off a call on the GTX 1660 Ti and 4% on the Radeon.
 
 NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
 call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both

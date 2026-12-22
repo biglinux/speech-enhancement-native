@@ -25,9 +25,11 @@ use std::sync::Arc;
 const SLOTS: usize = (WINDOW + MAX_FRAMES).next_multiple_of(64);
 /// Frames of the time convolution's inputs, as `TAIL` of the shaders.
 const TAIL: usize = 16;
-/// Tokens and rows one workgroup of a product takes, as `matmul.comp` has them.
-const PRODUCT_TOKENS: usize = 32;
+/// Tokens and rows one workgroup of a product takes, and the columns of one of
+/// its steps, as `matmul.comp` has them.
+const PRODUCT_TOKENS: usize = 16;
 const PRODUCT_ROWS: usize = 64;
+const PRODUCT_STEP: usize = 64;
 /// Channels one workgroup of a convolution or a scan takes.
 const CHANNELS: usize = 256;
 const HALF: usize = 2;
@@ -209,7 +211,9 @@ impl Loader<'_> {
     }
 
     fn matrix(&mut self, w: &[f32], bias: &[f32], rows: usize, cols: usize) -> Matrix {
-        assert!(rows.is_multiple_of(4) && cols.is_multiple_of(4) && w.len() == rows * cols);
+        assert!(
+            rows.is_multiple_of(4) && cols.is_multiple_of(PRODUCT_STEP) && w.len() == rows * cols
+        );
         let mut packed = Vec::with_capacity(w.len());
         for r in (0..rows).step_by(4) {
             for c in (0..cols).step_by(4) {
@@ -397,7 +401,7 @@ type Kept = [u64; 2];
 /// The GPU [`Backbone::load`] would open.
 pub fn device_name() -> Result<String, String> {
     check_f16c()?;
-    Ok(Device::open(&[])?.name())
+    Ok(Device::open(&[], &[])?.name())
 }
 
 fn check_f16c() -> Result<(), String> {
@@ -426,7 +430,7 @@ impl Backbone {
     /// Opens a GPU and moves the weights there.
     pub fn load(t: &Tensors, edges: &Weights) -> Result<Self, String> {
         check_f16c()?;
-        let device = Device::open(SHADERS)?;
+        let device = Device::open(SHADERS, &[Shader::Matmul as usize])?;
         let mut l = Loader {
             t,
             packed: Packed::default(),

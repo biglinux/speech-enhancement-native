@@ -436,7 +436,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 3] = [const { OnceLock::new() }; 3];
     // On four P-cores 40 ms take 26 ms to compute, 34 ms at the 99th
     // percentile, and 20 ms take 16 and 22: each gets its own length again. A
-    // GPU's 30 ms take 7 on a GTX 1660 Ti, 29 on a laptop's Radeon.
+    // GPU's 30 ms take 6 on a GTX 1660 Ti, 20 on a laptop's Radeon.
     let (inner, label, id, least_blocks, compute_blocks) = match index {
         0 => return &raw const DESC,
         1 => (

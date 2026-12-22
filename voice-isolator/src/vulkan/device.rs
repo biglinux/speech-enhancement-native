@@ -11,6 +11,8 @@ const TIMEOUT_MS: i32 = 2000;
 const SHARED_MEMORY: u32 = 22_528;
 /// Invocations of the largest workgroup; Vulkan promises only 128.
 const INVOCATIONS: u32 = 256;
+/// Invocations of `matmul.comp`'s workgroup, which full subgroups must divide.
+const FULL_SUBGROUP: u32 = 64;
 
 fn failed(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("Vulkan: {what}: {e}")
@@ -31,8 +33,9 @@ pub struct Device {
 
 impl Device {
     /// Opens the fastest kind of GPU that has what the shaders need, with a
-    /// pipeline for each of `shaders`, SPIR-V.
-    pub fn open(shaders: &[&[u8]]) -> Result<Arc<Self>, String> {
+    /// pipeline for each of `shaders`, SPIR-V; those numbered in `full` get full
+    /// subgroups.
+    pub fn open(shaders: &[&[u8]], full: &[usize]) -> Result<Arc<Self>, String> {
         // SAFETY: the system's Vulkan loader, which other programs load too.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -75,8 +78,13 @@ impl Device {
         // SAFETY: `info` and what it points to outlive the call.
         this.layout = unsafe { this.device.create_pipeline_layout(&info, None) }
             .map_err(failed("creating a pipeline layout"))?;
-        for code in shaders {
-            let pipeline = this.pipeline(code)?;
+        for (i, code) in shaders.iter().enumerate() {
+            let flags = if full.contains(&i) {
+                vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
+            } else {
+                vk::PipelineShaderStageCreateFlags::empty()
+            };
+            let pipeline = this.pipeline(code, flags)?;
             this.pipelines.push(pipeline);
         }
         Ok(Arc::new(this))
@@ -123,7 +131,7 @@ impl Device {
             .min_by_key(|&(rank, ..)| rank)
             .map(|(_, d, family)| (d, family))
             .ok_or_else(|| {
-                "no GPU with Vulkan 1.3, 16-bit floats, 8-bit storage, subgroup arithmetic, buffer addresses and exportable fences"
+                "no GPU with Vulkan 1.3, 16-bit floats, 8-bit storage, full subgroups, buffer addresses and exportable fences"
                     .into()
             })
     }
@@ -137,7 +145,10 @@ impl Device {
             .push_next(&mut v12)
             .push_next(&mut v13);
         let mut subgroups = vk::PhysicalDeviceVulkan11Properties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroups);
+        let mut sizes = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut subgroups)
+            .push_next(&mut sizes);
         // SAFETY: `d` is this instance's, and the chains outlive the calls.
         let extensions = unsafe {
             instance.get_physical_device_properties2(d, &mut properties);
@@ -154,12 +165,15 @@ impl Device {
                 .contains(vk::ShaderStageFlags::COMPUTE)
             && subgroups
                 .subgroup_supported_operations
-                .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::QUAD)
+            && sizes.min_subgroup_size >= 4
+            && sizes.max_subgroup_size <= FULL_SUBGROUP
             && v11.storage_buffer16_bit_access == vk::TRUE
             && v12.storage_buffer8_bit_access == vk::TRUE
             && v12.shader_float16 == vk::TRUE
             && v12.buffer_device_address == vk::TRUE
             && v13.synchronization2 == vk::TRUE
+            && v13.compute_full_subgroups == vk::TRUE
     }
 
     fn compute_family(instance: &ash::Instance, d: vk::PhysicalDevice) -> Option<u32> {
@@ -187,7 +201,9 @@ impl Device {
             .storage_buffer8_bit_access(true)
             .shader_float16(true)
             .buffer_device_address(true);
-        let mut v13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .compute_full_subgroups(true);
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
@@ -198,7 +214,11 @@ impl Device {
         unsafe { instance.create_device(physical, &info, None) }.map_err(failed("opening the GPU"))
     }
 
-    fn pipeline(&self, code: &[u8]) -> Result<vk::Pipeline, String> {
+    fn pipeline(
+        &self,
+        code: &[u8],
+        flags: vk::PipelineShaderStageCreateFlags,
+    ) -> Result<vk::Pipeline, String> {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))
             .map_err(|e| format!("a shader: {e}"))?;
         let info = vk::ShaderModuleCreateInfo::default().code(&words);
@@ -210,6 +230,7 @@ impl Device {
                 .create_shader_module(&info, None)
                 .map_err(failed("creating a shader"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default()
+                .flags(flags)
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
