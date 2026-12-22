@@ -14,6 +14,7 @@
 use crate::lanes::exp8_nonpositive;
 use crate::{BANDS, HEAD_DIM, HEADS, WIDTH, WINDOW};
 use std::arch::x86_64::*;
+use std::ops::Range;
 
 /// Slots of one key group: eight lanes of scores.
 const GROUP: usize = 8;
@@ -80,6 +81,8 @@ pub struct AttendScratch {
     low: Vec<u8>,
     high: Vec<u8>,
     query: Vec<i8>,
+    query_scales: Vec<f32>,
+    weight_scales: Vec<f32>,
     span: usize,
 }
 
@@ -93,6 +96,8 @@ impl AttendScratch {
             low: vec![0; frames * span],
             high: vec![0; frames * span],
             query: vec![0; frames * HEAD_DIM],
+            query_scales: vec![0.0; frames],
+            weight_scales: vec![0.0; frames],
             span,
         }
     }
@@ -177,63 +182,100 @@ impl AttentionPast {
         let groups = span.div_ceil(GROUP);
         assert!(groups * GROUP <= s.span && frames * s.span <= s.scores.len());
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let first_slot = (start % self.slots as u64) as usize;
         for h in 0..HEADS {
-            let keys = &self.keys[h * self.slots * HEAD_DIM..(h + 1) * self.slots * HEAD_DIM];
-            let values = &self.values[h * self.slots * HEAD_DIM..(h + 1) * self.slots * HEAD_DIM];
-            let key_scales = &self.key_scales[h * self.slots..(h + 1) * self.slots];
-            let value_scales = &self.value_scales[h * self.slots..(h + 1) * self.slots];
-            let key_sums = &self.key_sums[h * self.slots..(h + 1) * self.slots];
+            let head = Head {
+                keys: &self.keys[h * self.slots * HEAD_DIM..(h + 1) * self.slots * HEAD_DIM],
+                key_scales: &self.key_scales[h * self.slots..(h + 1) * self.slots],
+                key_sums: &self.key_sums[h * self.slots..(h + 1) * self.slots],
+                values: &self.values[h * self.slots * HEAD_DIM..(h + 1) * self.slots * HEAD_DIM],
+                value_scales: &self.value_scales[h * self.slots..(h + 1) * self.slots],
+                slots: self.slots,
+                first_slot,
+            };
             for f in 0..frames {
                 let q = &queries[f * WIDTH + h * HEAD_DIM..][..HEAD_DIM];
-                let query = &mut s.query[f * HEAD_DIM..(f + 1) * HEAD_DIM];
-                let qs = quantize_i8(q, query) * scale;
+                s.query_scales[f] =
+                    quantize_i8(q, &mut s.query[f * HEAD_DIM..(f + 1) * HEAD_DIM]) * scale;
+            }
+            if self.vnni {
+                // SAFETY: `simd_levels` found AVX2 and AVX-VNNI; the assert
+                // above gives every query a row of `groups` groups.
+                unsafe {
+                    head.scores_vnni(
+                        &s.query[..frames * HEAD_DIM],
+                        &s.query_scales[..frames],
+                        groups,
+                        &mut s.scores,
+                        s.span,
+                    );
+                }
+            }
+            for f in 0..frames {
                 let span = f * s.span..f * s.span + groups * GROUP;
                 let row = &mut s.scores[span.clone()];
-                if self.vnni {
-                    // SAFETY: `simd_levels` found AVX2 and AVX-VNNI.
-                    unsafe { self.scores_vnni(query, qs, keys, key_sums, key_scales, start, row) };
-                } else {
-                    self.scores(query, qs, keys, key_scales, start, row);
-                }
                 // Each query sees positions `p - WINDOW + 1 ..= p`.
                 let p = first + f as u64;
                 let lo = (p.saturating_sub(WINDOW as u64 - 1) - start) as usize;
                 let hi = (p - start) as usize;
-                let o = &mut out[f * WIDTH + h * HEAD_DIM..][..HEAD_DIM];
                 if self.vnni {
-                    let (low, high) = (&mut s.low[span.clone()], &mut s.high[span]);
-                    let weights = Weights::Bytes(low, high);
-                    let ws = self.softmax_weights(row, lo, hi, value_scales, start, weights);
-                    // SAFETY: `simd_levels` found AVX2 and AVX-VNNI.
-                    unsafe { self.weighted_sum_vnni(low, high, ws, values, start, o) };
+                    let weights = Weights::Bytes(&mut s.low[span.clone()], &mut s.high[span]);
+                    s.weight_scales[f] = head.softmax_weights(row, lo, hi, weights);
                 } else {
+                    let query = &s.query[f * HEAD_DIM..(f + 1) * HEAD_DIM];
+                    head.scores(query, s.query_scales[f], row);
                     let weights = &mut s.weights[span];
-                    let ws = self.softmax_weights(
-                        row,
-                        lo,
-                        hi,
-                        value_scales,
-                        start,
-                        Weights::Int16(weights),
-                    );
-                    self.weighted_sum(weights, ws, values, start, o);
+                    let ws = head.softmax_weights(row, lo, hi, Weights::Int16(weights));
+                    let o = &mut out[f * WIDTH + h * HEAD_DIM..][..HEAD_DIM];
+                    head.weighted_sum(weights, ws, o);
                 }
             }
+            if self.vnni {
+                // SAFETY: as above.
+                unsafe {
+                    head.weighted_sums_vnni(
+                        &s.low,
+                        &s.high,
+                        s.span,
+                        groups,
+                        &s.weight_scales[..frames],
+                        &mut out[h * HEAD_DIM..],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// One head's past as a call's queries read it: whole groups from
+/// `first_slot` on, around the end of the ring.
+struct Head<'a> {
+    keys: &'a [i8],
+    key_scales: &'a [f32],
+    key_sums: &'a [i32],
+    values: &'a [i8],
+    value_scales: &'a [f32],
+    /// A multiple of [`GROUP`], as `first_slot` is.
+    slots: usize,
+    first_slot: usize,
+}
+
+impl Head<'_> {
+    /// The slot `i` positions after the first group's start, `i < slots`.
+    #[inline]
+    fn slot(&self, i: usize) -> usize {
+        let slot = self.first_slot + i;
+        if slot >= self.slots {
+            slot - self.slots
+        } else {
+            slot
         }
     }
 
     /// The softmax of `row` over `lo..=hi`, zero elsewhere, each weight times
     /// its value's scale, as int16 into `weights`; returns their scale.
     #[target_feature(enable = "avx2,fma")]
-    fn softmax_weights(
-        &self,
-        row: &mut [f32],
-        lo: usize,
-        hi: usize,
-        value_scales: &[f32],
-        start: u64,
-        weights: Weights<'_>,
-    ) -> f32 {
+    fn softmax_weights(&self, row: &mut [f32], lo: usize, hi: usize, weights: Weights<'_>) -> f32 {
         row[..lo].fill(f32::NEG_INFINITY);
         row[hi + 1..].fill(f32::NEG_INFINITY);
         let mut peak = _mm256_set1_ps(f32::NEG_INFINITY);
@@ -247,13 +289,13 @@ impl AttentionPast {
         // weight.
         let (mut total, mut top) = (_mm256_setzero_ps(), _mm256_setzero_ps());
         for (g, chunk) in row.as_chunks_mut::<GROUP>().0.iter_mut().enumerate() {
-            let slot = ((start + (g * GROUP) as u64) % self.slots as u64) as usize;
+            let slot = self.slot(g * GROUP);
             // SAFETY: a chunk holds eight values, and a group's eight slots lie
             // inside `value_scales`, whose length is a multiple of eight.
             unsafe {
                 let e = exp8_nonpositive(_mm256_sub_ps(_mm256_loadu_ps(chunk.as_ptr()), peak));
                 total = _mm256_add_ps(total, e);
-                let w = _mm256_mul_ps(e, _mm256_loadu_ps(value_scales.as_ptr().add(slot)));
+                let w = _mm256_mul_ps(e, _mm256_loadu_ps(self.value_scales.as_ptr().add(slot)));
                 top = _mm256_max_ps(top, w);
                 _mm256_storeu_ps(chunk.as_mut_ptr(), w);
             }
@@ -288,18 +330,10 @@ impl AttentionPast {
         top / total / 32767.0
     }
 
-    /// Scores of one query (`q` int8, scale `qs`) against the groups from
-    /// position `start`, as many as `row` holds.
+    /// Scores of one query (`q` int8, scale `qs`) against as many groups as
+    /// `row` holds.
     #[target_feature(enable = "avx2,fma")]
-    fn scores(
-        &self,
-        q: &[i8],
-        qs: f32,
-        keys: &[i8],
-        key_scales: &[f32],
-        start: u64,
-        row: &mut [f32],
-    ) {
+    fn scores(&self, q: &[i8], qs: f32, row: &mut [f32]) {
         let groups = row.len() / GROUP;
         // Each quad of the query in every 64-bit lane: a 16-byte half of a
         // group's quad row holds four slots' four dimensions.
@@ -315,8 +349,8 @@ impl AttentionPast {
         let order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
         let qs = _mm256_set1_ps(qs);
         for g in 0..groups {
-            let slot = ((start + (g * GROUP) as u64) % self.slots as u64) as usize;
-            let group = &keys[slot * HEAD_DIM..(slot + GROUP) * HEAD_DIM];
+            let slot = self.slot(g * GROUP);
+            let group = &self.keys[slot * HEAD_DIM..(slot + GROUP) * HEAD_DIM];
             let (mut first, mut second) = (_mm256_setzero_si256(), _mm256_setzero_si256());
             for (j, quad) in quads.iter().enumerate() {
                 // SAFETY: a group holds `HEAD_DIM / 4` runs of 32 bytes.
@@ -333,67 +367,131 @@ impl AttentionPast {
             // Slots 0 to 3 and 4 to 7 as pairs of halves, summed and put in order.
             let acc = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(first, second), order);
             // SAFETY: `slot + GROUP <= slots`, the length of `key_scales`.
-            let ks = unsafe { _mm256_loadu_ps(key_scales.as_ptr().add(slot)) };
+            let ks = unsafe { _mm256_loadu_ps(self.key_scales.as_ptr().add(slot)) };
             let v = _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(acc), ks), qs);
             // SAFETY: `row` holds `groups · GROUP` values.
             unsafe { _mm256_storeu_ps(row.as_mut_ptr().add(g * GROUP), v) };
         }
     }
 
-    /// [`Self::scores`] with AVX-VNNI: `q + 128`, unsigned, against the keys,
-    /// and each key's sum takes the offset back.
+    /// [`Self::scores`] of every query of `queries` (`[query][HEAD_DIM]`) with
+    /// AVX-VNNI, into the first `groups` groups of its row of `rows`, `span`
+    /// apart: `q + 128`, unsigned, against the keys, and each key's sum takes
+    /// the offset back. Four queries share each load of the keys.
     ///
     /// # Safety
-    /// The CPU must support AVX2 and AVX-VNNI.
-    #[expect(clippy::too_many_arguments, reason = "the operands of one kernel")]
+    /// The CPU must support AVX2 and AVX-VNNI; `rows` must hold `groups` groups
+    /// at each query's row, and the ring as many.
     #[target_feature(enable = "avx2,fma,avxvnni")]
     unsafe fn scores_vnni(
         &self,
-        q: &[i8],
-        qs: f32,
-        keys: &[i8],
-        key_sums: &[i32],
-        key_scales: &[f32],
-        start: u64,
-        row: &mut [f32],
+        queries: &[i8],
+        scales: &[f32],
+        groups: usize,
+        rows: &mut [f32],
+        span: usize,
     ) {
-        let groups = row.len() / GROUP;
-        let quads: [__m256i; HEAD_DIM / 4] = std::array::from_fn(|j| {
-            let lanes = q[4 * j..4 * j + 4]
-                .iter()
-                .enumerate()
-                .fold(0u32, |b, (i, &v)| b | u32::from(v as u8 ^ 0x80) << (8 * i));
-            _mm256_set1_epi32(lanes as i32)
-        });
-        let qs = _mm256_set1_ps(qs);
-        for g in 0..groups {
-            let slot = ((start + (g * GROUP) as u64) % self.slots as u64) as usize;
-            let group = &keys[slot * HEAD_DIM..(slot + GROUP) * HEAD_DIM];
-            let mut acc = _mm256_setzero_si256();
-            for (j, quad) in quads.iter().enumerate() {
-                // SAFETY: a group holds `HEAD_DIM / 4` runs of 32 bytes.
-                let k = unsafe { _mm256_loadu_si256(group.as_ptr().add(32 * j).cast()) };
-                acc = _mm256_dpbusd_avx_epi32(acc, *quad, k);
+        for (i, scales) in scales.chunks(4).enumerate() {
+            let queries = &queries[4 * i * HEAD_DIM..];
+            let rows = &mut rows[4 * i * span..];
+            // SAFETY: the caller's contract, for these queries' rows.
+            unsafe {
+                match scales.len() {
+                    4 => self.score_queries::<4>(queries, scales, groups, rows, span),
+                    3 => self.score_queries::<3>(queries, scales, groups, rows, span),
+                    2 => self.score_queries::<2>(queries, scales, groups, rows, span),
+                    _ => self.score_queries::<1>(queries, scales, groups, rows, span),
+                }
             }
-            // SAFETY: `slot + GROUP <= slots`, the length of `key_sums` and
-            // `key_scales`.
-            let (sums, ks) = unsafe {
-                (
-                    _mm256_loadu_si256(key_sums.as_ptr().add(slot).cast()),
-                    _mm256_loadu_ps(key_scales.as_ptr().add(slot)),
-                )
-            };
-            let acc = _mm256_sub_epi32(acc, _mm256_slli_epi32::<7>(sums));
-            let v = _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(acc), ks), qs);
-            // SAFETY: `row` holds `groups · GROUP` values.
-            unsafe { _mm256_storeu_ps(row.as_mut_ptr().add(g * GROUP), v) };
         }
     }
 
-    /// `out = Σ weight · value` over the groups from position `start`, the
-    /// weights int16 of scale `ws`, in int32 runs of [`SUM_SPAN`] slots.
+    /// `N` queries of [`Self::scores_vnni`].
+    ///
+    /// # Safety
+    /// As there.
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn score_queries<const N: usize>(
+        &self,
+        queries: &[i8],
+        scales: &[f32],
+        groups: usize,
+        rows: &mut [f32],
+        span: usize,
+    ) {
+        let quads: [[i32; N]; HEAD_DIM / 4] = std::array::from_fn(|j| {
+            std::array::from_fn(|n| {
+                let q = &queries[n * HEAD_DIM + 4 * j..][..4];
+                i32::from_le_bytes(std::array::from_fn(|i| q[i] as u8 ^ 0x80))
+            })
+        });
+        let mut g = 0;
+        while g < groups {
+            // SAFETY: as the caller's; both tiles stay below `groups`.
+            unsafe {
+                if groups - g >= 3 {
+                    self.score_tile::<3, N>(&quads, scales, g, rows, span);
+                    g += 3;
+                } else {
+                    self.score_tile::<1, N>(&quads, scales, g, rows, span);
+                    g += 1;
+                }
+            }
+        }
+    }
+
+    /// Groups `g..g + G` against `N` queries: twelve sums at three groups by
+    /// four queries, as many as keep both `vpdpbusd` ports busy.
+    ///
+    /// # Safety
+    /// As [`Self::scores_vnni`]'s, for those groups.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn score_tile<const G: usize, const N: usize>(
+        &self,
+        quads: &[[i32; N]; HEAD_DIM / 4],
+        scales: &[f32],
+        g: usize,
+        rows: &mut [f32],
+        span: usize,
+    ) {
+        let slots: [usize; G] = std::array::from_fn(|i| self.slot((g + i) * GROUP));
+        let mut acc = [[_mm256_setzero_si256(); N]; G];
+        for (j, quad) in quads.iter().enumerate() {
+            // SAFETY: a group holds `HEAD_DIM / 4` runs of 32 bytes, and its
+            // slots lie inside the ring.
+            let keys: [__m256i; G] = std::array::from_fn(|i| unsafe {
+                _mm256_loadu_si256(self.keys.as_ptr().add(slots[i] * HEAD_DIM + 32 * j).cast())
+            });
+            for (n, &q) in quad.iter().enumerate() {
+                let q = _mm256_set1_epi32(q);
+                for i in 0..G {
+                    acc[i][n] = _mm256_dpbusd_avx_epi32(acc[i][n], q, keys[i]);
+                }
+            }
+        }
+        for i in 0..G {
+            // SAFETY: the group's slots lie inside `key_sums` and `key_scales`.
+            let (sums, ks) = unsafe {
+                (
+                    _mm256_loadu_si256(self.key_sums.as_ptr().add(slots[i]).cast()),
+                    _mm256_loadu_ps(self.key_scales.as_ptr().add(slots[i])),
+                )
+            };
+            let offset = _mm256_slli_epi32::<7>(sums);
+            for n in 0..N {
+                let sum = _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[i][n], offset));
+                let v = _mm256_mul_ps(_mm256_mul_ps(sum, ks), _mm256_set1_ps(scales[n]));
+                // SAFETY: the caller's rows hold group `g + i`.
+                unsafe { _mm256_storeu_ps(rows.as_mut_ptr().add(n * span + (g + i) * GROUP), v) };
+            }
+        }
+    }
+
+    /// `out = Σ weight · value`, the weights int16 of scale `ws`, in int32 runs
+    /// of [`SUM_SPAN`] slots.
     #[target_feature(enable = "avx2,fma")]
-    fn weighted_sum(&self, weights: &[i16], ws: f32, values: &[i8], start: u64, out: &mut [f32]) {
+    fn weighted_sum(&self, weights: &[i16], ws: f32, out: &mut [f32]) {
         let mut total = [_mm256_setzero_ps(); HEAD_DIM / 8];
         let order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
         for run in (0..weights.len()).step_by(SUM_SPAN) {
@@ -403,13 +501,14 @@ impl AttentionPast {
             for half in 0..2 {
                 let mut acc = [_mm256_setzero_si256(); HEAD_DIM / 8];
                 for i in (run..end).step_by(4) {
-                    let slot = ((start + i as u64) % self.slots as u64) as usize;
+                    let slot = self.slot(i);
                     let bits = weights[i..i + 4]
                         .iter()
                         .enumerate()
                         .fold(0u64, |b, (k, &v)| b | u64::from(v as u16) << (16 * k));
                     let w = _mm256_set1_epi64x(bits as i64);
-                    let quad = &values[slot * HEAD_DIM + half * 2 * HEAD_DIM..][..2 * HEAD_DIM];
+                    let quad =
+                        &self.values[slot * HEAD_DIM + half * 2 * HEAD_DIM..][..2 * HEAD_DIM];
                     for (d, a) in acc.iter_mut().enumerate() {
                         // SAFETY: half a quad of slots holds `HEAD_DIM / 8` runs of 16 bytes.
                         let v = unsafe {
@@ -433,62 +532,89 @@ impl AttentionPast {
         }
     }
 
-    /// [`Self::weighted_sum`] with AVX-VNNI, from the weights' `low` and `high`
-    /// bytes: every weight is at least zero, so both are unsigned.
+    /// [`Self::weighted_sum`] of every query with AVX-VNNI, from its weights'
+    /// `low` and `high` bytes, `span` apart, into `out`, `[query][WIDTH]`:
+    /// every weight is at least zero, so both bytes are unsigned. The queries
+    /// take turns on each run of values, which stays in the first cache, and
+    /// four slots whose weights share a zero byte are passed over there.
     ///
     /// # Safety
-    /// The CPU must support AVX2 and AVX-VNNI.
+    /// The CPU must support AVX2 and AVX-VNNI; `low` and `high` must hold
+    /// `groups` groups at each query's row, and the ring as many.
     #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn weighted_sum_vnni(
+    unsafe fn weighted_sums_vnni(
         &self,
         low: &[u8],
         high: &[u8],
-        ws: f32,
-        values: &[i8],
-        start: u64,
+        span: usize,
+        groups: usize,
+        scales: &[f32],
         out: &mut [f32],
     ) {
-        let mut total = [_mm256_setzero_ps(); HEAD_DIM / 8];
-        let four = |bytes: &[u8], i: usize| {
-            _mm256_set1_epi32(i32::from_le_bytes([
-                bytes[i],
-                bytes[i + 1],
-                bytes[i + 2],
-                bytes[i + 3],
-            ]))
-        };
-        for run in (0..low.len()).step_by(SUM_SPAN) {
-            let end = low.len().min(run + SUM_SPAN);
-            for half in 0..2 {
-                let mut lo = [_mm256_setzero_si256(); HEAD_DIM / 16];
-                let mut hi = [_mm256_setzero_si256(); HEAD_DIM / 16];
-                for i in (run..end).step_by(4) {
-                    let slot = ((start + i as u64) % self.slots as u64) as usize;
-                    let (wl, wh) = (four(low, i), four(high, i));
-                    let quad = &values[slot * HEAD_DIM + half * 2 * HEAD_DIM..][..2 * HEAD_DIM];
-                    for k in 0..HEAD_DIM / 16 {
-                        // SAFETY: half a quad of slots holds `HEAD_DIM / 16` runs of 32 bytes.
-                        let v = unsafe { _mm256_loadu_si256(quad.as_ptr().add(32 * k).cast()) };
-                        lo[k] = _mm256_dpbusd_avx_epi32(lo[k], wl, v);
-                        hi[k] = _mm256_dpbusd_avx_epi32(hi[k], wh, v);
-                    }
-                }
-                for k in 0..HEAD_DIM / 16 {
-                    let sum = _mm256_add_epi32(lo[k], _mm256_slli_epi32::<8>(hi[k]));
-                    let t = &mut total[half * HEAD_DIM / 16 + k];
+        let end = groups * GROUP;
+        let mut totals = [[_mm256_setzero_ps(); HEAD_DIM / 8]; crate::MAX_FRAMES];
+        for run in (0..end).step_by(SUM_SPAN) {
+            let run = run..end.min(run + SUM_SPAN);
+            for (n, total) in totals[..scales.len()].iter_mut().enumerate() {
+                let row = n * span..n * span + end;
+                // SAFETY: the caller's contract.
+                let (lo, hi) = unsafe {
+                    (
+                        self.sum_bytes(&low[row.clone()], run.clone()),
+                        self.sum_bytes(&high[row], run.clone()),
+                    )
+                };
+                for ((t, lo), hi) in total.iter_mut().zip(lo).zip(hi) {
+                    let sum = _mm256_add_epi32(lo, _mm256_slli_epi32::<8>(hi));
                     *t = _mm256_add_ps(*t, _mm256_cvtepi32_ps(sum));
                 }
             }
         }
-        let ws = _mm256_set1_ps(ws);
-        for (d, t) in total.iter().enumerate() {
-            // SAFETY: `out` holds `HEAD_DIM` values.
-            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(8 * d), _mm256_mul_ps(*t, ws)) };
+        for (n, (total, &ws)) in totals.iter().zip(scales).enumerate() {
+            let out = &mut out[n * WIDTH..][..HEAD_DIM];
+            for (d, t) in total.iter().enumerate() {
+                // SAFETY: `out` holds `HEAD_DIM` values.
+                unsafe {
+                    _mm256_storeu_ps(
+                        out.as_mut_ptr().add(8 * d),
+                        _mm256_mul_ps(*t, _mm256_set1_ps(ws)),
+                    );
+                }
+            }
         }
+    }
+
+    /// `Σ weight · value` of the slots `run`, whole quads, for one byte of the
+    /// weights.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2 and AVX-VNNI; `weights` and the ring must hold
+    /// `run`.
+    #[inline]
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn sum_bytes(&self, weights: &[u8], run: Range<usize>) -> [__m256i; HEAD_DIM / 8] {
+        let mut acc = [_mm256_setzero_si256(); HEAD_DIM / 8];
+        for i in run.step_by(4) {
+            // SAFETY: the caller's contract; a quad of slots holds
+            // `HEAD_DIM / 8` runs of 32 bytes.
+            unsafe {
+                let four = weights.as_ptr().add(i).cast::<i32>().read_unaligned();
+                if four == 0 {
+                    continue;
+                }
+                let four = _mm256_set1_epi32(four);
+                let quad = self.values.as_ptr().add(self.slot(i) * HEAD_DIM);
+                for (d, a) in acc.iter_mut().enumerate() {
+                    let v = _mm256_loadu_si256(quad.add(32 * d).cast());
+                    *a = _mm256_dpbusd_avx_epi32(*a, four, v);
+                }
+            }
+        }
+        acc
     }
 }
 
-/// Where [`AttentionPast::softmax_weights`] writes its int16 weights: whole,
+/// Where [`Head::softmax_weights`] writes its int16 weights: whole,
 /// or as their low and high bytes for the AVX-VNNI weighted sum.
 enum Weights<'a> {
     Int16(&'a mut [i16]),
@@ -649,7 +775,7 @@ mod tests {
         if !(ops::simd_levels().avx_vnni && is_x86_feature_detected!("fma")) {
             return;
         }
-        let frames = 3;
+        let frames = 5;
         let (mut vnni, mut avx2) = (AttentionPast::new(frames), AttentionPast::new(frames));
         avx2.vnni = false;
         let mut scratch = AttendScratch::new(frames);

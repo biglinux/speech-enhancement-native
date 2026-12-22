@@ -10,7 +10,7 @@ use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
 
-/// Frames a call computes at most, for whole recordings.
+/// The largest capacity of a [`Stream`], for whole recordings.
 pub const MAX_FRAMES: usize = 8;
 const HALF: usize = N_FFT / 2;
 /// The longest push whose buffers a new stream holds room for: pushes up to it
@@ -57,11 +57,11 @@ impl Stream {
     /// them, each on a physical core of its own, fastest first.
     ///
     /// # Panics
-    /// If `lookahead` is not an index of [`LOOKAHEADS`], `capacity` is 0, or a
-    /// thread cannot be started.
+    /// If `lookahead` is not an index of [`LOOKAHEADS`], `capacity` is 0 or
+    /// above [`MAX_FRAMES`], or a thread cannot be started.
     #[must_use]
     pub fn new(model: &Model, lookahead: usize, capacity: usize, threads: usize) -> Self {
-        assert!(lookahead < LOOKAHEADS.len() && capacity > 0);
+        assert!(lookahead < LOOKAHEADS.len() && (1..=MAX_FRAMES).contains(&capacity));
         let mut planner = RealFftPlanner::new();
         let forward = planner.plan_fft_forward(N_FFT);
         let inverse = planner.plan_fft_inverse(N_FFT);
