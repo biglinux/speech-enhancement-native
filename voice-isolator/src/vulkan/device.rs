@@ -80,6 +80,13 @@ impl Device {
         Ok(Arc::new(this))
     }
 
+    pub fn name(&self) -> String {
+        // SAFETY: `physical` is this instance's.
+        let p = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        p.device_name_as_c_str()
+            .map_or_else(|_| "GPU".into(), |name| name.to_string_lossy().into_owned())
+    }
+
     /// A GPU, discrete before integrated, and its compute queue family, one
     /// without graphics where there is one: work there leaves the desktop's
     /// queue be. A CPU posing as a device is far too slow.

@@ -206,7 +206,8 @@ as it is until `Stream::reset`, and `Stream::failed` tells.
 
 `glslc` (the `shaderc` package) compiles the shaders of
 `voice-isolator/shaders` as the crate builds. `voice-isolator-enhance --vulkan`
-runs a recording on the GPU.
+runs a recording on the GPU, and `voice-isolator-enhance --vulkan-device` names
+the GPU or says why there is none, without a model.
 
 ## Plugin
 

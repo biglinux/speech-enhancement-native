@@ -382,6 +382,20 @@ impl Loader<'_> {
 /// floats.
 type Kept = [u64; 2];
 
+/// The GPU [`Backbone::load`] would open.
+pub fn device_name() -> Result<String, String> {
+    check_f16c()?;
+    Ok(Device::open(&[])?.name())
+}
+
+fn check_f16c() -> Result<(), String> {
+    if std::is_x86_feature_detected!("f16c") {
+        Ok(())
+    } else {
+        Err("the voice isolator on a GPU needs a CPU with F16C".into())
+    }
+}
+
 /// The network's weights on a GPU, shared by its streams.
 pub struct Backbone {
     device: Arc<Device>,
@@ -397,9 +411,7 @@ pub struct Backbone {
 impl Backbone {
     /// Opens a GPU and moves the weights there.
     pub fn load(t: &Tensors, edges: &Weights) -> Result<Self, String> {
-        if !std::is_x86_feature_detected!("f16c") {
-            return Err("the voice isolator on a GPU needs a CPU with F16C".into());
-        }
+        check_f16c()?;
         let device = Device::open(SHADERS)?;
         let mut l = Loader {
             t,

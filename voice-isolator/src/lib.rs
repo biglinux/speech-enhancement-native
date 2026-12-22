@@ -164,11 +164,28 @@ impl Model {
     }
 }
 
+/// The name of the GPU [`Model::load_vulkan`] would run on, without loading a
+/// model.
+///
+/// # Errors
+/// If the CPU lacks AVX2, FMA or F16C, or there is no GPU with what the network
+/// needs.
+pub fn vulkan_device() -> Result<String, String> {
+    check_cpu()?;
+    vulkan::device_name()
+}
+
+fn check_cpu() -> Result<(), String> {
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        Ok(())
+    } else {
+        Err("the voice isolator needs a CPU with AVX2 and FMA".into())
+    }
+}
+
 /// The tensors of a model file this CPU and engine can run.
 fn open(path: &Path) -> Result<Tensors, String> {
-    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
-        return Err("the voice isolator needs a CPU with AVX2 and FMA".into());
-    }
+    check_cpu()?;
     let t = Tensors::read(path)?;
     check_config(&t)?;
     Ok(t)

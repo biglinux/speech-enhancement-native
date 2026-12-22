@@ -9,11 +9,13 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage: voice-isolator-enhance --model FILE [--lookahead MS] [--threads N] [--vulkan] < f32le > f32le
+       voice-isolator-enhance --vulkan-device
 
   --model FILE    denoiser_realtime.safetensors of inworld/voice-isolator, or its bundle
   --lookahead MS  0, 20 or 40 (default: 20)
   --threads N     1 to 32 (default: one per core of the fastest kind, at most 8)
-  --vulkan        run the network on the GPU, on one thread";
+  --vulkan        run the network on the GPU, on one thread
+  --vulkan-device print the GPU --vulkan runs on; without one, say why and exit 1";
 
 /// Samples read at once: one second.
 const CHUNK: usize = voice_isolator::SAMPLE_RATE;
@@ -28,6 +30,10 @@ fn run() -> Result<(), String> {
         match arg.to_str() {
             Some("-h" | "--help") => {
                 println!("{USAGE}");
+                return Ok(());
+            }
+            Some("--vulkan-device") => {
+                println!("{}", voice_isolator::vulkan_device()?);
                 return Ok(());
             }
             Some("--vulkan") => vulkan = true,
