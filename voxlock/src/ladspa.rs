@@ -42,10 +42,11 @@ const HINT_TOGGLED: c_int = 0x4;
 const HINT_INTEGER: c_int = 0x20;
 const HINT_DEFAULT_MINIMUM: c_int = 0x40;
 const HINT_DEFAULT_MIDDLE: c_int = 0xC0;
+const HINT_DEFAULT_0: c_int = 0x200;
 const HINT_DEFAULT_1: c_int = 0x240;
 // Port indices are public contract: hosts address controls by index, so new ports
 // are only appended.
-const PORT_COUNT: usize = 11;
+const PORT_COUNT: usize = 12;
 /// 48 kHz input to output: the low-pass of each resampler and the stream's delay.
 const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;
 /// Host samples handled at once, the separator's batch of hops; longer runs go
@@ -117,6 +118,7 @@ static PORTS: [c_int; PORT_COUNT] = [
     PORT_INPUT | PORT_CONTROL,
     PORT_INPUT | PORT_CONTROL,
     PORT_INPUT | PORT_CONTROL,
+    PORT_INPUT | PORT_CONTROL,
 ];
 static NAMES: Names = Names([
     c"Input".as_ptr(),
@@ -130,6 +132,7 @@ static NAMES: Names = Names([
     c"Voice gate depth (dB)".as_ptr(),
     c"Voice detector (0 Silero, 1 FireRedVAD)".as_ptr(),
     c"Voice sensitivity (1 sensitive, 3 normal, 5 strict)".as_ptr(),
+    c"Rest while the voice is absent (experimental)".as_ptr(),
 ]);
 static HINTS: [Hint; PORT_COUNT] = [
     Hint {
@@ -197,12 +200,20 @@ static HINTS: [Hint; PORT_COUNT] = [
         lower: 1.0,
         upper: 5.0,
     },
+    // Off. On: a frame in which the presence detector does not hear the enrolled
+    // voice stops after the second block and comes out silent; read every run.
+    Hint {
+        descriptor: HINT_TOGGLED | HINT_DEFAULT_0,
+        lower: 0.0,
+        upper: 1.0,
+    },
 ];
 const RAW_PORT: usize = 6;
 const LEAD_PORT: usize = 7;
 const DEPTH_PORT: usize = 8;
 const DETECTOR_PORT: usize = 9;
 const SENSITIVITY_PORT: usize = 10;
+const ABSENT_PORT: usize = 11;
 /// The ports of the plugins without `Raw`: the first ones of the table.
 const MONO_PORTS: usize = RAW_PORT;
 
@@ -571,6 +582,8 @@ impl Instance {
                 .filter(|v| v.is_finite())
         };
         self.gated = control(gate).is_none_or(|v| v >= 0.5);
+        self.stream
+            .rest_absent(control(self.ports[ABSENT_PORT]).is_some_and(|v| v >= 0.5));
         let depth = control(self.ports[DEPTH_PORT]).map_or(0.0, |v| v.max(0.0));
         // Read once, so a live control change never moves the gate against the output.
         if self.first_run && n > 0 {
@@ -1196,9 +1209,12 @@ mod tests {
         if skipped() {
             return;
         }
-        for instance in [
-            with_voice(),
-            Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
+        for (instance, mut rest_absent) in [
+            (with_voice(), 1.0),
+            (
+                Instance::new(Arc::new(synthetic_model()), None, Keep::Nowhere, None),
+                0.0,
+            ),
         ] {
             let h = plugin_guard::instantiate(c"voxlock_native", || Some(instance));
             let mut ports = [0.0f32; 3];
@@ -1211,6 +1227,7 @@ mod tests {
                 {
                     connect(h, port as c_ulong, &raw mut ports[k]);
                 }
+                connect(h, ABSENT_PORT as c_ulong, &raw mut rest_absent);
                 activate(h);
                 assert_eq!(heap_calls_running(h, &mut speech(4)), 0);
                 let enrollment = Arc::clone(&super::instance(h).unwrap().plugin().enrollment);
@@ -1640,6 +1657,24 @@ mod tests {
         let controls = [(LEAD_PORT, lead as f32), (DEPTH_PORT, 40.0)];
         [&controls[..], &controls[..1]]
             .map(|controls| run_with_raw(passing(), &main, &raw, controls, block))
+    }
+
+    /// The port silences what the detector does not take for the enrolled voice.
+    #[test]
+    fn absent_voice_comes_out_silent() {
+        if skipped() {
+            return;
+        }
+        let x = speech(1);
+        let [off, on] = [0.0, 1.0].map(|rest| {
+            let mut instance = with_voice();
+            instance.stream.script_presence(|_| false);
+            let controls = [(GATE_PORT, 0.0), (ABSENT_PORT, rest)];
+            run_with_raw(instance, &x, &x, &controls, 480)
+        });
+        let separated = LATENCY + ONSET_FADE as usize..x.len();
+        assert!(rms(&off[separated.clone()]) > 1e-3);
+        assert!(on[separated].iter().all(|v| v.abs() < 1e-6));
     }
 
     // Fed the microphone on `Raw`, ahead of a denoiser that delays it by `lead`,

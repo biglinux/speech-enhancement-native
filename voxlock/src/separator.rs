@@ -8,6 +8,7 @@
 use crate::enroll::{SAMPLE_FRAMES, SPK_FRAMES, Voice};
 use crate::math::{exp_neg, layer_norm, mean_var, normalize, sigmoid, sigmoids, softmax, tanh_all};
 use crate::placement::Placement;
+use crate::presence::Presence;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use ops::linear::{Int8, Linear, Work};
 use ops::safetensors::Tensors;
@@ -444,6 +445,12 @@ struct Job<'a> {
     /// Time-LSTM state, `[band][block][hidden]`.
     h: Plane<f32>,
     c: Plane<f32>,
+    /// The presence detector, if the frames without the speaker stop after it.
+    presence: Option<Plane<Presence>>,
+    /// The frames that go past the detector, in order: the first [`Self::late`]
+    /// values, whose vectors then fill `x` as if the call held them alone.
+    kept: Plane<usize>,
+    late: AtomicUsize,
     /// Tasks taken and tasks finished in each phase.
     claimed: [AtomicUsize; PHASES],
     finished: [AtomicUsize; PHASES],
@@ -455,7 +462,7 @@ struct Job<'a> {
     done: AtomicUsize,
     /// Tasks of the per-band phases: one per group of bands.
     groups: usize,
-    /// Frame groups of each BiLSTM direction.
+    /// Frame groups of each BiLSTM direction, of a frame at least.
     frame_groups: usize,
 }
 
@@ -464,6 +471,34 @@ struct Job<'a> {
 const SPIN: Duration = Duration::from_micros(50);
 
 impl Job<'_> {
+    /// Frames that block `j` runs on.
+    fn block_frames(&self, j: usize) -> usize {
+        if j < HEARD_AFTER {
+            self.k
+        } else {
+            self.late.load(Ordering::Acquire)
+        }
+    }
+
+    /// Tasks of phase `p`.
+    fn tasks(&self, p: Phase) -> usize {
+        let split = |k: usize, tasks: usize| if k == 0 { 0 } else { tasks };
+        match p {
+            Phase::Spectrum | Phase::Synthesis => self.k,
+            Phase::Front => self.groups,
+            Phase::Bands(j) => {
+                let k = self.block_frames(j);
+                split(k, 2 * self.frame_groups.min(k))
+            }
+            Phase::Projection(j) => split(self.block_frames(j), self.groups),
+            Phase::Presence => usize::from(self.presence.is_some()),
+            Phase::Resume if self.presence.is_some() => {
+                split(self.block_frames(HEARD_AFTER), self.groups)
+            }
+            Phase::Resume => 0,
+        }
+    }
+
     /// Returns once phase `p`'s `tasks` have all finished.
     fn wait(&self, p: usize, tasks: usize) {
         let start = Instant::now();
@@ -554,6 +589,10 @@ pub struct Separator {
     both: Vec<f32>,
     h: Vec<f32>,
     c: Vec<f32>,
+    presence: Presence,
+    /// Whether frames without the speaker stop at the detector.
+    rest_absent: bool,
+    kept: Vec<usize>,
     workers: Vec<Worker>,
     /// Frames per call at most.
     capacity: usize,
@@ -636,6 +675,9 @@ impl Separator {
             both: vec![0.0; vectors * 2 * HIDDEN],
             h: vec![0.0; state],
             c: vec![0.0; state],
+            presence: Presence::new(),
+            rest_absent: false,
+            kept: vec![0; capacity],
             workers,
             capacity,
             shared: false,
@@ -662,16 +704,35 @@ impl Separator {
     pub fn reset(&mut self) {
         self.h.fill(0.0);
         self.c.fill(0.0);
+        self.presence.reset();
+    }
+
+    /// Whether a frame in which the speaker is absent stops at the presence
+    /// detector, after the second of six blocks, and comes out silent; off at
+    /// first. The later blocks keep their state across such frames.
+    pub fn rest_absent(&mut self, on: bool) {
+        if on && !self.rest_absent {
+            self.presence.reset();
+        }
+        self.rest_absent = on;
+    }
+
+    /// Makes `present` decide each frame of a stream, by its index, in the presence
+    /// detector's place.
+    #[cfg(test)]
+    pub fn script_presence(&mut self, present: crate::presence::Script) {
+        self.presence.scripted = Some((0, present));
     }
 
     /// Separates `out.len() / 512` consecutive frames, at most [`Self::capacity`], for
     /// `voice`: `wav` holds them at a hop of 128 samples, and `out` receives each
-    /// Hann-windowed output frame to overlap-add.
+    /// Hann-windowed output frame to overlap-add. Returns how many frames ran the
+    /// whole network, all of them unless [`Self::rest_absent`] is on.
     ///
     /// # Panics
     /// If `out` is not 1 to [`Self::capacity`] frames, `wav` does not hold them at
     /// the hop, or a separator thread failed.
-    pub fn frames(&mut self, model: &Model, voice: &Voice, wav: &[f32], out: &mut [f32]) {
+    pub fn frames(&mut self, model: &Model, voice: &Voice, wav: &[f32], out: &mut [f32]) -> usize {
         let k = out.len() / N_FFT;
         assert!(
             (1..=self.capacity).contains(&k)
@@ -695,6 +756,9 @@ impl Separator {
             self.shared = true;
             self.shared_priority = priority;
         }
+        for (t, kept) in self.kept[..k].iter_mut().enumerate() {
+            *kept = t;
+        }
         let job = Job {
             model,
             voice,
@@ -709,6 +773,11 @@ impl Separator {
             both: Plane::new(&mut self.both),
             h: Plane::new(&mut self.h),
             c: Plane::new(&mut self.c),
+            presence: self
+                .rest_absent
+                .then(|| Plane::new(std::slice::from_mut(&mut self.presence))),
+            kept: Plane::new(&mut self.kept),
+            late: AtomicUsize::new(k),
             claimed: std::array::from_fn(|_| AtomicUsize::new(0)),
             finished: std::array::from_fn(|_| AtomicUsize::new(0)),
             progress: AtomicU32::new(0),
@@ -716,7 +785,7 @@ impl Separator {
             failed: AtomicBool::new(false),
             done: AtomicUsize::new(0),
             groups: self.workers.len() + 1,
-            frame_groups: (self.workers.len() + 1).div_ceil(2).min(k),
+            frame_groups: (self.workers.len() + 1).div_ceil(2),
         };
         let placed = match (&mut self.placement, self.workers.first()) {
             (Some(p), Some(w)) => p.place(&w.thread),
@@ -734,6 +803,7 @@ impl Separator {
             !job.failed.load(Ordering::Acquire),
             "the separator thread failed"
         );
+        job.late.into_inner()
     }
 }
 
@@ -839,10 +909,50 @@ fn serve(mb: &Mailbox, scratch: &mut Scratch) {
     }
 }
 
-/// Phases of a call: the spectra, the band front end with the first time LSTM,
-/// then per block the BiLSTM directions and the band projection with the next
-/// block's time LSTM, or the masker after the last, and the inverse STFT.
-const PHASES: usize = 2 * BLOCKS + 3;
+/// Blocks the presence detector hears the output of.
+const HEARD_AFTER: usize = 2;
+
+/// A step of a call that starts once every task of the one before has finished.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// The STFT, one task per frame.
+    Spectrum,
+    /// The band front end and the first time LSTM, per band group.
+    Front,
+    /// The BiLSTM of a block, one task per direction of each frame group.
+    Bands(usize),
+    /// The band projection of a block, then the next block's time LSTM or, after
+    /// the last block, the masker, per band group.
+    Projection(usize),
+    /// The presence detector over every frame, in one task; none without it.
+    Presence,
+    /// With the detector, the time LSTM after it, on the frames it kept.
+    Resume,
+    /// The inverse STFT, one task per frame.
+    Synthesis,
+}
+
+const PHASES: usize = 2 * BLOCKS + 5;
+
+/// The phases in the order they run.
+const ORDER: [Phase; PHASES] = {
+    let mut order = [Phase::Spectrum; PHASES];
+    order[1] = Phase::Front;
+    let (mut p, mut j) = (2, 0);
+    while j < BLOCKS {
+        if j == HEARD_AFTER {
+            order[p] = Phase::Presence;
+            order[p + 1] = Phase::Resume;
+            p += 2;
+        }
+        order[p] = Phase::Bands(j);
+        order[p + 1] = Phase::Projection(j);
+        p += 2;
+        j += 1;
+    }
+    order[p] = Phase::Synthesis;
+    order
+};
 
 /// Runs every phase of `job`, taking whatever tasks the other threads have not
 /// taken: without them, this thread does them all. Tasks of one phase write
@@ -854,15 +964,8 @@ const PHASES: usize = 2 * BLOCKS + 3;
 #[target_feature(enable = "avx2,fma")]
 unsafe fn work(me: &mut Scratch, job: &Job) {
     let _denormals = ops::DenormalGuard::new();
-    let k = job.k;
-    for p in 0..PHASES {
-        let tasks = if p == 0 || p == PHASES - 1 {
-            k
-        } else if p % 2 == 0 {
-            2 * job.frame_groups
-        } else {
-            job.groups
-        };
+    for (p, phase) in ORDER.into_iter().enumerate() {
+        let tasks = job.tasks(phase);
         loop {
             assert!(
                 !job.failed.load(Ordering::Acquire),
@@ -872,8 +975,8 @@ unsafe fn work(me: &mut Scratch, job: &Job) {
             if task >= tasks {
                 break;
             }
-            // SAFETY: phase `p` gives task `task` to this thread alone.
-            unsafe { run_task(me, job, p, task) };
+            // SAFETY: the phase gives task `task` to this thread alone.
+            unsafe { run_task(me, job, phase, task) };
             job.finished[p].fetch_add(1, Ordering::AcqRel);
             job.progress.fetch_add(1, Ordering::AcqRel);
             if job.sleepers.load(Ordering::Acquire) > 0 {
@@ -884,33 +987,34 @@ unsafe fn work(me: &mut Scratch, job: &Job) {
     }
 }
 
-/// Task `task` of phase `p`: frame `task` in the first and last phases, BiLSTM
-/// direction `task % 2` over frame group `task / 2`, or band group `task`.
+/// Task `task` of a phase: a frame, BiLSTM direction `task % 2` over frame group
+/// `task / 2`, or a band group.
 ///
 /// # Safety
 /// The CPU must support AVX2 and FMA, and no other thread may run the same task
 /// or a task of another phase meanwhile.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn run_task(me: &mut Scratch, job: &Job, p: usize, task: usize) {
+unsafe fn run_task(me: &mut Scratch, job: &Job, phase: Phase, task: usize) {
     // SAFETY: the caller's contract.
     unsafe {
-        match p {
-            0 => spectrum(me, job, task),
-            1 => {
+        match phase {
+            Phase::Spectrum => spectrum(me, job, task),
+            Phase::Front => {
                 front(me, job, task);
                 time_lstm(me, job, task, 0);
             }
-            p if p == PHASES - 1 => synthesis(me, job, task),
-            p if p % 2 == 0 => band_lstm(me, job, task, p / 2 - 1),
-            p => {
-                let j = p / 2 - 1;
+            Phase::Bands(j) => band_lstm(me, job, task, j),
+            Phase::Projection(j) => {
                 band_proj(me, job, task, j);
-                if j + 1 < BLOCKS {
-                    time_lstm(me, job, task, j + 1);
-                } else {
+                if j + 1 == BLOCKS {
                     masker(me, job, task);
+                } else if j + 1 != HEARD_AFTER || job.presence.is_none() {
+                    time_lstm(me, job, task, j + 1);
                 }
             }
+            Phase::Presence => hear(job),
+            Phase::Resume => time_lstm(me, job, task, HEARD_AFTER),
+            Phase::Synthesis => synthesis(me, job, task),
         }
     }
 }
@@ -920,10 +1024,48 @@ fn group_bands(job: &Job, g: usize) -> std::ops::Range<usize> {
     g * BANDS / job.groups..(g + 1) * BANDS / job.groups
 }
 
-/// The vectors of band group `g`, `[band][frame]`.
-fn group_vectors(job: &Job, g: usize) -> std::ops::Range<usize> {
+/// The vectors of band group `g` over `k` frames, `[band][frame]`.
+fn group_vectors(job: &Job, g: usize, k: usize) -> std::ops::Range<usize> {
     let b = group_bands(job, g);
-    b.start * job.k..b.end * job.k
+    b.start * k..b.end * k
+}
+
+/// The presence detector over the call's frames: `kept` and `late` become the
+/// frames with the speaker, and `x` their vectors.
+///
+/// # Safety
+/// As [`run_task`]: this phase's only task has every plane to itself.
+unsafe fn hear(job: &Job) {
+    let k = job.k;
+    let Some(presence) = &job.presence else {
+        return;
+    };
+    // SAFETY: no other task runs in this phase.
+    let (presence, kept, x) = unsafe {
+        (
+            &mut presence.part(0..1)[0],
+            job.kept.part(0..k),
+            job.x.part(0..BANDS * k * FEAT),
+        )
+    };
+    let mut late = 0;
+    for t in 0..k {
+        let band = |i: usize| &x[(i * k + t) * FEAT..(i * k + t + 1) * FEAT];
+        if presence.frame(band, &job.wav[t * HOP..t * HOP + N_FFT], job.voice.level) {
+            kept[late] = t;
+            late += 1;
+        }
+    }
+    if late < k {
+        // Each vector moves to its own place or an earlier one, already moved.
+        for i in 0..BANDS {
+            for (n, &t) in kept[..late].iter().enumerate() {
+                let from = (i * k + t) * FEAT;
+                x.copy_within(from..from + FEAT, (i * late + n) * FEAT);
+            }
+        }
+    }
+    job.late.store(late, Ordering::Release);
 }
 
 /// The STFT of frame `t` and its time-frequency map.
@@ -967,7 +1109,7 @@ unsafe fn spectrum(me: &mut Scratch, job: &Job, t: usize) {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn front(me: &mut Scratch, job: &Job, g: usize) {
     let (w, k) = (&job.model.sep, job.k);
-    let (bands, mine) = (group_bands(job, g), group_vectors(job, g));
+    let (bands, mine) = (group_bands(job, g), group_vectors(job, g, k));
     // SAFETY: no task writes the spectra in this phase.
     let (re, im, tf) = unsafe { (job.re.all(), job.im.all(), job.tf.all()) };
     // SAFETY: the vectors of group `g` are this task's.
@@ -1026,8 +1168,8 @@ unsafe fn front(me: &mut Scratch, job: &Job, g: usize) {
 /// As [`run_task`]: the vectors and time-LSTM state of group `g` are this task's.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn time_lstm(me: &mut Scratch, job: &Job, g: usize, j: usize) {
-    let (blk, k) = (&job.model.sep.blocks[j], job.k);
-    let (bands, mine) = (group_bands(job, g), group_vectors(job, g));
+    let (blk, k) = (&job.model.sep.blocks[j], job.block_frames(j));
+    let (bands, mine) = (group_bands(job, g), group_vectors(job, g, k));
     let (nb, m) = (bands.len(), mine.len());
     // SAFETY: group `g` is this task's.
     let (x, hs, cs) = unsafe {
@@ -1096,10 +1238,11 @@ unsafe fn time_lstm(me: &mut Scratch, job: &Job, g: usize, j: usize) {
 /// task's, and `x` is only read in this phase.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn band_lstm(me: &mut Scratch, job: &Job, task: usize, j: usize) {
-    let (blk, k) = (&job.model.sep.blocks[j], job.k);
+    let (blk, k) = (&job.model.sep.blocks[j], job.block_frames(j));
     let (d, fg) = (task % 2, task / 2);
-    let first = fg * k / job.frame_groups;
-    let kg = (fg + 1) * k / job.frame_groups - first;
+    let frame_groups = job.frame_groups.min(k);
+    let first = fg * k / frame_groups;
+    let kg = (fg + 1) * k / frame_groups - first;
     // SAFETY: no task writes `x` in this phase.
     let all = unsafe { job.x.all() };
     // `normed`, `gates`: the group's vectors, `[band][frame of the group]`.
@@ -1150,7 +1293,7 @@ unsafe fn band_lstm(me: &mut Scratch, job: &Job, task: usize, j: usize) {
 /// read in this phase.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn band_proj(me: &mut Scratch, job: &Job, g: usize, j: usize) {
-    let mine = group_vectors(job, g);
+    let mine = group_vectors(job, g, job.block_frames(j));
     let m = mine.len();
     // SAFETY: no task writes `both` in this phase.
     let both = unsafe { job.both.all() };
@@ -1176,8 +1319,10 @@ unsafe fn band_proj(me: &mut Scratch, job: &Job, g: usize, j: usize) {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn masker(me: &mut Scratch, job: &Job, g: usize) {
     const MASK: usize = 4 * MAX_BAND;
-    let (w, k) = (&job.model.sep, job.k);
-    let (bands, mine) = (group_bands(job, g), group_vectors(job, g));
+    let (w, k) = (&job.model.sep, job.block_frames(BLOCKS - 1));
+    let (bands, mine) = (group_bands(job, g), group_vectors(job, g, k));
+    // SAFETY: only the presence phase writes the kept frames.
+    let kept = unsafe { &job.kept.all()[..k] };
     // SAFETY: the vectors of group `g` are this task's.
     let x = unsafe { job.x.part(mine.start * FEAT..mine.end * FEAT) };
     // SAFETY: only the first phase writes the real and imaginary parts.
@@ -1223,7 +1368,7 @@ unsafe fn masker(me: &mut Scratch, job: &Job, g: usize) {
         );
         for t in 0..k {
             let m = &me.mask[t * MASK..(t + 1) * MASK];
-            let at = t * N_FREQ + s;
+            let at = kept[t] * N_FREQ + s;
             // SAFETY: the frequencies of this task's bands are its own.
             let spec = unsafe { job.spec.part(at..at + bw) };
             for b in 0..bw {
@@ -1250,6 +1395,12 @@ unsafe fn synthesis(me: &mut Scratch, job: &Job, t: usize) {
             job.out.part(t * N_FFT..(t + 1) * N_FFT),
         )
     };
+    // SAFETY: only the presence phase writes the kept frames.
+    let kept = unsafe { &job.kept.all()[..job.late.load(Ordering::Acquire)] };
+    if !kept.contains(&t) {
+        out.fill(0.0);
+        return;
+    }
     // The inverse real FFT ignores the imaginary parts of DC and Nyquist.
     spec[0].im = 0.0;
     spec[N_FREQ - 1].im = 0.0;
@@ -1304,6 +1455,7 @@ fn tf_map(me: &mut Scratch, voice: &Voice, tf: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presence::Script;
     use crate::tests::{skipped, synthetic_model, synthetic_speech};
 
     // The int32 sums of a head stay near the f64 attention over the same keys and
@@ -1470,5 +1622,51 @@ mod tests {
             let k = sep.capacity();
             assert_eq!(run(&mut sep, k), want, "{threads} threads, {k} frames");
         }
+    }
+
+    // Frames without the speaker come out silent and leave the state of the later
+    // blocks alone, whatever frames share their call and threads: one frame a call
+    // on one thread, where nothing is left to skip or move, gives the same bits.
+    #[test]
+    fn absent_frames_rest() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let frames = 36;
+        let wav = synthetic_speech((frames - 1) * HOP + N_FFT);
+        let run = |threads: usize, k: usize, present: Option<Script>| {
+            let mut sep = Separator::with_threads(&model, threads);
+            if let Some(present) = present {
+                sep.rest_absent(true);
+                sep.script_presence(present);
+            }
+            let mut out = vec![0.0; frames * N_FFT];
+            let mut ran = 0;
+            for at in (0..frames).step_by(k) {
+                let n = k.min(frames - at);
+                let wav = &wav[at * HOP..at * HOP + (n - 1) * HOP + N_FFT];
+                ran += sep.frames(&model, &voice, wav, &mut out[at * N_FFT..(at + n) * N_FFT]);
+            }
+            (out, ran)
+        };
+        // Whole calls present and absent, and frames of both in one call.
+        let some = |t: usize| (8..20).contains(&t) || t % 5 == 3;
+        let want = run(1, 1, Some(some));
+        assert_eq!(want.1, (0..frames).filter(|&t| some(t)).count());
+        for (t, frame) in want.0.as_chunks::<N_FFT>().0.iter().enumerate() {
+            assert_eq!(frame.iter().any(|&v| v != 0.0), some(t), "frame {t}");
+        }
+        for (threads, k) in [(1, 6), (2, 5), (3, 9), (8, 24)] {
+            assert!(
+                run(threads, k, Some(some)) == want,
+                "{threads} threads, {k} frames"
+            );
+        }
+        let whole = run(2, 5, None);
+        assert_eq!(whole.1, frames);
+        assert!(run(2, 5, Some(|_| true)) == whole);
+        assert!(run(2, 5, Some(|_| false)) == (vec![0.0; frames * N_FFT], 0));
     }
 }

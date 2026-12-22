@@ -40,6 +40,8 @@ pub struct Voice {
     /// `[band][head][frame / 2][d][frame % 2]` values, one scale per frame.
     pub(crate) v: Vec<i16>,
     pub(crate) v_scale: Vec<f32>,
+    /// The voice sample's level, as [`crate::presence::level`] gives it.
+    pub(crate) level: f32,
 }
 
 /// 1-D convolution over time-major `[t][channel]` activations, zero padded to
@@ -738,6 +740,7 @@ impl Voice {
             k_scale,
             v: interleave_pairs(&v, DH),
             v_scale,
+            level: crate::presence::level(sample),
         })
     }
 }

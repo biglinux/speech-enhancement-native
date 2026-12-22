@@ -93,6 +93,18 @@ impl Stream {
         self.sep.allow_blocking();
     }
 
+    /// Whether separated output is silent, and cheaper, while the speaker is absent
+    /// (see [`Separator::rest_absent`]).
+    pub fn rest_absent(&mut self, on: bool) {
+        self.sep.rest_absent(on);
+    }
+
+    /// See [`Separator::script_presence`].
+    #[cfg(test)]
+    pub fn script_presence(&mut self, present: crate::presence::Script) {
+        self.sep.script_presence(present);
+    }
+
     /// Starts a new stream: silent history, empty overlap-add, fresh LSTM state.
     pub fn reset(&mut self) {
         self.sep.reset();
@@ -142,7 +154,7 @@ impl Stream {
         }
     }
 
-    /// Frames run through the separator since the stream was made.
+    /// Frames run through the whole separator since the stream was made.
     pub fn frames_separated(&self) -> u64 {
         self.frames_separated
     }
@@ -210,11 +222,10 @@ impl Stream {
             }
             self.separating = true;
         }
-        self.frames_separated += (b - a) as u64;
         let at = (WARMUP + a) * HOP;
         let wav = &self.input[at..at + (b - a - 1) * HOP + N_FFT];
-        self.sep
-            .frames(model, voice, wav, &mut self.frames[..(b - a) * N_FFT]);
+        let out = &mut self.frames[..(b - a) * N_FFT];
+        self.frames_separated += self.sep.frames(model, voice, wav, out) as u64;
         for t in 0..b - a {
             add(&mut self.ola, &self.frames[t * N_FFT..(t + 1) * N_FFT]);
             let mut hop = [0.0; HOP];

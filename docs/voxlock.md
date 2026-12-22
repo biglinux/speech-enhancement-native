@@ -164,7 +164,8 @@ LSTM's recurrence takes all bands of all frames as one batch
 frame. The integer sums are exact, so the number of frames per call does not
 change the output. The LSTM gates, softmax and masker `tanh` run 8 lanes wide.
 
-Each `Separator` keeps a second thread. A call runs in 15 phases, each split
+Each `Separator` keeps a second thread. A call runs in 15 phases, or 17 with the
+presence detector below, each split
 into two tasks (a half of the bands, or a direction of the band BiLSTM) or one
 per frame, and either thread takes the next task of the current phase. The
 worker sleeps between calls; a task it does not reach in time, the caller runs,
@@ -227,6 +228,40 @@ Loading the model and enrolling a voice take 0.15 s more. The products
 take about two thirds of the cycles. Each call streams the weights it uses
 from memory once, the masker's 10.6 MB among them, so fewer frames per call cost
 more.
+
+### Resting without the speaker
+
+`Separator::rest_absent`, off by default and experimental, stops a frame after the
+second of the six blocks while the enrolled speaker is absent, and gives silence for
+it. The decision comes from the activations there (`voxlock/src/presence.rs`): each
+band's 128 values, normalized, become 16, and a GRU of 96 over all bands and the
+frame's level against the voice sample's scores every fourth frame, 32 ms. The
+speaker stays present for 320 ms after the last score above the threshold. It hears
+no later frame, so it adds no delay; the overlap-add fades each edge. Blocks 3 to 6
+keep their state across the frames that skip them.
+
+The detector learned from 30 s conversations of an enrolled person and one other
+made of LibriSpeech voices: turns alone, together and silent, a simulated room for
+each voice, the other of the same sex in three of four and 0 to 20 dB below, noise
+20 to 45 dB below, and 70% of the conversations through DeepFilterNet3. The
+threshold misses 2% of the person's audible speech on conversations of voices held
+out. `tools/export_presence.py` turns its PyTorch weights into the file the crate
+embeds.
+
+Over 29 stretches of 2.5 min of AMI meetings on the 5600H, 5 frames a call:
+
+| | Whole network | Resting |
+|---|---|---|
+| Cycles | 100% | 58% |
+| Frames past the detector | 100% | 35% |
+| The person's speech lowered by more than 10 dB | 2.7% | 2.4% |
+| Others' speech lowered by less than 10 dB | 12.3% | 12.4% |
+
+It saves work and does not isolate better: which other voice leaks changes from
+stretch to stretch, since the later blocks resume from an old state. Against the
+whole network's output, resting lowers 1.3% of the person's speech by more than 10
+dB, 10.8% in the worst stretch, and matches the rest to 24 dB on average. While the
+person speaks it saves nothing.
 
 ## Plugin
 
@@ -297,6 +332,7 @@ read at the first run.
 | 8 `Voice gate depth (dB)` | control in | 0 (default): no gate; above 0, the gate on `Raw` and how far it lowers the pauses |
 | 9 `Voice detector (0 Silero, 1 FireRedVAD)` | control in | the gate's detector |
 | 10 `Voice sensitivity (1 sensitive, 3 normal, 5 strict)` | control in | the gate's sensitivity, 3 by default |
+| 11 `Rest while the voice is absent (experimental)` | control in | 1: silence, at less cost, while the enrolled voice is absent ([above](#resting-without-the-speaker)); 0 by default |
 
 `voxlock_native_deferred` and `voxlock_native_raw_deferred` run the capture
 plugins on a worker thread (README) and end with one audio output per audio
