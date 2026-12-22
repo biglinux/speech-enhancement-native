@@ -24,7 +24,7 @@ tier.
 | `voxlock-native` | VoxLock target-speaker extraction ([which label](docs/voxlock.md#plugin)) | `/usr/lib/ladspa/libvoxlock.so` | `voxlock_native`, `voxlock_native_raw`, `voxlock_native_media` |
 | | The same model over a whole call | `/usr/bin/voxlock-isolate` | |
 | | The speakers of a recording, one file each ([how](docs/voxlock.md#speakers-of-a-recording)) | `/usr/bin/voxlock-diarize` | |
-| `voice-isolator-native` | Inworld Voice Isolator v1 realtime voice isolation ([which label](docs/voice-isolator.md#plugin)) | `/usr/lib/ladspa/libvoice_isolator.so` | `voice_isolator_native` |
+| `voice-isolator-native` | Inworld Voice Isolator v1 realtime voice isolation ([which label](docs/voice-isolator.md#plugin)) | `/usr/lib/ladspa/libvoice_isolator.so` | `voice_isolator_native`, `voice_isolator_vulkan_deferred` |
 | | The same model over whole recordings | `/usr/bin/voice-isolator-enhance` | |
 
 All plugins take mono at 48 kHz (the limiter at any rate) and accept any host
@@ -48,7 +48,7 @@ runs on a worker thread of its own
 only copies samples, so a model late under load delays the voice instead of
 making the audio server's cycle late. The delay starts the largest host block
 and 20 ms over the model's own (50 ms for VoxLock and 80 ms for the Voice
-Isolator, which run on 40 ms at a time), grows while the worker is behind, and
+Isolator, which run on 40 ms at a time, 30 ms on a GPU), grows while the worker is behind, and
 returns in quiet stretches once the worker has kept up through 5 s of sound; `latency` adds that starting
 delay. A VoxLock worker behind runs every 10 ms block waiting, up to 80 ms, at
 once, which costs it less per second, and past 60 ms behind VoxLock rests its
@@ -75,7 +75,8 @@ CPU seconds per minute of audio, one core, measured with `perf stat`
 
 ## Build
 
-Rust 1.98.1 or newer (`rust-toolchain.toml`).
+Rust 1.98.1 or newer (`rust-toolchain.toml`), and `glslc` (the `shaderc`
+package) for the Voice Isolator's Vulkan shaders.
 
 ```sh
 cargo build --release --locked \

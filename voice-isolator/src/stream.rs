@@ -5,6 +5,7 @@
 //! overlap-added correction, divided by the summed squared window.
 
 use crate::network::Network;
+use crate::vulkan::Gpu;
 use crate::{BINS, CORRECTION_BOUND, HOP, LOOKAHEADS, Model, N_FFT};
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -17,8 +18,39 @@ const HALF: usize = N_FFT / 2;
 /// never allocate.
 pub const RESERVED_PUSH: usize = 8192;
 
+/// Where the network runs.
+enum Engine {
+    Cpu(Box<Network>),
+    Gpu(Box<Gpu>),
+}
+
+impl Engine {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Cpu(n) => n.capacity(),
+            Self::Gpu(g) => g.capacity(),
+        }
+    }
+
+    fn lookahead(&self) -> usize {
+        match self {
+            Self::Cpu(n) => n.lookahead(),
+            Self::Gpu(g) => g.lookahead(),
+        }
+    }
+
+    fn restart(&mut self, lookahead: usize) {
+        match self {
+            Self::Cpu(n) => n.restart(lookahead),
+            Self::Gpu(g) => g.restart(lookahead),
+        }
+    }
+}
+
 pub struct Stream {
-    network: Network,
+    network: Engine,
+    /// Whether the GPU failed: from then on every frame passes dry.
+    failed: bool,
     /// The look-ahead in frames.
     lookahead: usize,
     forward: Arc<dyn RealToComplex<f32>>,
@@ -54,14 +86,31 @@ pub struct Stream {
 impl Stream {
     /// A stream at look-ahead index `lookahead` of [`LOOKAHEADS`], computing up
     /// to `capacity` frames per call on `threads` threads, the caller's among
-    /// them, each on a physical core of its own, fastest first.
+    /// them, each on a physical core of its own, fastest first; a model on a
+    /// GPU runs there, on the caller's thread alone.
+    ///
+    /// # Errors
+    /// If the GPU has no room for the stream.
     ///
     /// # Panics
     /// If `lookahead` is not an index of [`LOOKAHEADS`], `capacity` is 0 or
     /// above [`MAX_FRAMES`], or a thread cannot be started.
-    #[must_use]
-    pub fn new(model: &Model, lookahead: usize, capacity: usize, threads: usize) -> Self {
+    pub fn new(
+        model: &Model,
+        lookahead: usize,
+        capacity: usize,
+        threads: usize,
+    ) -> Result<Self, String> {
         assert!(lookahead < LOOKAHEADS.len() && (1..=MAX_FRAMES).contains(&capacity));
+        let network = match &model.gpu {
+            Some(backbone) => Engine::Gpu(Box::new(Gpu::new(backbone, capacity, lookahead)?)),
+            None => Engine::Cpu(Box::new(Network::new(
+                &model.weights,
+                capacity,
+                lookahead,
+                threads,
+            ))),
+        };
         let mut planner = RealFftPlanner::new();
         let forward = planner.plan_fft_forward(N_FFT);
         let inverse = planner.plan_fft_inverse(N_FFT);
@@ -73,8 +122,9 @@ impl Stream {
                 (0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / N_FFT as f64).cos()) as f32
             })
             .collect();
-        Self {
-            network: Network::new(&model.weights, capacity, lookahead, threads),
+        Ok(Self {
+            network,
+            failed: false,
             lookahead: LOOKAHEADS[lookahead],
             forward,
             inverse,
@@ -96,7 +146,7 @@ impl Stream {
             frame: vec![0.0; N_FFT],
             spectrum: vec![Complex::default(); BINS],
             scratch: vec![Complex::default(); scratch_len],
-        }
+        })
     }
 
     /// Input samples that follow an output sample before its release, at most.
@@ -112,6 +162,7 @@ impl Stream {
     /// If `lookahead` is not an index of [`LOOKAHEADS`].
     pub fn reset(&mut self, lookahead: usize) {
         self.network.restart(lookahead);
+        self.failed = false;
         self.lookahead = LOOKAHEADS[lookahead];
         self.audio.clear();
         self.audio_base = 0;
@@ -121,6 +172,13 @@ impl Stream {
         self.envelope.clear();
         self.ola_base = 0;
         self.released = 0;
+    }
+
+    /// Whether the GPU failed since the stream began: its frames pass dry until
+    /// [`Stream::reset`].
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     /// Keeps the background the network removes `db` below its level, 0 to
@@ -142,7 +200,9 @@ impl Stream {
     /// Lets the network's threads ask RTKit for the caller's priority, on a
     /// caller that is no host's audio thread.
     pub fn allow_blocking(&mut self) {
-        self.network.allow_blocking();
+        if let Engine::Cpu(network) = &mut self.network {
+            network.allow_blocking();
+        }
     }
 
     /// Feeds `input` and appends the output samples it completes to `out`.
@@ -182,17 +242,29 @@ impl Stream {
                 self.batch_spectra[k * BINS..(k + 1) * BINS].copy_from_slice(&self.spectrum);
             }
             #[cfg(test)]
-            crate::plugin_faults::hit(self.network.poison_point());
+            if let Engine::Cpu(network) = &mut self.network {
+                crate::plugin_faults::hit(network.poison_point());
+            }
             let raw = &mut self.batch_raw[..count * BINS * 4];
-            // SAFETY: a `Model` exists only on a CPU with AVX2 and FMA.
-            unsafe {
-                self.network
-                    .run(&model.weights, &self.batch_spectra[..count * BINS], raw)
-            };
+            let spectra = &self.batch_spectra[..count * BINS];
+            match &mut self.network {
+                // SAFETY: a `Model` exists only on a CPU with AVX2 and FMA.
+                Engine::Cpu(network) => unsafe { network.run(&model.weights, spectra, raw) },
+                Engine::Gpu(_) if self.failed => raw.fill(0.0),
+                Engine::Gpu(gpu) => {
+                    // SAFETY: as above.
+                    if let Err(e) = unsafe { gpu.run(&model.weights, spectra, raw) } {
+                        eprintln!("voice-isolator: {e}; the input passes as it is");
+                        self.failed = true;
+                        raw.fill(0.0);
+                    }
+                }
+            }
             // A state gone non-finite starts the network again; these frames
             // pass dry, a zero correction.
             if !raw.iter().all(|v| v.is_finite()) {
-                self.network.restart(self.network.lookahead());
+                let lookahead = self.network.lookahead();
+                self.network.restart(lookahead);
                 raw.fill(0.0);
             }
             for k in 0..count {

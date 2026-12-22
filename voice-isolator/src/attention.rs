@@ -29,8 +29,8 @@ fn frequencies() -> [f64; HEAD_DIM / 2] {
 
 /// The rotation of frame `position`: cosines and sines of its 32 angles.
 pub struct Rotation {
-    cos: [f32; HEAD_DIM / 2],
-    sin: [f32; HEAD_DIM / 2],
+    pub cos: [f32; HEAD_DIM / 2],
+    pub sin: [f32; HEAD_DIM / 2],
 }
 
 impl Rotation {

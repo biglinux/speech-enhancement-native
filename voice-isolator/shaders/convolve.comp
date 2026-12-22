@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+
+// A Mamba's convolution over the last four inputs, then SiLU: along time
+// (`order` 0), up the bands (1) or down them (2).
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+    Position now;
+    Half4 u;
+    Float4 w; // [4][256], the oldest input's first, then 256 biases
+    Half4 tail; // [TAIL][band][256]
+    Half4 o;
+    uint stride;
+    uint order;
+};
+
+void main() {
+    uint c = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    int f = int(t / BANDS), b = int(t % BANDS);
+    vec4 input_ = vec4(u.v[t * stride + c]);
+    vec4 v = w.v[1024 + c] + w.v[768 + c] * input_;
+    [[unroll]] for (int j = 1; j < 4; j++) {
+        vec4 past = vec4(0);
+        if (order == 0) {
+            past = vec4(f >= j ? u.v[(t - j * BANDS) * stride + c]
+                               : tail.v[((now.tail + TAIL + f - j) % TAIL * BANDS + b) * 256 + c]);
+        } else {
+            int from = order == 1 ? b - j : b + j;
+            if (from >= 0 && from < int(BANDS)) {
+                past = vec4(u.v[(f * BANDS + from) * stride + c]);
+            }
+        }
+        v += w.v[(3 - j) * 256 + c] * past;
+    }
+    if (order == 0) {
+        tail.v[((now.tail + f) % TAIL * BANDS + b) * 256 + c] = f16vec4(input_);
+    }
+    o.v[t * 256 + c] = f16vec4(v / (1.0 + exp(-v)));
+}

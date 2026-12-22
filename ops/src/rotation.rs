@@ -41,6 +41,23 @@ pub fn rotate(x: &mut [f32]) {
     }
 }
 
+/// Undoes [`rotate`]: `x ← D·H·x / √n` in place.
+///
+/// # Panics
+/// As [`rotate`] does.
+pub fn unrotate(x: &mut [f32]) {
+    check(x.len());
+    let flip = |x: &mut [f32]| {
+        for (v, sign) in x.iter_mut().zip(signs()) {
+            *v = f32::from_bits(v.to_bits() ^ sign);
+        }
+    };
+    // `rotate` applies `D` first: a second one cancels it.
+    flip(x);
+    rotate(x);
+    flip(x);
+}
+
 /// Rotates each row of `w`, row-major with `cols` columns, as [`rotate`] does.
 ///
 /// # Panics
@@ -322,6 +339,19 @@ mod tests {
                 (got - want).abs() < 1e-4 * (n as f64).sqrt(),
                 "{n}: {got} vs {want}"
             );
+        }
+    }
+
+    #[test]
+    fn unrotate_undoes_rotate() {
+        for n in [8, 512, 2048] {
+            let x = vector(n, 5);
+            let mut y = x.clone();
+            rotate(&mut y);
+            unrotate(&mut y);
+            for (a, b) in x.iter().zip(&y) {
+                assert!((a - b).abs() < 1e-5, "{n}: {a} vs {b}");
+            }
         }
     }
 

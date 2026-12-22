@@ -9,7 +9,8 @@ pkgver=${BIG_PKGSTAMP%-*}
 pkgrel=${BIG_PKGSTAMP#*-}
 arch=('x86_64')
 url="https://github.com/biglinux/${pkgbase}"
-makedepends=('git' 'rust' 'libpipewire')
+# shaderc: glslc compiles the Voice Isolator's Vulkan shaders.
+makedepends=('git' 'rust' 'libpipewire' 'shaderc')
 # VoxLock's checkpoint, Apache-2.0 (NOTICE, item 6), turned into the engine's
 # own model file by voxlock-bundle in build().
 _voxlock_rev=2413b292bc2c337bfc19a9802aaf3e011e68e9c4
@@ -135,10 +136,11 @@ package_voxlock-native() {
 }
 
 package_voice-isolator-native() {
-    pkgdesc='Inworld Voice Isolator v1 realtime voice isolation, native int8/SIMD Rust engine (LADSPA plugin and file tool)'
+    pkgdesc='Inworld Voice Isolator v1 realtime voice isolation, native int8/SIMD and Vulkan Rust engine (LADSPA plugin and file tool)'
     license=('MIT OR Apache-2.0' 'Apache-2.0')
     depends=('libgcc' 'glibc')
-    optdepends=('rtkit: real-time priority for the worker threads')
+    optdepends=('rtkit: real-time priority for the worker threads'
+                'vulkan-icd-loader: the network on the GPU')
 
     cd "${srcdir}/${pkgbase}" || return
     install -Dm755 target/release/libvoice_isolator.so "${pkgdir}/usr/lib/ladspa/libvoice_isolator.so"

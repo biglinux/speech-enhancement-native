@@ -163,6 +163,51 @@ against the checkpoint's 233 MB: the matrices as the int8 rows the engine
 quantizes them to, the backbone's rotated (`.qr`), the rest and the metadata
 unchanged. The engine refuses a bundle of unrotated backbone rows by name.
 
+## On a GPU
+
+`Model::load_vulkan` moves the backbone and the decoders to a GPU through
+Vulkan compute; the STFT and the band encoders stay on the CPU. The model file
+is the same: its int8 rows are turned back from their rotation and stored as
+half floats, which the GPU multiplies directly. Activations, keys and values
+are half floats too, sums and the Mamba states floats. Each Mamba's output
+projections are multiplied into the projection after them as they load. On the
+recordings of the CPU engine's 49.4 dB, the output is at 50.0 dB mean, 45.6 dB
+minimum.
+
+A call is one submission of about 110 steps over 7 compute shaders, waited
+for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
+weights are shared by the streams of a model.
+
+It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, buffer device
+addresses and `VK_KHR_external_fence_fd`, and a CPU with F16C. It prefers a
+discrete GPU to an integrated one, and has run on one GPU only, a GTX 1660 Ti
+with NVIDIA's driver. There, at 30 ms a call:
+
+| | |
+|---|---|
+| CPU per minute of audio | 3 to 10 s, against 139 to 143 s on the CPU |
+| GPU use | about 40%, 12 ms a call |
+| Board power | 48 to 65 W, by the clocks the driver picks, against 35 W idle |
+| Video memory | 114 MB of weights, and 477 MB a stream |
+
+Between 4 and 11 s into a load, this GPU often ran the matrix products up to a
+hundred times slower for a second or two, whatever the audio, the queue, the
+memory they read or its priority. The clocks it reported stayed up and no other
+program was at work; the cause is unknown. The longer a shader's loop, the
+worse: with the products' loop unrolled over 16 columns by 8 rows, a 12 ms call
+took 480 ms and the voice broke up for half a second, in every run in which it
+happened. The loop is therefore 2 columns by 4 rows, for a third more GPU time a
+call, and the plugin computes 30 ms at a time with room for 50: 10 runs out of
+10 without a gap, where 40 ms with room for 40 gave 7 out of 8 one of 34 ms.
+
+There is no fallback to the CPU. Without such a GPU `load_vulkan` returns an
+error; if the GPU fails later, or does not answer within 2 s, the input passes
+as it is until `Stream::reset`, and `Stream::failed` tells.
+
+`glslc` (the `shaderc` package) compiles the shaders of
+`voice-isolator/shaders` as the crate builds. `voice-isolator-enhance --vulkan`
+runs a recording on the GPU.
+
 ## Plugin
 
 `libvoice_isolator.so` holds the LADSPA plugin `voice_isolator_native` for 48
@@ -177,6 +222,11 @@ time, for 40 ms less delay. On the i5-13400 with four threads, 20 ms
 calls take a fifth more CPU than 40 ms ones, and up to 5% of them ran past
 their 20 ms when fed in real time. On the CPU, prefer the 40 ms label.
 
+`voice_isolator_vulkan_deferred` runs the network [on a GPU](#on-a-gpu), 30 ms at
+a time. `instantiate` fails without one the network runs on, with the reason on
+stderr, so a host can offer the CPU's label instead. There is no label without
+the worker: a run sleeps until the GPU is done, which no audio thread may do.
+
 The worker's queue adds the host block, the least run and as long again for its
 computing: 80 ms over the host block, 40 ms under the 20 ms label. With 10 ms
 for the computing, which takes 26 ms for a 40 ms run, the voice broke up for a
@@ -190,7 +240,7 @@ ones.
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `Attenuation Limit (dB)` | control in | 0 to 100: the output is the voice and what the model removes that many dB down. 100 (default) keeps the voice alone, 0 passes the input; read every run, without a ramp |
 | 3 `latency` | control out | 2047 + 480 × look-ahead frames: 3007 samples (62.6 ms) at 20 ms |
-| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup` |
+| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate` |
 | 5 `Look-ahead (0 none, 1 20 ms, 2 40 ms)` | control in | 1 by default. A change starts the stream again at the new latency |
 
 The model is `$VOICE_ISOLATOR_NATIVE_MODEL`, else

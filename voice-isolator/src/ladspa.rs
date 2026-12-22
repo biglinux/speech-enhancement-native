@@ -10,8 +10,8 @@ use crate::{LOOKAHEADS, Model, Stream};
 use ops::DenormalGuard;
 use plugin_guard::{Guarded, input_sample, no_unwind};
 use std::collections::VecDeque;
-use std::ffi::{OsStr, OsString, c_char, c_int, c_ulong, c_void};
-use std::path::PathBuf;
+use std::ffi::{CStr, OsStr, OsString, c_char, c_int, c_ulong, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 const PORT_INPUT: c_int = 0x1;
@@ -129,33 +129,60 @@ static HINTS: [Hint; PORT_COUNT] = [
     },
 ];
 
-static DESC: Descriptor = Descriptor {
-    unique_id: 0x00B6_5660,
-    label: c"voice_isolator_native".as_ptr(),
-    // Not HARD_RT_CAPABLE: the run that completes a frame computes it, so its
-    // cost is not proportional to its sample count.
-    properties: 0,
-    name: c"Inworld Voice Isolator v1 realtime (native)".as_ptr(),
-    maker: c"BigLinux".as_ptr(),
-    copyright: c"MIT OR Apache-2.0; Voice Isolator weights Apache-2.0".as_ptr(),
-    port_count: PORT_COUNT as c_ulong,
-    port_descriptors: PORTS.as_ptr(),
-    port_names: NAMES.0.as_ptr(),
-    port_range_hints: HINTS.as_ptr(),
-    implementation_data: std::ptr::null_mut(),
-    instantiate: Some(instantiate),
-    connect_port: Some(connect),
-    activate: Some(activate),
-    run: Some(run),
-    run_adding: None,
-    set_run_adding_gain: None,
-    deactivate: None,
-    cleanup: Some(cleanup),
-};
+type Instantiate = unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void;
 
-// Weak cache: instances share live weights, released with the last instance.
-// Only instantiate and cleanup take this mutex.
-static CACHE: Mutex<Option<(PathBuf, Weak<Model>)>> = Mutex::new(None);
+const fn describe(
+    unique_id: c_ulong,
+    label: &'static CStr,
+    name: &'static CStr,
+    instantiate: Instantiate,
+) -> Descriptor {
+    Descriptor {
+        unique_id,
+        label: label.as_ptr(),
+        // Not HARD_RT_CAPABLE: the run that completes a frame computes it, so
+        // its cost is not proportional to its sample count.
+        properties: 0,
+        name: name.as_ptr(),
+        maker: c"BigLinux".as_ptr(),
+        copyright: c"MIT OR Apache-2.0; Voice Isolator weights Apache-2.0".as_ptr(),
+        port_count: PORT_COUNT as c_ulong,
+        port_descriptors: PORTS.as_ptr(),
+        port_names: NAMES.0.as_ptr(),
+        port_range_hints: HINTS.as_ptr(),
+        implementation_data: std::ptr::null_mut(),
+        instantiate: Some(instantiate),
+        connect_port: Some(connect),
+        activate: Some(activate),
+        run: Some(run),
+        run_adding: None,
+        set_run_adding_gain: None,
+        deactivate: None,
+        cleanup: Some(cleanup),
+    }
+}
+
+static DESC: Descriptor = describe(
+    0x00B6_5660,
+    c"voice_isolator_native",
+    c"Inworld Voice Isolator v1 realtime (native)",
+    instantiate,
+);
+
+/// Published only deferred: a run waits for the GPU, which no audio thread may.
+static VULKAN_DESC: Descriptor = describe(
+    0x00B6_5664,
+    c"voice_isolator_vulkan",
+    c"Inworld Voice Isolator v1 realtime (Vulkan)",
+    instantiate_vulkan,
+);
+
+// Weak caches, one an engine: instances share live weights, released with the last instance.
+// Only instantiate and cleanup take these mutexes, never both at once.
+static CACHE: Cache = Mutex::new(None);
+static VULKAN_CACHE: Cache = Mutex::new(None);
+
+type Cache = Mutex<Option<(PathBuf, Weak<Model>)>>;
 
 struct Instance {
     model: Arc<Model>,
@@ -170,10 +197,10 @@ struct Instance {
 }
 
 impl Instance {
-    fn new(model: Arc<Model>, threads: usize) -> Self {
-        let stream = Stream::new(&model, DEFAULT_LOOKAHEAD, FRAMES_PER_CALL, threads);
+    fn new(model: Arc<Model>, threads: usize) -> Result<Self, String> {
+        let stream = Stream::new(&model, DEFAULT_LOOKAHEAD, FRAMES_PER_CALL, threads)?;
         let longest = crate::N_FFT + crate::HOP * LOOKAHEADS[LOOKAHEADS.len() - 1];
-        Self {
+        Ok(Self {
             model,
             stream,
             lookahead: DEFAULT_LOOKAHEAD,
@@ -181,7 +208,7 @@ impl Instance {
             queue: VecDeque::with_capacity(2 * longest + SLICE),
             released: Vec::with_capacity(longest + SLICE),
             played: 0,
-        }
+        })
     }
 
     /// The value of a control port; unconnected and non-finite both read as
@@ -245,7 +272,8 @@ impl Instance {
                 unsafe { output.add(start + k).write(y) };
             }
         }
-        for (port, value) in [(LATENCY_PORT, latency as f32), (FAULT_PORT, 0.0)] {
+        let fault = f32::from(self.stream.failed());
+        for (port, value) in [(LATENCY_PORT, latency as f32), (FAULT_PORT, fault)] {
             let p = self.ports[port];
             if !p.is_null() {
                 // SAFETY: connected control ports point to one float each.
@@ -286,28 +314,47 @@ fn threads(value: Option<&OsStr>) -> Result<usize, String> {
         .ok_or_else(|| format!("VOICE_ISOLATOR_NATIVE_THREADS must be 1 to 32, not {value:?}"))
 }
 
-unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
+/// An instance over the model `load` reads, or the one `cache` still has.
+fn open(
+    rate: c_ulong,
+    cache: &Cache,
+    load: fn(&Path) -> Result<Model, String>,
+) -> Result<Instance, String> {
     if rate != crate::SAMPLE_RATE as c_ulong {
-        return std::ptr::null_mut();
+        return Err(format!("it runs at 48000 Hz, not {rate}"));
     }
+    let path = model_path(std::env::var_os("VOICE_ISOLATOR_NATIVE_MODEL"));
+    let threads = threads(std::env::var_os("VOICE_ISOLATOR_NATIVE_THREADS").as_deref())?;
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let cached = cache
+        .as_ref()
+        .filter(|(p, _)| p == &path)
+        .and_then(|(_, weak)| weak.upgrade());
+    let model = match cached {
+        Some(model) => model,
+        None => {
+            let model = Arc::new(load(&path)?);
+            *cache = Some((path, Arc::downgrade(&model)));
+            model
+        }
+    };
+    drop(cache);
+    Instance::new(model, threads)
+}
+
+unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
     plugin_guard::instantiate(c"voice_isolator_native", || {
-        let path = model_path(std::env::var_os("VOICE_ISOLATOR_NATIVE_MODEL"));
-        let threads = threads(std::env::var_os("VOICE_ISOLATOR_NATIVE_THREADS").as_deref()).ok()?;
-        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let cached = cache
-            .as_ref()
-            .filter(|(p, _)| p == &path)
-            .and_then(|(_, weak)| weak.upgrade());
-        let model = match cached {
-            Some(model) => model,
-            None => {
-                let model = Arc::new(Model::load(&path).ok()?);
-                *cache = Some((path, Arc::downgrade(&model)));
-                model
-            }
-        };
-        drop(cache);
-        Some(Instance::new(model, threads))
+        open(rate, &CACHE, Model::load).ok()
+    })
+}
+
+/// Null without a GPU the network runs on, with the reason on stderr: the host
+/// chooses the CPU's plugin, which costs far more of it.
+unsafe extern "C" fn instantiate_vulkan(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
+    plugin_guard::instantiate(c"voice_isolator_vulkan", || {
+        open(rate, &VULKAN_CACHE, Model::load_vulkan)
+            .inspect_err(|e| eprintln!("voice_isolator_vulkan: {e}"))
+            .ok()
     })
 }
 
@@ -358,9 +405,11 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     // SAFETY: the host calls cleanup once and never uses the handle afterwards.
     unsafe { plugin_guard::cleanup::<Instance>(h) };
     no_unwind((), || {
-        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
-            *cache = None;
+        for cache in [&CACHE, &VULKAN_CACHE] {
+            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
+                *cache = None;
+            }
         }
     });
 }
@@ -380,21 +429,43 @@ unsafe fn before_run(h: *mut c_void, _overdue: usize) {
 /// LADSPA host entry point: the plugin on the host's thread, then as
 /// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
 /// input's delayed copy appended. The deferred plugin computes 40 ms at a time;
-/// the last one 20 ms, for 40 ms less delay at a sixth more CPU time.
+/// the next one 20 ms, for 40 ms less delay at a sixth more CPU time; the last
+/// one 30 ms, on a GPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
-    static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 2] = [const { OnceLock::new() }; 2];
+    static DEFERRED: [OnceLock<plugin_deferred::Deferred>; 3] = [const { OnceLock::new() }; 3];
     // On four P-cores 40 ms take 26 ms to compute, 34 ms at the 99th
-    // percentile, and 20 ms take 16 and 22: each gets its own length again.
-    let (label, id, least_blocks, compute_blocks) = match index {
+    // percentile, and 20 ms take 16 and 22: each gets its own length again. A
+    // GPU's 30 ms take 12, and several times that for a second once in a while
+    // (`matmul.comp`).
+    let (inner, label, id, least_blocks, compute_blocks) = match index {
         0 => return &raw const DESC,
-        1 => (c"voice_isolator_native_deferred", 0x00B6_5661, 4, 4),
-        2 => (c"voice_isolator_native_deferred_20ms", 0x00B6_5662, 2, 2),
+        1 => (
+            &raw const DESC,
+            c"voice_isolator_native_deferred",
+            0x00B6_5661,
+            4,
+            4,
+        ),
+        2 => (
+            &raw const DESC,
+            c"voice_isolator_native_deferred_20ms",
+            0x00B6_5662,
+            2,
+            2,
+        ),
+        3 => (
+            &raw const VULKAN_DESC,
+            c"voice_isolator_vulkan_deferred",
+            0x00B6_5663,
+            3,
+            5,
+        ),
         _ => return std::ptr::null(),
     };
     // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
-    // and `DESC` is static.
-    let inner = unsafe { &*(&raw const DESC).cast::<plugin_deferred::Descriptor>() };
+    // and the descriptors are static.
+    let inner = unsafe { &*inner.cast::<plugin_deferred::Descriptor>() };
     DEFERRED[index as usize - 1]
         .get_or_init(|| {
             let pacing = plugin_deferred::Pacing {
@@ -415,11 +486,11 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 mod tests {
     use super::*;
     use crate::plugin_faults::{self, Plugin};
-    use crate::tests::{noisy_speech, skipped, synthetic_model};
+    use crate::tests::{noisy_speech, skipped, synthetic_gpu_model, synthetic_model};
 
     fn synthetic_instance() -> *mut c_void {
         plugin_guard::instantiate(c"voice_isolator_native", || {
-            Some(Instance::new(Arc::new(synthetic_model()), 2))
+            Instance::new(Arc::new(synthetic_model()), 2).ok()
         })
     }
 
@@ -430,6 +501,20 @@ mod tests {
             controls: &[],
             env: &[],
             recovery_blocks: 100,
+        }
+    }
+
+    fn synthetic_gpu_instance() -> *mut c_void {
+        plugin_guard::instantiate(c"voice_isolator_vulkan", || {
+            Instance::new(Arc::new(synthetic_gpu_model()?), 1).ok()
+        })
+    }
+
+    fn gpu_plugin() -> Plugin {
+        Plugin {
+            descriptor: (&raw const VULKAN_DESC).cast(),
+            instantiate: Some(synthetic_gpu_instance),
+            ..plugin()
         }
     }
 
@@ -475,7 +560,7 @@ mod tests {
         let input = &noisy_speech()[..24_000];
         for (lookahead, &frames) in LOOKAHEADS.iter().enumerate() {
             let h = plugin_guard::instantiate(c"voice_isolator_native", || {
-                Some(Instance::new(Arc::clone(&model), 2))
+                Instance::new(Arc::clone(&model), 2).ok()
             });
             let mut out = input.to_vec();
             // SAFETY: `h` is live until cleanup.
@@ -485,7 +570,7 @@ mod tests {
                 cleanup(h);
                 latency
             };
-            let mut s = Stream::new(&model, lookahead, 8, 2);
+            let mut s = Stream::new(&model, lookahead, 8, 2).unwrap();
             let mut want = Vec::new();
             s.push(&model, input, &mut want);
             let delay = crate::N_FFT - 1 + crate::HOP * frames;
@@ -510,7 +595,7 @@ mod tests {
         let input = &noisy_speech()[..24_000];
         let run_at = |attenuation: f32| {
             let h = plugin_guard::instantiate(c"voice_isolator_native", || {
-                Some(Instance::new(Arc::clone(&model), 2))
+                Instance::new(Arc::clone(&model), 2).ok()
             });
             let mut out = input.to_vec();
             // SAFETY: `h` is live until cleanup.
@@ -565,6 +650,7 @@ mod tests {
         for (index, want) in [
             (1, c"voice_isolator_native_deferred"),
             (2, c"voice_isolator_native_deferred_20ms"),
+            (3, c"voice_isolator_vulkan_deferred"),
         ] {
             // SAFETY: the entry point hands out a static descriptor.
             let desc = unsafe { &*ladspa_descriptor(index) };
@@ -572,13 +658,13 @@ mod tests {
             // SAFETY: as above, `port_count` names.
             let (label, last) = unsafe {
                 (
-                    std::ffi::CStr::from_ptr(desc.label),
-                    std::ffi::CStr::from_ptr(*desc.port_names.add(PORT_COUNT)),
+                    CStr::from_ptr(desc.label),
+                    CStr::from_ptr(*desc.port_names.add(PORT_COUNT)),
                 )
             };
             assert_eq!((label, last), (want, c"Input (delayed)"));
         }
-        assert!(ladspa_descriptor(3).is_null());
+        assert!(ladspa_descriptor(4).is_null());
     }
 
     #[test]
@@ -611,6 +697,28 @@ mod tests {
         plugin_faults::poisoned_state_recovers(
             &plugin(),
             concat!(module_path!(), "::poisoned_state_recovers"),
+        );
+    }
+
+    #[test]
+    fn hostile_input_stays_finite_on_gpu() {
+        if synthetic_gpu_model().is_none() {
+            return;
+        }
+        plugin_faults::hostile_input_stays_finite(
+            &gpu_plugin(),
+            concat!(module_path!(), "::hostile_input_stays_finite_on_gpu"),
+        );
+    }
+
+    #[test]
+    fn poisoned_state_recovers_on_gpu() {
+        if synthetic_gpu_model().is_none() {
+            return;
+        }
+        plugin_faults::poisoned_state_recovers(
+            &gpu_plugin(),
+            concat!(module_path!(), "::poisoned_state_recovers_on_gpu"),
         );
     }
 }

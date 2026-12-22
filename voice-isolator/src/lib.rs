@@ -18,10 +18,12 @@ mod network;
 #[path = "../../testdata/plugin_faults.rs"]
 mod plugin_faults;
 mod stream;
+mod vulkan;
 mod weights;
 
 use ops::safetensors::Tensors;
 use std::path::Path;
+use std::sync::Arc;
 
 pub use stream::{MAX_FRAMES, Stream};
 
@@ -128,6 +130,8 @@ fn check_config(t: &Tensors) -> Result<(), String> {
 /// The network's weights, as int8 rows where a product reads them.
 pub struct Model {
     weights: weights::Weights,
+    /// The backbone and the decoders on a GPU, for the streams to run there.
+    gpu: Option<Arc<vulkan::Backbone>>,
 }
 
 impl Model {
@@ -137,15 +141,37 @@ impl Model {
     /// If the CPU lacks AVX2 or FMA, the file cannot be read, its config is not
     /// the realtime model's, or a tensor is missing or has another shape.
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
-            return Err("the voice isolator needs a CPU with AVX2 and FMA".into());
-        }
-        let t = Tensors::read(path)?;
-        check_config(&t)?;
+        let t = open(path)?;
         Ok(Self {
-            weights: weights::Weights::load(&t)?,
+            weights: weights::Weights::load(&t, true)?,
+            gpu: None,
         })
     }
+
+    /// [`Model::load`] onto a GPU, where its streams run.
+    ///
+    /// # Errors
+    /// As [`Model::load`], and if there is no GPU with what the network needs,
+    /// Vulkan 1.3 and 16-bit floats among it, or its memory is short.
+    pub fn load_vulkan(path: &Path) -> Result<Self, String> {
+        Self::on_gpu(&open(path)?)
+    }
+
+    fn on_gpu(t: &Tensors) -> Result<Self, String> {
+        let weights = weights::Weights::load(t, false)?;
+        let gpu = Some(Arc::new(vulkan::Backbone::load(t, &weights)?));
+        Ok(Self { weights, gpu })
+    }
+}
+
+/// The tensors of a model file this CPU and engine can run.
+fn open(path: &Path) -> Result<Tensors, String> {
+    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+        return Err("the voice isolator needs a CPU with AVX2 and FMA".into());
+    }
+    let t = Tensors::read(path)?;
+    check_config(&t)?;
+    Ok(t)
 }
 
 /// Writes the engine's model file from the release checkpoint, replacing
@@ -165,7 +191,8 @@ mod tests {
     /// A model of deterministic weights the shape of the release checkpoint's.
     pub fn synthetic_model() -> Model {
         Model {
-            weights: weights::Weights::load(&Tensors::synthetic()).unwrap(),
+            weights: weights::Weights::load(&Tensors::synthetic(), true).unwrap(),
+            gpu: None,
         }
     }
 
@@ -208,7 +235,7 @@ mod tests {
         frames: usize,
         threads: usize,
     ) -> Vec<f32> {
-        let mut s = Stream::new(model, 1, frames, threads);
+        let mut s = Stream::new(model, 1, frames, threads).unwrap();
         let mut out = Vec::new();
         for piece in input.chunks(push) {
             s.push(model, piece, &mut out);
@@ -273,7 +300,7 @@ mod tests {
         }
         let model = synthetic_model();
         let input = &noisy_speech()[..24_000];
-        let mut s = Stream::new(&model, 2, 4, 2);
+        let mut s = Stream::new(&model, 2, 4, 2).unwrap();
         let mut first = Vec::new();
         s.push(&model, input, &mut first);
         s.reset(1);
@@ -281,5 +308,69 @@ mod tests {
         s.push(&model, input, &mut again);
         s.flush(&model, &mut again);
         assert_eq!(again, stream(&model, input, input.len(), 4, 2));
+    }
+
+    /// The synthetic model on this machine's GPU; without one, `None`, and the
+    /// reason on stderr, past the harness's capture.
+    pub fn synthetic_gpu_model() -> Option<Model> {
+        use std::io::Write;
+        if skipped() {
+            return None;
+        }
+        Model::on_gpu(&Tensors::synthetic())
+            .inspect_err(|e| {
+                let _ = writeln!(std::io::stderr(), "skipped a GPU test: {e}");
+            })
+            .ok()
+    }
+
+    // The CPU engine is the oracle, past the attention window's length, where
+    // the past wraps, and for calls of any number of frames.
+    #[test]
+    fn gpu_agrees_with_cpu() {
+        let Some(gpu) = synthetic_gpu_model() else {
+            return;
+        };
+        let cpu = synthetic_model();
+        let mut input = noisy_speech().repeat(5);
+        input.truncate((WINDOW + 8 * MAX_FRAMES) * HOP);
+        let want = stream(&cpu, &input, 48_000, 8, 4);
+        // What the network took from the input, against what it should have.
+        let agreement = |out: &[f32], from: usize, to: usize| {
+            let (mut signal, mut error) = (0f32, 0f32);
+            for k in from..to {
+                signal += (want[k] - input[k]).powi(2);
+                error += (out[k] - want[k]).powi(2);
+            }
+            10.0 * (signal / error).log10()
+        };
+        // The last second's past is the longest.
+        let whole = input.len();
+        for (push, frames, from, to) in [
+            (48_000, 8, whole - 48_000, whole),
+            (960, 3, 0, 48_000),
+            (333, 1, 0, 48_000),
+        ] {
+            let out = stream(&gpu, &input[..to], push, frames, 1);
+            let db = agreement(&out, from, to - 4 * N_FFT);
+            assert!(db > 50.0, "{frames} frames a call: {db} dB");
+        }
+    }
+
+    #[test]
+    fn gpu_reset_starts_over() {
+        let Some(model) = synthetic_gpu_model() else {
+            return;
+        };
+        let input = &noisy_speech()[..24_000];
+        let mut s = Stream::new(&model, 2, 4, 1).unwrap();
+        let mut first = Vec::new();
+        s.push(&model, input, &mut first);
+        s.reset(1);
+        let mut again = Vec::new();
+        s.push(&model, input, &mut again);
+        assert!(!s.failed());
+        s.flush(&model, &mut again);
+        assert_eq!(again, stream(&model, input, input.len(), 4, 1));
     }
 }

@@ -11,6 +11,8 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+libc = "0.2"
 ops = { path = "../ops" }
 plugin-deferred = { path = "../plugin-deferred" }
 plugin-guard = { path = "../plugin-guard" }

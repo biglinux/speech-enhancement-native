@@ -252,7 +252,8 @@ pub struct Weights {
 pub const BLOCK_KINDS: [bool; 7] = [true, false, true, false, true, false, true];
 
 impl Weights {
-    pub fn load(t: &Tensors) -> Result<Self, String> {
+    /// The weights, without the blocks unless `backbone`: a GPU holds its own.
+    pub fn load(t: &Tensors, backbone: bool) -> Result<Self, String> {
         let mut bands = Vec::with_capacity(BANDS);
         for (b, (start, end)) in band_edges().into_iter().enumerate() {
             let inputs = 2 * (end - start);
@@ -280,7 +281,8 @@ impl Weights {
             });
         }
         let mut blocks = Vec::with_capacity(BLOCK_KINDS.len());
-        for (i, &attention) in BLOCK_KINDS.iter().enumerate() {
+        let kinds: &[bool] = if backbone { &BLOCK_KINDS } else { &[] };
+        for (i, &attention) in kinds.iter().enumerate() {
             let p = format!("blocks.{i}");
             blocks.push(if attention {
                 Block::Attention {

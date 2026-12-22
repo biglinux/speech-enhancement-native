@@ -8,17 +8,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-usage: voice-isolator-enhance --model FILE [--lookahead MS] [--threads N] < f32le > f32le
+usage: voice-isolator-enhance --model FILE [--lookahead MS] [--threads N] [--vulkan] < f32le > f32le
 
   --model FILE    denoiser_realtime.safetensors of inworld/voice-isolator, or its bundle
   --lookahead MS  0, 20 or 40 (default: 20)
-  --threads N     1 to 32 (default: one per core of the fastest kind, at most 8)";
+  --threads N     1 to 32 (default: one per core of the fastest kind, at most 8)
+  --vulkan        run the network on the GPU, on one thread";
 
 /// Samples read at once: one second.
 const CHUNK: usize = voice_isolator::SAMPLE_RATE;
 
 fn run() -> Result<(), String> {
     let mut model = None;
+    let mut vulkan = false;
     let mut lookahead = 1;
     let mut threads = ops::cpus::by_speed().1.clamp(1, 8);
     let mut args = std::env::args_os().skip(1);
@@ -28,6 +30,7 @@ fn run() -> Result<(), String> {
                 println!("{USAGE}");
                 return Ok(());
             }
+            Some("--vulkan") => vulkan = true,
             Some("--model") => model = args.next().map(PathBuf::from),
             Some("--lookahead") => {
                 let ms = args.next().and_then(|v| v.to_str()?.parse::<usize>().ok());
@@ -47,9 +50,13 @@ fn run() -> Result<(), String> {
         }
     }
     let model = model.ok_or_else(|| format!("--model is required\n{USAGE}"))?;
-    let model = voice_isolator::Model::load(&model)?;
+    let model = if vulkan {
+        voice_isolator::Model::load_vulkan(&model)?
+    } else {
+        voice_isolator::Model::load(&model)?
+    };
     let mut stream =
-        voice_isolator::Stream::new(&model, lookahead, voice_isolator::MAX_FRAMES, threads);
+        voice_isolator::Stream::new(&model, lookahead, voice_isolator::MAX_FRAMES, threads)?;
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     let mut bytes = vec![0u8; 4 * CHUNK];
