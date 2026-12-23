@@ -60,7 +60,7 @@ impl Enrollment {
                         // instance saved, or none to enroll again.
                         Keep::File(path) => {
                             if let Err(e) = save_voice(path, sample)
-                                && e.kind() != std::io::ErrorKind::AlreadyExists
+                                && !path.exists()
                             {
                                 let path = path.display();
                                 log(&format!("cannot save the voice to {path}: {e}"));
@@ -161,7 +161,10 @@ pub(crate) fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
         .and_then(|()| file.sync_data())
         .and_then(|()| std::fs::hard_link(&tmp, path));
     let _ = std::fs::remove_file(&tmp);
-    written
+    written?;
+    // Until then a power cut can take the voice and leave its temporary copy.
+    path.parent()
+        .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
 }
 
 /// A voice file's samples, at most 30 s.
