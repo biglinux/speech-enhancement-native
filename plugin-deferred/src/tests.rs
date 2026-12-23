@@ -522,7 +522,7 @@ fn overdue_output_skips_through_sound() {
     let instance = unsafe { &mut *host.h.cast::<Instance>() };
     let shared = instance.shared.clone();
     shared.stop.store(true, Ordering::Release);
-    shared.wake();
+    instance.wake();
     instance.worker.take().unwrap().join().unwrap();
     let allowed = instance.slack + WORK_BLOCK;
     // The stand-in's output and the delayed input, interleaved.
