@@ -464,11 +464,13 @@ mod tests {
         let mut out = Vec::new();
         s.push(&model, &input[..24_000], &mut out);
         s.lose_gpu();
-        for piece in input[24_000..].chunks(480) {
+        // Four frames a call: one alone would hardly reach past the last good ones.
+        for piece in input[24_000..].chunks(4 * HOP) {
             s.push(&model, piece, &mut out);
         }
         assert!(s.failed());
-        for k in 24_000 + N_FFT..out.len() {
+        // No frame computed before the loss reaches this far.
+        for k in 24_000..out.len() {
             assert!((out[k] - input[k]).abs() < 1e-5, "sample {k}");
         }
         s.reset(1);
