@@ -53,9 +53,15 @@ _licenses() {
     install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" LICENSE-MIT LICENSE-APACHE NOTICE
 }
 
+# For each package whose binaries embed the voice detectors (silero-vad, firered-vad).
+_detector_licenses() {
+    install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" \
+        silero-vad/model/LICENSE-Silero firered-vad/model/LICENSE-FireRedVAD
+}
+
 package_deepfilternet3-native() {
     pkgdesc='DeepFilterNet3 noise suppression with a Silero or FireRedVAD voice gate, native int8/SIMD Rust engine (LADSPA plugins)'
-    license=('MIT OR Apache-2.0')
+    license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
     optdepends=('rtkit: real-time priority for the worker thread')
     # Transition from deepfilternet-quantized-ladspa, which also held the AEC:
@@ -72,15 +78,12 @@ package_deepfilternet3-native() {
     _licenses
     install -Dm644 deepfilternet3/LICENSE-DeepFilterNet-MIT \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-DeepFilterNet-MIT"
-    install -Dm644 silero-vad/model/LICENSE-Silero \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-Silero"
-    install -Dm644 firered-vad/model/LICENSE-FireRedVAD \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-FireRedVAD"
+    _detector_licenses
 }
 
 package_dpdfnet-native() {
     pkgdesc='DPDFNet-2 48 kHz HR noise suppression, native int8/SIMD Rust engine (LADSPA plugin and multithreaded file tool)'
-    license=('MIT OR Apache-2.0' 'Apache-2.0')
+    license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
     optdepends=('rtkit: real-time priority for the worker thread')
 
@@ -91,9 +94,7 @@ package_dpdfnet-native() {
         dpdfnet/model/dpdfnet2_48khz_hr-w8a16/{manifest.json,packing.json,weights.bin}
     _licenses
     install -Dm644 dpdfnet/model/LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-DPDFNet"
-    # dpdfnet-enhance --speech-only embeds the FireRedVAD AED.
-    install -Dm644 firered-vad/model/LICENSE-FireRedVAD \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-FireRedVAD"
+    _detector_licenses
 }
 
 package_gtcrn-aec-native() {
@@ -112,7 +113,7 @@ package_gtcrn-aec-native() {
 }
 
 package_voxlock-native() {
-    pkgdesc='VoxLock target-speaker extraction and pyannote speaker diarization, native int8/SIMD Rust engine (LADSPA plugin and file tools)'
+    pkgdesc='VoxLock target-speaker extraction and pyannote speaker diarization, native int8/SIMD Rust engine (LADSPA plugin and file tools; needs AVX2 and FMA)'
     license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
     optdepends=('rtkit: real-time priority for the worker thread')
@@ -125,19 +126,15 @@ package_voxlock-native() {
     install -Dm644 "${srcdir}/voxlock-model.safetensors" \
         "${pkgdir}/usr/share/voxlock-native/model.safetensors"
     _licenses
-    # The voice gate embeds Silero VAD and FireRedVAD; voxlock-diarize embeds
-    # pyannote's segmentation model.
-    install -Dm644 silero-vad/model/LICENSE-Silero \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-Silero"
-    install -Dm644 firered-vad/model/LICENSE-FireRedVAD \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-FireRedVAD"
+    _detector_licenses
+    # voxlock-diarize embeds pyannote's segmentation model.
     install -Dm644 pyannote-segmentation/model/LICENSE-pyannote \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-pyannote"
 }
 
 package_voice-isolator-native() {
-    pkgdesc='Inworld Voice Isolator v1 realtime voice isolation, native int8/SIMD and Vulkan Rust engine (LADSPA plugin and file tool)'
-    license=('MIT OR Apache-2.0' 'Apache-2.0')
+    pkgdesc='Inworld Voice Isolator v1 realtime voice isolation, native int8/SIMD and Vulkan Rust engine (LADSPA plugin and file tool; needs AVX2 and FMA)'
+    license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
     optdepends=('rtkit: real-time priority for the worker threads'
                 'vulkan-icd-loader: the network on the GPU')
@@ -148,4 +145,5 @@ package_voice-isolator-native() {
     install -Dm644 "${srcdir}/voice-isolator-model.safetensors" \
         "${pkgdir}/usr/share/voice-isolator-native/model.safetensors"
     _licenses
+    _detector_licenses
 }
