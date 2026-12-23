@@ -782,29 +782,141 @@ mod fault_tests {
 mod abi_contract_tests {
     use super::*;
 
-    #[test]
-    fn unsupported_streams_fail_before_loading() {
-        let mut stream = spa_audio_info_raw {
+    /// The one stream format the canceller takes.
+    fn mono() -> spa_audio_info_raw {
+        spa_audio_info_raw {
             format: SPA_AUDIO_FORMAT_F32P,
             flags: 0,
             rate: 48_000,
             channels: 1,
             position: [0; 64],
+        }
+    }
+
+    #[test]
+    fn unsupported_streams_fail_before_loading() {
+        let rate = || spa_audio_info_raw {
+            rate: 44_100,
+            ..mono()
         };
-        assert!(valid_format(Some(&stream)));
-        assert!(!valid_format(None));
-        stream.rate = 44_100;
-        assert_eq!(
-            // SAFETY: m_init rejects the rate before it touches the null object.
-            unsafe { m_init(ptr::null_mut(), ptr::null(), &stream) },
-            -EINVAL
-        );
-        stream.rate = 48_000;
-        stream.channels = 2;
-        assert!(!valid_format(Some(&stream)));
-        stream.channels = 1;
-        stream.format = 0;
-        assert!(!valid_format(Some(&stream)));
+        let format = || spa_audio_info_raw {
+            format: 0,
+            ..mono()
+        };
+        let stereo = spa_audio_info_raw {
+            channels: 2,
+            ..mono()
+        };
+        with_handle(|object, dict| {
+            let refused = |status: c_int, case: &str| {
+                assert_eq!(status, -EINVAL, "{case}");
+                // SAFETY: `object` is the live handle, which nothing else uses.
+                let engine = unsafe { (*object.cast::<Handle>()).engine };
+                assert!(engine.is_null(), "{case} loaded the model");
+            };
+            for (case, info) in [("rate", rate()), ("format", format()), ("stereo", stereo)] {
+                // SAFETY: a live handle, its dict and a valid stream.
+                refused(unsafe { m_init(object, dict, &info) }, case);
+            }
+            // SAFETY: as above; `init` takes a null stream.
+            refused(unsafe { m_init(object, dict, ptr::null()) }, "no stream");
+            for bad in 0..3 {
+                for damaged in [rate(), format()] {
+                    let mut infos = [mono(), mono(), mono()];
+                    infos[bad] = damaged;
+                    let [a, b, c] = &mut infos;
+                    // SAFETY: a live handle, its dict and three streams.
+                    let status = unsafe { m_init2(object, dict, a, b, c) };
+                    refused(status, &format!("init2 stream {bad}"));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn run_refuses_missing_buffers() {
+        const N: usize = 32;
+        let (mic, far) = ([0.1f32; N], [0.2f32; N]);
+        let mut result = [0.0f32; N];
+        let (rec, play, out) = ([mic.as_ptr()], [far.as_ptr()], [result.as_mut_ptr()]);
+        let (no_input, no_output) = ([ptr::null()], [ptr::null_mut()]);
+        // A sample's address is a multiple of four.
+        let skewed_input = [mic.as_ptr().wrapping_byte_add(2)];
+        let skewed_output = [result.as_mut_ptr().wrapping_byte_add(2)];
+        type Buffers = (*const *const f32, *const *const f32, *const *mut f32);
+        let (rec, play, out) = (rec.as_ptr(), play.as_ptr(), out.as_ptr());
+        let cases: [(&str, Buffers, u32, c_int); 11] = [
+            ("sound", (rec, play, out), N as u32, 0),
+            ("nothing", (ptr::null(), ptr::null(), ptr::null()), 0, 0),
+            ("no rec", (ptr::null(), play, out), N as u32, -EINVAL),
+            ("no play", (rec, ptr::null(), out), N as u32, -EINVAL),
+            ("no out", (rec, play, ptr::null()), N as u32, -EINVAL),
+            (
+                "null rec",
+                (no_input.as_ptr(), play, out),
+                N as u32,
+                -EINVAL,
+            ),
+            (
+                "null play",
+                (rec, no_input.as_ptr(), out),
+                N as u32,
+                -EINVAL,
+            ),
+            (
+                "null out",
+                (rec, play, no_output.as_ptr()),
+                N as u32,
+                -EINVAL,
+            ),
+            (
+                "skewed rec",
+                (skewed_input.as_ptr(), play, out),
+                N as u32 - 1,
+                -EINVAL,
+            ),
+            (
+                "skewed play",
+                (rec, skewed_input.as_ptr(), out),
+                N as u32 - 1,
+                -EINVAL,
+            ),
+            (
+                "skewed out",
+                (rec, play, skewed_output.as_ptr()),
+                N as u32 - 1,
+                -EINVAL,
+            ),
+        ];
+        with_engine(|object| {
+            for (case, (rec, play, out), n, status) in cases {
+                // SAFETY: each array holds one channel, null, skewed or of `n`
+                // samples; `run` never writes the arrays.
+                let got = unsafe { m_run(object, rec, play, out.cast_mut(), n) };
+                assert_eq!(got, status, "{case}");
+            }
+        });
+        with_handle(|object, _| {
+            // SAFETY: a handle without an engine and no handle, sound buffers.
+            unsafe {
+                assert_eq!(m_run(object, rec, play, out.cast_mut(), N as u32), -EINVAL);
+                assert_eq!(
+                    m_run(ptr::null_mut(), rec, play, out.cast_mut(), N as u32),
+                    -EINVAL
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn foreign_interface_type_refused() {
+        with_handle(|object, _| {
+            let mut iface = object;
+            let foreign = c"Spa:Pointer:Interface:Node".as_ptr();
+            // SAFETY: `object` is the live handle, and `iface` a live local.
+            let status = unsafe { h_get_interface(object.cast(), foreign, &mut iface) };
+            assert_eq!((status, iface), (-ENOTSUP, ptr::null_mut()));
+        });
     }
 
     #[test]
@@ -949,8 +1061,9 @@ mod abi_contract_tests {
         (mic, far)
     }
 
-    /// Runs `host` on a handle whose `init` loaded the test model, then clears it.
-    fn with_engine<R>(host: impl FnOnce(*mut c_void) -> R) -> R {
+    /// Runs `host` on a handle without an engine and the arguments that name the
+    /// test model, then clears it.
+    fn with_handle<R>(host: impl FnOnce(*mut c_void, &spa_dict) -> R) -> R {
         let model = std::ffi::CString::new(test_model::model_path()).unwrap();
         let items = [spa_dict_item {
             key: c"gtcrn.model".as_ptr(),
@@ -961,28 +1074,24 @@ mod abi_contract_tests {
             n_items: 1,
             items: items.as_ptr(),
         };
-        let stream = spa_audio_info_raw {
-            format: SPA_AUDIO_FORMAT_F32P,
-            flags: 0,
-            rate: 48_000,
-            channels: 1,
-            position: [0; 64],
-        };
         let mut handle = std::mem::MaybeUninit::<Handle>::uninit();
         let h = handle.as_mut_ptr();
-        // SAFETY: `handle` has room for a Handle; the dict and the stream
-        // outlive the calls.
-        unsafe {
-            assert_eq!(
-                f_init(ptr::null(), h.cast(), ptr::null(), ptr::null(), 0),
-                0
-            );
-            assert_eq!(m_init(h.cast(), &dict, &stream), 0);
-        }
-        let result = host(h.cast());
+        // SAFETY: `handle` has room for a Handle.
+        let status = unsafe { f_init(ptr::null(), h.cast(), ptr::null(), ptr::null(), 0) };
+        assert_eq!(status, 0);
+        let result = host(h.cast(), &dict);
         // SAFETY: the handle is initialized and cleared once, here.
         unsafe { h_clear(h.cast()) };
         result
+    }
+
+    /// [`with_handle`] once its `init` loaded the test model.
+    fn with_engine<R>(host: impl FnOnce(*mut c_void) -> R) -> R {
+        with_handle(|object, dict| {
+            // SAFETY: a live handle, its dict and a valid stream.
+            assert_eq!(unsafe { m_init(object, dict, &mono()) }, 0);
+            host(object)
+        })
     }
 
     /// Run the signals through the C ABI in host blocks of `block` samples,

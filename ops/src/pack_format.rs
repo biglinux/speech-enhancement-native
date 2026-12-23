@@ -217,4 +217,36 @@ mod tests {
         assert!(sections(&broken, g).is_err());
         assert!(sections(&packed[..packed.len() - 1], g).is_err());
     }
+
+    /// Each damaged file is refused by the check made for it, so none stands in
+    /// for another that is gone.
+    #[test]
+    fn damaged_files_name_their_defect() {
+        let g = Geometry {
+            hidden: 8,
+            floats: 3,
+            integers: 192,
+            scales: 24,
+        };
+        let raw = vec![1u8; g.raw_len()];
+        let packed = convert(&raw, g).unwrap();
+        assert!(sections(&packed, g).is_ok());
+        let flipped = |at: usize| {
+            let mut b = packed.clone();
+            b[at] ^= 1;
+            b
+        };
+        let mut damaged = vec![
+            ("raw weight length", raw[1..].to_vec()),
+            ("truncated DFNPAIR1 header", packed[..63].to_vec()),
+            ("nonzero DFNPAIR1 padding", flipped(64 + 4 * g.floats)),
+            ("noncanonical offsets/length", [&packed[..], &[0]].concat()),
+        ];
+        damaged.extend([8, 12, 16, 20, 24, 28].map(|at| ("geometry/version", flipped(at))));
+        damaged.extend([32, 40, 48, 56].map(|at| ("noncanonical offsets/length", flipped(at))));
+        for (k, (defect, bytes)) in damaged.iter().enumerate() {
+            let error = sections(bytes, g).err().unwrap_or_default();
+            assert!(error.contains(defect), "row {k}, {defect}: got {error:?}");
+        }
+    }
 }
