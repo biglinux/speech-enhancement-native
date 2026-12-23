@@ -147,7 +147,7 @@ fn start_channel<'scope>(
         let cpu = pins.get(i).copied().flatten();
         spawn(scope, move || {
             if let Some(cpu) = cpu {
-                ops::cpus::pin(cpu);
+                ops::cpus::pin(&[cpu]);
             }
             let _denormals = DenormalGuard::new();
             while let Ok(hop) = input.recv() {

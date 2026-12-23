@@ -99,8 +99,8 @@ pub struct Stream {
 impl Stream {
     /// A stream at look-ahead index `lookahead` of [`LOOKAHEADS`], computing up
     /// to `capacity` frames per call on `threads` threads, the caller's among
-    /// them, each on a physical core of its own, fastest first; a model on a
-    /// GPU runs there, on the caller's thread alone.
+    /// them, kept on one hardware thread of each fast core; a model on a GPU
+    /// runs there, on the caller's thread alone.
     ///
     /// # Errors
     /// If the GPU has no room for the stream.

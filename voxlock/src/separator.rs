@@ -638,7 +638,7 @@ impl Separator {
                         // SAFETY: no preconditions.
                         mb.tid.store(unsafe { libc::gettid() }, Ordering::Release);
                         if let Some(cpu) = pin {
-                            ops::cpus::pin(cpu);
+                            ops::cpus::pin(&[cpu]);
                         }
                         serve(&mb, &mut scratch);
                     })
@@ -735,7 +735,7 @@ impl Separator {
         crate::ladspa::plugin_faults::hit(&mut self.h);
         // Kept beside its pinned workers for the call only, so that a separator
         // made later on this thread does not spawn its workers onto this CPU.
-        let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
+        let _pinned = self.caller_cpu.map(|cpu| ops::cpus::Pinned::new(&[cpu]));
         // The workers follow the caller's priority as it changes: raised once
         // RTKit answers it, ordinary again once it gives real time up.
         let priority = caller_priority();

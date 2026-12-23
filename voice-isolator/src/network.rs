@@ -151,18 +151,20 @@ pub struct Network {
     /// Whether the team may ask RTKit for the caller's priority: on no host's
     /// audio thread.
     may_block: bool,
-    /// The CPU the caller takes during each call, beside the pinned workers.
-    caller_cpu: Option<usize>,
+    /// The CPUs the threads run on, the caller during each call.
+    cores: Vec<usize>,
 }
 
 impl Network {
     /// A stream from its first frame, computing up to `capacity` frames per call
     /// at look-ahead index `lookahead` of [`crate::LOOKAHEADS`], on `threads`
-    /// threads: the caller and `threads - 1` workers, each kept on a physical
-    /// core of its own, fastest first, the caller on the first during each
-    /// call. The scheduler, waking a thread near the one that woke it, would put
-    /// two on the hardware threads of one core, where each runs the products at
-    /// about half speed, and a token range on a slower core holds up its phase.
+    /// threads: the caller and `threads - 1` workers, kept together on one
+    /// hardware thread of each fast core, the caller during each call. The
+    /// scheduler, waking a thread near the one that woke it, would put two on the
+    /// hardware threads of one core, where each runs the products at about half
+    /// speed, and a token range on a slower core holds up its phase. Which core
+    /// each takes is the scheduler's choice, so that a stream leaves the cores that
+    /// another keeps busy.
     pub fn new(weights: &Weights, capacity: usize, lookahead: usize, threads: usize) -> Self {
         let tokens = capacity * BANDS;
         let carried = weights
@@ -188,12 +190,12 @@ impl Network {
             .collect();
         let vectors = tokens.max(BANDS);
         let threads = threads.max(1);
-        let cpus = ops::cpus::by_speed().0;
-        let team = match cpus.split_first() {
-            Some((_, workers)) if !workers.is_empty() => {
-                Team::pinned(threads - 1, "voice-isolator", workers)
-            }
-            _ => Team::new(threads - 1, "voice-isolator"),
+        let (mut cores, fast) = ops::cpus::by_speed();
+        cores.truncate(threads.max(fast));
+        let team = {
+            // Started under it, the workers inherit it.
+            let _kept = ops::cpus::Pinned::new(&cores);
+            Team::new(threads - 1, "voice-isolator")
         };
         Self {
             carried,
@@ -229,9 +231,7 @@ impl Network {
                 .collect(),
             team,
             may_block: false,
-            // Alone, it goes where the scheduler puts it, so that several streams of
-            // one thread do not share a core.
-            caller_cpu: cpus.first().copied().filter(|_| threads > 1),
+            cores,
         }
     }
 
@@ -293,8 +293,8 @@ impl Network {
         assert!((1..=self.capacity).contains(&frames) && raw.len() >= frames * BINS * 4);
         self.team.follow_caller(self.may_block);
         // Kept for the call only, so threads the caller starts later are not
-        // pinned there.
-        let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
+        // kept there. One alone goes where the scheduler puts it.
+        let _kept = (self.threads.len() > 1).then(|| ops::cpus::Pinned::new(&self.cores));
         let tokens = frames * BANDS;
         self.rotations.clear();
         self.rotations
