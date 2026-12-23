@@ -79,6 +79,20 @@ fn empty_input_and_partial_frames() {
     assert!(enhance(&[0; 12], 2, 2).is_err());
 }
 #[test]
+fn unusable_options_refused_at_once() {
+    for (channels, threads, level, option) in [
+        (0, 1, None, "channels and threads"),
+        (1, 0, None, "channels and threads"),
+        (1, 1, Some(0), "sensitivity"),
+        (1, 1, Some(6), "sensitivity"),
+    ] {
+        let mut out = Vec::new();
+        let refused = offline::enhance(&load(), &[][..], &mut out, channels, threads, 48.0, level);
+        let error = refused.expect_err("an unusable option");
+        assert!(error.contains(option), "{option}: got {error}");
+    }
+}
+#[test]
 fn speech_only_filters_the_enhanced_output() {
     let mut voice = vec![0.0; 3 * 48_000];
     voice.extend(speech());

@@ -161,29 +161,84 @@ pub extern "C" fn dpdfnet_native_latency_samples() -> usize {
     crate::audio::LATENCY
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    const MODEL: *const c_char = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/model/dpdfnet2_48khz_hr-w8a16\0"
+    )
+    .as_ptr()
+    .cast();
+
+    #[test]
+    fn null_pointers_are_refused() {
+        let input = [0.0f32; BINS * 2];
+        let mut output = [0.0f32; BINS * 2];
+        let (i, o) = (input.as_ptr(), output.as_mut_ptr());
+        // SAFETY: every pointer is null or covers the floats the call asks for, and
+        // the handle is destroyed once.
+        unsafe {
+            assert!(dpdfnet_native_create(null()).is_null());
+            dpdfnet_native_reset(null_mut());
+            dpdfnet_native_destroy(null_mut());
+            let h = dpdfnet_native_create(MODEL);
+            for (h, i, o, status) in [
+                (h, i, o, 0),
+                (null_mut(), i, o, -1),
+                (h, null(), o, -1),
+                (h, i, null_mut(), -1),
+            ] {
+                let case = (h.is_null(), i.is_null(), o.is_null());
+                assert_eq!(dpdfnet_native_spectrum(h, i, o), status, "{case:?}");
+                assert_eq!(
+                    dpdfnet_native_process(h, i, o, 480, 0.0),
+                    status,
+                    "{case:?}"
+                );
+            }
+            dpdfnet_native_destroy(h);
+        }
+    }
+
+    #[test]
+    fn trace_writes_within_capacity() {
+        const UNWRITTEN: f32 = -7.0;
+        // SAFETY: `out` covers the capacity given, and the handle is destroyed once.
+        unsafe {
+            let h = dpdfnet_native_create(MODEL);
+            let len = dpdfnet_native_trace(h, 0, null_mut(), usize::MAX);
+            assert!(len > 0);
+            let mut out = vec![UNWRITTEN; len];
+            let p = out.as_mut_ptr();
+            assert_eq!(dpdfnet_native_trace(null(), 0, p, len), 0);
+            assert_eq!(dpdfnet_native_trace(h, 0, p, len - 1), len);
+            assert_eq!(out, vec![UNWRITTEN; len]);
+            assert_eq!(dpdfnet_native_trace(h, 0, out.as_mut_ptr(), len), len);
+            assert!(!out.contains(&UNWRITTEN));
+            dpdfnet_native_destroy(h);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[expect(deprecated, reason = "_mm_getcsr is the only stable reader of MXCSR")]
     fn process_restores_caller_fp_environment() {
         use std::arch::x86_64::_mm_getcsr;
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/model/dpdfnet2_48khz_hr-w8a16\0"
-        );
-        // SAFETY: `dir` is NUL-terminated, `x` covers `n` floats, and the handle
-        // is destroyed once.
+        // SAFETY: `x` covers `n` floats, and the handle is destroyed once.
         unsafe {
-            let h = super::dpdfnet_native_create(dir.as_ptr().cast());
+            let h = dpdfnet_native_create(MODEL);
             assert!(!h.is_null());
             let before = _mm_getcsr();
             assert_eq!(before & 0x8040, 0, "FTZ/DAZ already set");
             let mut x = vec![1e-3f32; 4800];
             let n = x.len();
             let p = x.as_mut_ptr();
-            assert_eq!(super::dpdfnet_native_process(h, p, p, n, 100.0), 0);
+            assert_eq!(dpdfnet_native_process(h, p, p, n, 100.0), 0);
             assert_eq!(_mm_getcsr(), before);
-            super::dpdfnet_native_destroy(h);
+            dpdfnet_native_destroy(h);
         }
     }
 }

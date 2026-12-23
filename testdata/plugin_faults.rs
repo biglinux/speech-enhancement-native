@@ -64,6 +64,9 @@ pub trait Instance {
     /// Runs one block of at most `BLOCK` samples; returns its output.
     fn run(&mut self, x: &[f32]) -> Vec<f32>;
     fn activate(&mut self);
+    /// Runs one block with the audio input unconnected and one with the output,
+    /// where the host may leave a port so.
+    fn run_unconnected(&mut self) {}
     /// The label the instance's fault file holds.
     fn label(&self) -> &'static CStr;
 }
@@ -139,6 +142,22 @@ impl Instance for Host {
         // SAFETY: `h` is live, and the connected buffers hold `BLOCK` samples.
         unsafe { self.d.run.unwrap()(self.h, x.len() as c_ulong) };
         self.output[..x.len()].to_vec()
+    }
+
+    fn run_unconnected(&mut self) {
+        let connect = self.d.connect_port.unwrap();
+        for (port, buffer) in [
+            (ladspa::INPUT, self.input.as_mut_ptr()),
+            (ladspa::OUTPUT, self.output.as_mut_ptr()),
+        ] {
+            // SAFETY: `h` is live, `run` takes null for a port left unconnected,
+            // and the buffers hold `BLOCK` samples and outlive `h`.
+            unsafe {
+                connect(self.h, port as c_ulong, std::ptr::null_mut());
+                self.d.run.unwrap()(self.h, BLOCK as c_ulong);
+                connect(self.h, port as c_ulong, buffer);
+            }
+        }
     }
 
     fn label(&self) -> &'static CStr {
@@ -262,7 +281,8 @@ pub fn panic_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl F
 }
 
 /// NaN, ±Inf, subnormal, huge and full-scale square input never make the output
-/// non-finite or fail the instance, and the model keeps running.
+/// non-finite or fail the instance, and the model keeps running; an unconnected
+/// audio port neither crashes the host nor fails the instance.
 pub fn hostile_input_stays_finite(plugin: &Plugin, test: &str) {
     hostile_contract(test, plugin.env, || Host::new(plugin));
 }
@@ -300,6 +320,7 @@ pub fn hostile_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl
             let y = host.run(block);
             assert!(y.iter().all(|v| v.is_finite()), "block {k}");
         }
+        host.run_unconnected();
         let hits = HITS.get();
         let speech = noisy_speech(1);
         for block in speech.as_chunks::<BLOCK>().0 {

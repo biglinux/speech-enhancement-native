@@ -265,11 +265,13 @@ impl<P> Drop for Guarded<P> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
-    /// Doubles its input into its output, counts its runs, and panics in the call
-    /// `panic_in` names.
+    /// Doubles its input into its output, counts its resets and runs, and panics
+    /// in the call `panic_in` names.
     struct Probe {
         ports: [*mut f32; 2],
+        resets: usize,
         runs: usize,
         panic_in: &'static str,
     }
@@ -278,6 +280,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 ports: [std::ptr::null_mut(); 2],
+                resets: 0,
                 runs: 0,
                 panic_in: "",
             }
@@ -318,7 +321,10 @@ mod tests {
     }
 
     fn activate(handle: *mut c_void) {
-        guarded(handle).activate(|p| assert!(p.panic_in != "activate", "probe panics in activate"));
+        guarded(handle).activate(|p| {
+            p.resets += 1;
+            assert!(p.panic_in != "activate", "probe panics in activate");
+        });
     }
 
     #[test]
@@ -358,6 +364,8 @@ mod tests {
                 b"probe_label",
                 "{entry}: fault file"
             );
+            let faults = fs::metadata(file.parent().unwrap()).unwrap();
+            assert_eq!(faults.permissions().mode() & 0o777, 0o700, "{entry}");
             assert_eq!(output, input, "{entry}: failing run");
 
             // SAFETY: the instance holds these pointers; nothing else borrows them.
@@ -367,6 +375,8 @@ mod tests {
             assert_eq!(output, [0.1, 0.0, 0.3], "{entry}: later run");
             let runs = if entry == "run" { 2 } else { 1 };
             assert_eq!(guarded(handle).plugin().runs, runs, "{entry}: DSP called");
+            let resets = usize::from(entry == "activate");
+            assert_eq!(guarded(handle).plugin().resets, resets, "{entry}: reset");
             // SAFETY: the handle is live and not used again.
             unsafe { cleanup::<Probe>(handle) };
             assert!(!file.exists(), "{entry}: fault file left behind");
@@ -400,6 +410,51 @@ mod tests {
             unsafe { cleanup::<Probe>(handle) };
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A fault under a relative `$XDG_RUNTIME_DIR` would land in the host's
+    /// working directory.
+    #[test]
+    fn relative_runtime_dir_stays_unwritten() {
+        const TEST: &str = "tests::relative_runtime_dir_stays_unwritten";
+        if std::env::var_os("PLUGIN_GUARD_CHILD").is_some() {
+            let handle = instantiate(c"probe_label", || Ok(Probe::new()));
+            guarded(handle).plugin().panic_in = "activate";
+            activate(handle);
+            // SAFETY: the handle is live and not used again.
+            unsafe { cleanup::<Probe>(handle) };
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plugin-guard-cwd-{}", std::process::id()));
+        // Created here and private, so nothing else can have planted it.
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        for (runtime_dir, written) in [(Path::new("."), false), (&dir, true)] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([TEST, "--exact"])
+                .env("PLUGIN_GUARD_CHILD", "1")
+                .env("XDG_RUNTIME_DIR", runtime_dir)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && report.contains("1 passed"),
+                "{runtime_dir:?}: {report}"
+            );
+            assert_eq!(dir.join("bigsound").exists(), written, "{runtime_dir:?}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pass_through_skips_null_buffers() {
+        let (input, mut output) = ([0.5_f32; 4], [0.25_f32; 4]);
+        // SAFETY: each buffer is null or holds 4 samples.
+        unsafe {
+            pass_through(std::ptr::null(), output.as_mut_ptr(), 4);
+            pass_through(input.as_ptr(), std::ptr::null_mut(), 4);
+        }
+        assert_eq!(output, [0.25; 4]);
     }
 
     #[test]
