@@ -10,7 +10,7 @@
 
 use plugin_guard::ladspa::{
     self, Descriptor, HINT_DEFAULT_HIGH, Handle, Hint, PORT_AUDIO, PORT_CONTROL, PORT_INPUT,
-    PORT_OUTPUT, PortNames, control, report,
+    PORT_OUTPUT, PortNames, control,
 };
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_ulong};
@@ -140,14 +140,19 @@ struct Instance {
 }
 
 impl ladspa::Plugin for Instance {
+    const LATENCY: usize = LATENCY;
     const FAILED: &'static [(usize, f32)] = &[(LATENCY, 0.0)];
 
     fn ports(&mut self) -> &mut [*mut f32] {
         &mut self.ports
     }
 
-    fn reset(&mut self) {
+    unsafe fn reset(&mut self) {
         self.lim.reset();
+    }
+
+    unsafe fn latency(&self) -> usize {
+        self.lim.look
     }
 
     /// Limits `n` samples. A sample the limiter's state turns non-finite resets
@@ -155,12 +160,9 @@ impl ladspa::Plugin for Instance {
     unsafe fn run(&mut self, n: usize) {
         #[cfg(test)]
         crate::plugin_faults::hit(&mut self.lim.history);
-        let [input, output, ceiling, release, latency] = self.ports;
+        let [input, output, ceiling, release, _] = self.ports;
         // SAFETY: a connected control port is valid host storage during run().
-        let (ceiling, release) = unsafe {
-            report(latency, self.lim.look as f32);
-            (control(ceiling), control(release))
-        };
+        let (ceiling, release) = unsafe { (control(ceiling), control(release)) };
         // Control ports move rarely; convert only on change.
         if let Some(db) = ceiling
             && db != self.last_ceiling
@@ -283,7 +285,7 @@ mod plugin_faults;
 mod tests {
     use super::*;
     use crate::plugin_faults::Plugin;
-    use plugin_guard::ladspa::{cleanup, connect_port, run};
+    use plugin_guard::ladspa::{activate, cleanup, connect_port, run};
 
     fn plugin() -> Plugin {
         Plugin {
@@ -331,7 +333,9 @@ mod tests {
             unsafe {
                 connect_port::<Instance>(h, 0, audio.as_mut_ptr());
                 connect_port::<Instance>(h, 1, audio.as_mut_ptr());
-                connect_port::<Instance>(h, LATENCY as c_ulong, &mut latency);
+                connect_port::<Instance>(h, LATENCY as c_ulong, &raw mut latency);
+                activate::<Instance>(h);
+                assert_eq!(latency, (sr as f32 * 0.003).round(), "{sr} Hz, activated");
                 run::<Instance>(h, audio.len() as c_ulong);
                 cleanup::<Instance>(h);
             }

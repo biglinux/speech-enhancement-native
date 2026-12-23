@@ -46,7 +46,9 @@ sudo pacman -S deepfilternet3-native
   ([details](docs/deepfilternet3.md#voice-gate)). It is on by default in
   DeepFilterNet3 only, and raises the latency of both denoisers to 66 ms.
 - **Latency.** Each LADSPA plugin reports its delay, in samples, on an output control
-  port named `latency`, which PipeWire's filter-chain adds to the node latency.
+  port named `latency`, which PipeWire's filter-chain adds to the node latency; for
+  a `_deferred` label it does so
+  [only once the stream starts again](docs/deferred-plugins.md).
 - **Live hosts.** The engines but the limiter also come as `<label>_deferred`, which
   runs the model on a worker thread, so a slow model never makes the audio server
   late ([how](docs/deferred-plugins.md)).

@@ -14,7 +14,7 @@ use plugin_guard::input_sample;
 use plugin_guard::ladspa::{
     self, Descriptor, HINT_DEFAULT_HIGH, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MIDDLE,
     HINT_DEFAULT_MINIMUM, HINT_INTEGER, Handle, Hint, PORT_AUDIO, PORT_CONTROL, PORT_INPUT,
-    PORT_OUTPUT, PortNames, control, report,
+    PORT_OUTPUT, PortNames, control,
 };
 use silero_vad::VoiceGate;
 use std::ffi::{CStr, c_int, c_ulong};
@@ -213,12 +213,13 @@ impl<N: Network> Instance<N> {
     /// The setting of a control port: unconnected or not finite, the one its hint
     /// gives a host.
     fn setting(&self, port: usize) -> f32 {
-        // SAFETY: a connected port points at host control storage valid during run().
+        // SAFETY: a connected port points at host control storage valid during
+        // activate() and run().
         unsafe { control(self.ports[port]) }.unwrap_or(DEFAULTS[port])
     }
 
-    /// Applies the control ports for a run of `n` samples and writes the latency
-    /// port. Returns the expander depth and the silence-floor anchors.
+    /// Applies the control ports for a run of `n` samples. Returns the expander depth
+    /// and the silence-floor anchors.
     fn read_controls(&mut self, n: usize) -> (f32, [f32; NUM_ANCHORS]) {
         let atten_db = self.setting(ATTEN);
         if atten_db != self.last_atten_db {
@@ -241,18 +242,6 @@ impl<N: Network> Instance<N> {
             self.gate.use_firered(self.setting(VOICE_DETECTOR) >= 0.5);
             self.first_run = false;
         }
-        let gate_on = if self.first_run {
-            gate_db > 0.0
-        } else {
-            self.gate_on
-        };
-        let delay = if gate_on {
-            VoiceGate::LAG
-        } else {
-            Self::ENGINE_DELAY
-        };
-        // SAFETY: a connected port points at host control storage valid during run().
-        unsafe { report(self.ports[LATENCY], delay as f32) };
         if self.gate_on && gate_db != self.last_gate_db {
             self.gate.set_depth(gate_db);
             self.last_gate_db = gate_db;
@@ -265,16 +254,31 @@ impl<N: Network> Instance<N> {
 }
 
 impl<N: Network> ladspa::Plugin for Instance<N> {
+    const LATENCY: usize = LATENCY;
     const FAILED: &'static [(usize, f32)] = &[(LATENCY, 0.0)];
 
     fn ports(&mut self) -> &mut [*mut f32] {
         &mut self.ports
     }
 
-    fn reset(&mut self) {
+    unsafe fn reset(&mut self) {
         let ports = self.ports;
         *self = Self::new();
         self.ports = ports;
+    }
+
+    /// The first run settles whether the gate is on: until then its control tells.
+    unsafe fn latency(&self) -> usize {
+        let gate_on = if self.first_run {
+            self.setting(VOICE_GATE) > 0.0
+        } else {
+            self.gate_on
+        };
+        if gate_on {
+            VoiceGate::LAG
+        } else {
+            Self::ENGINE_DELAY
+        }
     }
 
     unsafe fn run(&mut self, n: usize) {

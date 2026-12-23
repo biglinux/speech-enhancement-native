@@ -112,18 +112,25 @@ impl Instance {
     }
     /// The value of a control port; unconnected and non-finite both read as `None`.
     fn control(&self, port: usize) -> Option<f32> {
-        // SAFETY: a connected port points at host control storage valid during run().
+        // SAFETY: a connected port points at host control storage valid during
+        // activate() and run().
         unsafe { control(self.ports[port]) }
+    }
+
+    /// The voice gate's depth, 0 for off.
+    fn gate_db(&self) -> f32 {
+        self.control(VOICE_GATE).map_or(0.0, |v| v.max(0.0))
     }
 }
 impl ladspa::Plugin for Instance {
+    const LATENCY: usize = LATENCY_PORT;
     const FAILED: &'static [(usize, f32)] = &[(LATENCY_PORT, 0.0), (FAULT, 1.0)];
     fn ports(&mut self) -> &mut [*mut f32] {
         &mut self.ports
     }
     /// A new stream: the engine and the gate start over, and the gate is chosen
     /// again at the first run.
-    fn reset(&mut self) {
+    unsafe fn reset(&mut self) {
         self.audio.reset();
         self.gate = VoiceGate::new(0.0, HOP);
         self.gate_line.fill(0.0);
@@ -132,11 +139,21 @@ impl ladspa::Plugin for Instance {
         self.gate_pos = 0;
         self.out_index = 0;
     }
+    /// The first run settles whether the gate is on: until then its control tells.
+    unsafe fn latency(&self) -> usize {
+        let gate_on = if self.first_run {
+            self.gate_db() > 0.0
+        } else {
+            self.gate_on
+        };
+        if gate_on { VoiceGate::LAG } else { LATENCY }
+    }
+
     unsafe fn run(&mut self, n: usize) {
         let [input, output, ..] = self.ports;
         let _denormals = DenormalGuard::new();
         let db = self.control(ATTENUATION).unwrap_or(100.0);
-        let gate_db = self.control(VOICE_GATE).map_or(0.0, |v| v.max(0.0));
+        let gate_db = self.gate_db();
         let sensitivity = self.control(VOICE_SENSITIVITY);
         // Read once, so a live control change never changes the delay the gate adds.
         if self.first_run && n > 0 {
@@ -179,15 +196,8 @@ impl ladspa::Plugin for Instance {
                 unsafe { output.add(start + k).write(y) };
             }
         }
-        let delay = if self.gate_on || (self.first_run && gate_db > 0.0) {
-            VoiceGate::LAG
-        } else {
-            LATENCY
-        };
-        for (port, value) in [(LATENCY_PORT, delay as f32), (FAULT, 0.0)] {
-            // SAFETY: a connected control port points to one float.
-            unsafe { report(self.ports[port], value) };
-        }
+        // SAFETY: a connected control port points to one float.
+        unsafe { report(self.ports[FAULT], 0.0) };
     }
 }
 /// The instance a host asks for at `rate`, or why there is none.
@@ -299,11 +309,13 @@ mod tests {
             connect_port::<Instance>(h, 0, inbuf.as_mut_ptr());
             connect_port::<Instance>(h, 1, outbuf.as_mut_ptr());
             activate::<Instance>(h);
+            let activated = latency;
             for piece in input.chunks(block) {
                 inbuf[..piece.len()].copy_from_slice(piece);
                 run::<Instance>(h, piece.len() as c_ulong);
                 out.extend_from_slice(&outbuf[..piece.len()]);
             }
+            assert_eq!(activated, latency, "the latency on activation");
             cleanup::<Instance>(h);
         }
         (out, latency)

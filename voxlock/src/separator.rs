@@ -601,7 +601,8 @@ impl Separator {
 
     /// For whole recordings: `threads` threads pinned one per physical core,
     /// fastest first, the thread that calls [`Self::frames`] on the first during
-    /// each call, and batches of three frames per thread, so that each thread's
+    /// each call (one thread alone goes where the scheduler puts it, so that several
+    /// recordings at once do not share a core), and batches of three frames per thread, so that each thread's
     /// products keep the rows per weight load of two threads at [`MAX_FRAMES`].
     pub fn with_threads(model: &Model, threads: usize) -> Self {
         let threads = threads.max(1);
@@ -612,7 +613,9 @@ impl Separator {
             MAX_FRAMES.max(3 * threads),
             &cpus[1.min(cpus.len())..],
         );
-        sep.caller_cpu = cpus.first().copied();
+        if threads > 1 {
+            sep.caller_cpu = cpus.first().copied();
+        }
         sep
     }
 
@@ -1728,6 +1731,64 @@ mod tests {
         assert_eq!(whole.1, frames);
         assert!(run(2, 5, Some(|_| true)) == whole);
         assert!(run(2, 5, Some(|_| false)) == (vec![0.0; frames * N_FFT], 0));
+    }
+
+    /// Writes what `tools/train_presence.py` learns from: what the presence detector
+    /// hears at each step of each `NAME.mix` of the directory, as f16 in `NAME.act`.
+    #[test]
+    #[ignore = "a training step: needs PRESENCE_SOUNDS, a directory of tools/presence_sounds.py"]
+    fn write_presence_activations() {
+        let sounds = std::env::var_os("PRESENCE_SOUNDS").expect("PRESENCE_SOUNDS is set");
+        let mixes: Vec<_> = std::fs::read_dir(sounds)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "mix"))
+            .collect();
+        assert!(!mixes.is_empty(), "PRESENCE_SOUNDS holds no .mix file");
+        let model = Model::load(&crate::default_model()).unwrap();
+        let read = |path: &std::path::Path| {
+            crate::read_f32le(std::fs::File::open(path).unwrap(), usize::MAX).unwrap()
+        };
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..crate::default_threads() {
+                scope.spawn(|| {
+                    while let Some(path) = mixes.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let voice = model.enroll(&read(&path.with_extension("enr"))).unwrap();
+                        let wav = crate::reflect_pad(&read(path));
+                        let mut sep = Separator::with_threads(&model, 1);
+                        // The blocks past the detector rest.
+                        sep.rest_absent(true);
+                        sep.presence.recorded = Some(Vec::new());
+                        let mut out = vec![0.0; MAX_FRAMES * N_FFT];
+                        let frames = 1 + (wav.len() - N_FFT) / HOP;
+                        for first in (0..frames).step_by(MAX_FRAMES) {
+                            let k = MAX_FRAMES.min(frames - first);
+                            let heard = &wav[first * HOP..][..(k - 1) * HOP + N_FFT];
+                            sep.frames(&model, &voice, heard, &mut out[..k * N_FFT]);
+                        }
+                        let activations = sep.presence.recorded.take().unwrap();
+                        let bytes: Vec<u8> = activations
+                            .iter()
+                            .flat_map(|&v| half(v).to_le_bytes())
+                            .collect();
+                        std::fs::write(path.with_extension("act"), bytes).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    /// The bits of `v` as an f16, rounded toward zero; what is too small gives zero
+    /// and what is too large the largest.
+    fn half(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = (bits >> 16) as u16 & 0x8000;
+        match (bits >> 23 & 0xff) as i32 - 112 {
+            ..=0 => sign,
+            exponent @ 1..=30 => sign | (exponent as u16) << 10 | (bits >> 13) as u16 & 0x3ff,
+            _ => sign | 0x7bff,
+        }
     }
 
     // The frames with the speaker hold the input's share, those without are the

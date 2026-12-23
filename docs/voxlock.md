@@ -200,7 +200,7 @@ per thread, a group of bands or a direction of the BiLSTM over a group of
 frames, and takes three frames per thread in a call, so that each thread's
 products keep the rows per weight load of two threads at six frames. Every
 thread is pinned to its own physical core, fastest first, the caller during
-each call only; no sum is split, so the output is the same for any thread count.
+each call only, and a thread that works alone is not pinned; no sum is split, so the output is the same for any thread count.
 Over a 132 s call on the 5700U:
 
 | Threads | Wall time | CPU |
@@ -254,13 +254,12 @@ speaker stays present for 320 ms after the last score above the threshold. It he
 no later frame, so it adds no delay; the overlap-add fades each edge. Blocks 3 to 6
 keep their state across the frames that skip them.
 
-The detector learned from 30 s conversations of an enrolled person and one other
+The detector learned from 1200 conversations of 30 s of an enrolled person and one other
 made of LibriSpeech voices: turns alone, together and silent, a simulated room for
 each voice, the other of the same sex in three of four and 0 to 20 dB below, noise
 20 to 45 dB below, and 70% of the conversations through DeepFilterNet3. The
 threshold misses 2% of the person's audible speech on conversations of voices held
-out. `tools/export_presence.py` turns its PyTorch weights into the file the crate
-embeds.
+out. [Tools](#tools) tells how to make it again.
 
 Over 29 stretches of 2.5 min of AMI meetings on the 5600H, 5 frames a call:
 
@@ -268,13 +267,13 @@ Over 29 stretches of 2.5 min of AMI meetings on the 5600H, 5 frames a call:
 |---|---|---|
 | Cycles | 100% | 58% |
 | Frames past the detector | 100% | 35% |
-| The person's speech lowered by more than 10 dB | 2.7% | 2.4% |
-| Others' speech lowered by less than 10 dB | 12.3% | 12.4% |
+| The person's speech lowered by more than 10 dB | 2.7% | 2.3% |
+| Others' speech lowered by less than 10 dB | 12.3% | 12.1% |
 
 It saves work and does not isolate better: which other voice leaks changes from
 stretch to stretch, since the later blocks resume from an old state. Against the
-whole network's output, resting lowers 1.3% of the person's speech by more than 10
-dB, 10.8% in the worst stretch, and matches the rest to 24 dB on average. While the
+whole network's output, resting lowers 1.2% of the person's speech by more than 10
+dB, 10.8% in the worst stretch, and matches the rest to 27 dB on average. While the
 person speaks it saves nothing.
 
 ### Keeping some of the original
@@ -288,10 +287,10 @@ change, and the detector costs 1% more cycles. Over the same 29 stretches:
 | Original | The person's speech lowered by more than 20 dB | By more than 10 dB | Others' speech away from the person's, median | Within 0.5 s of it |
 |---|---|---|---|---|
 | none | 1.87% | 2.7% | -46 dB | -23 dB |
-| -20 dB | 0.19% | 2.5% | -41 dB | -17 dB |
+| -20 dB | 0.20% | 2.5% | -41 dB | -17 dB |
 | -15 dB | 0.08% | 2.3% | -41 dB | -13 dB |
-| -12 dB | 0.08% | 1.9% | -41 dB | -11 dB |
-| -9 dB | 0.07% | 0.1% | -41 dB | -8 dB |
+| -12 dB | 0.08% | 1.8% | -41 dB | -11 dB |
+| -9 dB | 0.08% | 0.1% | -41 dB | -8 dB |
 
 The price is the others around the person's words, and wherever the detector takes
 them for the person: at -9 dB a third of their speech away from the person's is
@@ -577,10 +576,15 @@ dB under the wearer to -4.0, -13.7, -14.9 and -42.3 dB.
 
 ## Tools
 
-`voxlock/tools` holds a numpy reimplementation of `chunk.onnx` built from
-`model.safetensors` (`reference.py`, 127 dB against ORT f32) and the scorer
-(`fidelity.py`). They need `numpy` on OpenBLAS (netlib's reference BLAS is
-too slow), `onnxruntime`, `soundfile` and the `voxlock` Python package.
+`voxlock/tools` holds a program for the engine's fidelity and those that made the
+presence detector.
+
+### Scoring the numerics
+
+`reference.py` is a numpy reimplementation of `chunk.onnx` built from
+`model.safetensors`, 127 dB against ORT f32, and `fidelity.py` the scorer. They need
+`numpy` on OpenBLAS (netlib's reference BLAS is too slow), `onnxruntime`,
+`soundfile` and the `voxlock` Python package.
 
 ```sh
 fidelity.py --snapshot ~/.cache/huggingface/hub/models--arbazsiddiqui--voxlock/snapshots/<rev> \
@@ -600,3 +604,45 @@ instead of ORT f32. `--limit N` scores the first N recordings of each glob, and
 `--write` saves each output next to its recording for the WER run. The
 reference sums dequantized values in f32, so it matches the engine to within
 rounding, not bit for bit.
+
+### Making the presence detector
+
+This takes `numpy`, `soundfile`, PyTorch with a GPU, `ffmpeg` and the installed
+DeepFilterNet3 plugin, [LibriSpeech](https://www.openslr.org/12)'s `dev-clean`,
+`test-clean` and `train-clean-100`, and about 16 GB for the sounds and activations:
+
+```sh
+cd voxlock/tools
+./presence_sounds.py conversations LibriSpeech sounds
+PRESENCE_SOUNDS=$PWD/sounds cargo test --release -p voxlock --lib -- \
+    --ignored write_presence_activations
+./train_presence.py sounds detector.pt
+./export_presence.py detector.pt THRESHOLD ../model/presence.bin
+```
+
+- The engine itself writes the activations and the level, with the model of
+  `VOXLOCK_NATIVE_MODEL` or the installed one, so a detector is trained on what it
+  will hear.
+- `train_presence.py` prints the threshold; the shipped file has -1.6654.
+- A new training gives another file. The figures `train_presence.py` prints for the
+  `test` voices, which it neither learns from nor chooses by, compare the two: the
+  shipped one misses 2.8% of the person's speech there and takes 17.1% of the other's
+  alone for it, the 320 ms it holds the person for included.
+
+The measurements over AMI take the headset recordings of ES2004a, IS1009a, TS3003a
+and EN2002a and the manual annotations of the
+[AMI corpus](https://groups.inf.ed.ac.uk/ami/corpus/), under the names
+`presence_sounds.py --help` gives: two stretches of each wearer who speaks enough, 29
+in all.
+
+```sh
+./presence_sounds.py meetings ami meetings
+for mode in whole rest keep; do
+    cargo run --release -p voxlock --example presence -- $mode meetings/*.mix
+done
+./score_presence.py meetings
+```
+
+The 20 excerpts of [Fidelity](#fidelity) are the first 20 s of every fourth of these
+stretches by name, and of the conversations `test0`, `test20` and on to `test100`, with
+and without DeepFilterNet3.

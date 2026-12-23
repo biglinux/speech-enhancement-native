@@ -80,6 +80,10 @@ pub struct Presence {
     /// Decides in the network's place, with the frames it has decided.
     #[cfg(test)]
     pub scripted: Option<(usize, Script)>,
+    /// Takes what the network hears at each step, the activations and the level, in
+    /// its place, and never tells of the speaker.
+    #[cfg(test)]
+    pub recorded: Option<Vec<f32>>,
 }
 
 impl Presence {
@@ -95,6 +99,8 @@ impl Presence {
             from_hidden: [0.0; GATES],
             #[cfg(test)]
             scripted: None,
+            #[cfg(test)]
+            recorded: None,
         }
     }
 
@@ -103,6 +109,8 @@ impl Presence {
         *self = Self {
             #[cfg(test)]
             scripted: self.scripted.map(|(_, present)| (0, present)),
+            #[cfg(test)]
+            recorded: self.recorded.take(),
             ..Self::new()
         };
     }
@@ -120,6 +128,15 @@ impl Presence {
         if let Some((frame, present)) = &mut self.scripted {
             *frame += 1;
             return present(*frame - 1);
+        }
+        #[cfg(test)]
+        if let Some(recorded) = &mut self.recorded {
+            if self.since_step == 0 {
+                (0..BANDS).for_each(|i| recorded.extend_from_slice(band(i)));
+                recorded.push(level(wav) - voice_level);
+            }
+            self.since_step = (self.since_step + 1) % STEP;
+            return false;
         }
         if self.since_step == 0 {
             // Activations that are not finite count as speech: the caller sees

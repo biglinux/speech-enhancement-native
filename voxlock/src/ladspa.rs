@@ -552,6 +552,7 @@ impl Instance {
 }
 
 impl ladspa::Plugin for Instance {
+    const LATENCY: usize = LATENCY_PORT;
     const FAILED: &'static [(usize, f32)] = &[
         (LATENCY_PORT, 0.0),
         (FAULT_PORT, 1.0),
@@ -562,7 +563,7 @@ impl ladspa::Plugin for Instance {
         &mut self.ports
     }
 
-    fn reset(&mut self) {
+    unsafe fn reset(&mut self) {
         self.behind = false;
         self.overdue_rest = false;
         self.slow_until = None;
@@ -592,6 +593,10 @@ impl ladspa::Plugin for Instance {
         if self.enrollment.state.load(Ordering::Acquire) == COLLECTING {
             l.filled = 0;
         }
+    }
+
+    unsafe fn latency(&self) -> usize {
+        LATENCY
     }
 
     unsafe fn run(&mut self, n: usize) {
@@ -647,11 +652,7 @@ impl ladspa::Plugin for Instance {
         let isolating_now = f32::from(u8::from(
             self.enrollment.voice.get().is_some() && !self.behind,
         ));
-        for (port, value) in [
-            (LATENCY_PORT, LATENCY as f32),
-            (FAULT_PORT, 0.0),
-            (ISOLATING_PORT, isolating_now),
-        ] {
+        for (port, value) in [(FAULT_PORT, 0.0), (ISOLATING_PORT, isolating_now)] {
             // SAFETY: a connected control port points to one float.
             unsafe { report(ports[port], value) };
         }
@@ -866,6 +867,7 @@ mod tests {
             connect_port::<Instance>(h, 0, buf.as_mut_ptr());
             connect_port::<Instance>(h, 1, buf.as_mut_ptr());
             activate::<Instance>(h);
+            assert_eq!(ports[0], LATENCY as f32, "the latency on activation");
             for piece in input.chunks(block) {
                 buf[..piece.len()].copy_from_slice(piece);
                 run::<Instance>(h, piece.len() as c_ulong);

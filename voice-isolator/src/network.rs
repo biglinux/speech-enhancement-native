@@ -229,7 +229,9 @@ impl Network {
                 .collect(),
             team,
             may_block: false,
-            caller_cpu: cpus.first().copied(),
+            // Alone, it goes where the scheduler puts it, so that several streams of
+            // one thread do not share a core.
+            caller_cpu: cpus.first().copied().filter(|_| threads > 1),
         }
     }
 
