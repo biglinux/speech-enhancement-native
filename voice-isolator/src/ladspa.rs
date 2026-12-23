@@ -150,33 +150,48 @@ impl Instance {
     /// `None`.
     fn control(&self, port: usize) -> Option<f32> {
         // SAFETY: a connected port points at host control storage valid during
-        // run().
+        // activate() and run().
         unsafe { control(self.ports[port]) }
+    }
+
+    /// The look-ahead the control asks for, an index of [`LOOKAHEADS`].
+    fn chosen_lookahead(&self) -> usize {
+        self.control(LOOKAHEAD_PORT).map_or(DEFAULT_LOOKAHEAD, |v| {
+            v.round().clamp(0.0, (LOOKAHEADS.len() - 1) as f32) as usize
+        })
+    }
+
+    /// Starts a new stream at the look-ahead index `lookahead`.
+    fn restart(&mut self, lookahead: usize) {
+        self.lookahead = lookahead;
+        self.stream.reset(lookahead);
+        self.queue.clear();
+        self.played = 0;
     }
 }
 
 impl ladspa::Plugin for Instance {
+    const LATENCY: usize = LATENCY_PORT;
     const FAILED: &'static [(usize, f32)] = &[(LATENCY_PORT, 0.0), (FAULT_PORT, 1.0)];
 
     fn ports(&mut self) -> &mut [*mut f32] {
         &mut self.ports
     }
 
-    fn reset(&mut self) {
-        self.stream.reset(self.lookahead);
-        self.queue.clear();
-        self.played = 0;
+    unsafe fn reset(&mut self) {
+        self.restart(self.chosen_lookahead());
+    }
+
+    unsafe fn latency(&self) -> usize {
+        self.stream.latency()
     }
 
     unsafe fn run(&mut self, n: usize) {
         let _denormals = DenormalGuard::new();
         let [input, output, ..] = self.ports;
-        let lookahead = self.control(LOOKAHEAD_PORT).map_or(DEFAULT_LOOKAHEAD, |v| {
-            v.round().clamp(0.0, (LOOKAHEADS.len() - 1) as f32) as usize
-        });
+        let lookahead = self.chosen_lookahead();
         if lookahead != self.lookahead {
-            self.lookahead = lookahead;
-            self.reset();
+            self.restart(lookahead);
         }
         // Read every run and applied without a ramp, as DPDFNet's.
         self.stream
@@ -210,10 +225,8 @@ impl ladspa::Plugin for Instance {
             }
         }
         let fault = f32::from(self.stream.failed());
-        for (port, value) in [(LATENCY_PORT, latency as f32), (FAULT_PORT, fault)] {
-            // SAFETY: a connected control port points to one float.
-            unsafe { report(self.ports[port], value) };
-        }
+        // SAFETY: a connected control port points to one float.
+        unsafe { report(self.ports[FAULT_PORT], fault) };
     }
 }
 
@@ -414,13 +427,17 @@ mod tests {
                 Instance::new(Arc::clone(&model), 2)
             });
             let mut out = input.to_vec();
-            // SAFETY: `h` is live until cleanup.
+            let (mut control, mut activated) = (lookahead as f32, -1.0f32);
+            // SAFETY: `h` is live until cleanup, and the control ports outlive it.
             let latency = unsafe {
+                connect_port::<Instance>(h, LOOKAHEAD_PORT as c_ulong, &raw mut control);
+                connect_port::<Instance>(h, LATENCY_PORT as c_ulong, &raw mut activated);
                 activate::<Instance>(h);
-                let latency = run_blocks(h, &mut out, 333, lookahead as f32, 100.0);
+                let latency = run_blocks(h, &mut out, 333, control, 100.0);
                 cleanup::<Instance>(h);
                 latency
             };
+            assert_eq!(activated, latency, "look-ahead {lookahead}, activated");
             let mut s = Stream::new(&model, lookahead, 8, 2).unwrap();
             let mut want = Vec::new();
             s.push(&model, input, &mut want);

@@ -398,6 +398,7 @@ fn latency_port_reports_gate_lag() {
     for (gate, delay) in [(GATE_OFF, ENGINE_DELAY), (GATE_ON, VoiceGate::LAG)] {
         let run = Run::new(&[(ATTEN, 0.0), NO_STARTUP_MUTE, gate, (LATENCY, -1.0)]);
         run.activate();
+        assert_eq!(run.controls[3], delay as f32, "gate {}, activated", gate.1);
         let out = run.process(&input, 480, false);
         assert_eq!(lag(&input, &out), delay, "gate {}", gate.1);
         assert_eq!(run.controls[3], delay as f32, "gate {}", gate.1);

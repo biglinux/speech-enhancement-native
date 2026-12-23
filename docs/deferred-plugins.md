@@ -24,7 +24,11 @@ plain labels: the worker keeps time.
 - **Catching up.** A VoxLock or Voice Isolator worker that is behind runs every 10 ms
   block waiting, up to 80 ms, at once, which costs less per second. Past 60 ms behind,
   VoxLock rests its separator until it catches up.
-- **`latency`.** The port reports the plain plugin's latency and the starting delay.
+- **`latency`.** The port reports the plain plugin's latency and the starting delay,
+  from the first blocks on: the delay depends on the host's block, which activation
+  does not tell. PipeWire's filter-chain reads the port on activation only, so it
+  counts nothing for a new stream, and the whole delay once the stream is suspended
+  and starts again. The plain labels report theirs on activation.
 - **`Input (delayed)`.** One more audio output per audio input carries that input as
   late as the output, for a later plugin that compares the two, as VoxLock's `Raw`
   does ([VoxLock](voxlock.md#plugin)).

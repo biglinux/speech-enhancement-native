@@ -172,6 +172,8 @@ pub const OUTPUT: usize = 1;
 
 /// What the entry points drive behind a [`crate::Guarded`].
 pub trait Plugin {
+    /// The port of the `latency` output, which [`activate`] and [`run`] write.
+    const LATENCY: usize;
     /// What each control output reads once the instance failed, by port.
     const FAILED: &'static [(usize, f32)];
 
@@ -179,7 +181,16 @@ pub trait Plugin {
     fn ports(&mut self) -> &mut [*mut f32];
 
     /// `activate`: a new stream, the connections kept.
-    fn reset(&mut self);
+    ///
+    /// # Safety
+    /// Every connected control port holds one float.
+    unsafe fn reset(&mut self);
+
+    /// Samples from input to output under the controls as they stand.
+    ///
+    /// # Safety
+    /// As for [`Self::reset`].
+    unsafe fn latency(&self) -> usize;
 
     /// Processes `n` samples.
     ///
@@ -202,14 +213,31 @@ pub unsafe extern "C" fn connect_port<P: Plugin>(h: Handle, port: c_ulong, data:
     }
 }
 
-/// `activate`.
+/// `activate`; it reports the latency already, since PipeWire's filter-chain reads the
+/// port here, once, before the first run.
 ///
 /// # Safety
-/// As for [`crate::instance`].
+/// As for [`crate::instance`], and the connected control ports hold one float each.
 pub unsafe extern "C" fn activate<P: Plugin>(h: Handle) {
     // SAFETY: the caller's contract.
     if let Some(guarded) = unsafe { crate::instance::<P>(h) } {
-        guarded.activate(P::reset);
+        // SAFETY: the caller answers for the control ports.
+        guarded.activate(|plugin| unsafe {
+            plugin.reset();
+            report_latency(plugin);
+        });
+    }
+}
+
+/// Writes the latency port.
+///
+/// # Safety
+/// As for [`Plugin::latency`].
+unsafe fn report_latency<P: Plugin>(plugin: &mut P) {
+    // SAFETY: the caller's contract; no other borrow of the port is alive.
+    unsafe {
+        let latency = plugin.latency() as f32;
+        report(plugin.ports()[P::LATENCY], latency);
     }
 }
 
@@ -237,7 +265,10 @@ pub unsafe extern "C" fn run<P: Plugin>(h: Handle, n: c_ulong) {
     }
     guarded.run(
         // SAFETY: both are connected, and the caller answers for the sizes.
-        |plugin| unsafe { plugin.run(n) },
+        |plugin| unsafe {
+            plugin.run(n);
+            report_latency(plugin);
+        },
         |plugin| {
             // SAFETY: as above.
             unsafe { pass_through(input, output, n) };
@@ -263,17 +294,22 @@ mod tests {
     use super::*;
 
     /// Panics on a first sample of [`PANIC`] or more.
-    struct Copies([*mut f32; 3]);
+    struct Copies([*mut f32; 4]);
 
     const FAULT: usize = 2;
+    const DELAY: usize = 3;
     const PANIC: f32 = 2.0;
 
     impl Plugin for Copies {
-        const FAILED: &'static [(usize, f32)] = &[(FAULT, 1.0)];
+        const LATENCY: usize = DELAY;
+        const FAILED: &'static [(usize, f32)] = &[(FAULT, 1.0), (DELAY, 0.0)];
         fn ports(&mut self) -> &mut [*mut f32] {
             &mut self.0
         }
-        fn reset(&mut self) {}
+        unsafe fn reset(&mut self) {}
+        unsafe fn latency(&self) -> usize {
+            7
+        }
         unsafe fn run(&mut self, n: usize) {
             // SAFETY: the caller's contract; the tests connect 4 samples.
             unsafe {
@@ -286,7 +322,7 @@ mod tests {
     #[test]
     fn lost_input_plays_silence() {
         let (mut input, mut output) = ([0.5f32; 4], [0.0f32; 4]);
-        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 3])));
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 4])));
         let mut play = |input: *mut f32| {
             // SAFETY: a live handle, and each buffer null or of 4 samples.
             unsafe {
@@ -306,7 +342,7 @@ mod tests {
     fn panic_sets_the_fault_port() {
         let (mut input, mut output) = ([PANIC; 4], [0.0f32; 4]);
         let mut fault = 0.0f32;
-        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 3])));
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 4])));
         // SAFETY: a live handle until its cleanup, and the buffers hold 4 samples.
         unsafe {
             // No fault file: BigSound watches the folder of the session's.
@@ -318,6 +354,21 @@ mod tests {
             cleanup::<Copies>(h);
         }
         assert_eq!((fault, output), (1.0, input));
+    }
+
+    #[test]
+    fn activate_reports_the_latency() {
+        let mut latency = -1.0f32;
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 4])));
+        // SAFETY: a live handle until its cleanup, and `latency` outlives it.
+        unsafe {
+            // Unconnected, the port is left alone.
+            activate::<Copies>(h);
+            connect_port::<Copies>(h, DELAY as c_ulong, &raw mut latency);
+            activate::<Copies>(h);
+            cleanup::<Copies>(h);
+        }
+        assert_eq!(latency, 7.0);
     }
 
     /// The values are `ladspa.h`'s, by the numbers of its `LADSPA_HINT_DEFAULT_*`.
