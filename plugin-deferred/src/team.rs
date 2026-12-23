@@ -164,7 +164,7 @@ impl Team {
     ///
     /// # Panics
     /// If a task panicked, once every task has returned.
-    pub fn run(&self, tasks: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+    pub fn run(&mut self, tasks: usize, task: &(dyn Fn(usize, usize) + Sync)) {
         let job = Job {
             task,
             tasks,
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn runs_every_task_once() {
-        let team = Team::new(3, "team-test");
+        let mut team = Team::new(3, "team-test");
         for tasks in [0, 1, 2, 7, 64] {
             let counts: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
             team.run(tasks, &|i, thread| {
@@ -379,7 +379,7 @@ mod tests {
             }
             what()
         };
-        let team = Team::new(1, "team-test");
+        let mut team = Team::new(1, "team-test");
         assert!(reached(&|| {
             team.shared.tids[0].load(Ordering::Acquire) != 0
                 && team.shared.sleepers.load(Ordering::SeqCst) == 1
@@ -412,7 +412,7 @@ mod tests {
     /// meet `RLIMIT_RTTIME`, and the kernel kills the process then.
     #[test]
     fn caller_sleeps_through_late_worker() {
-        let team = Team::new(1, "team-test");
+        let mut team = Team::new(1, "team-test");
         let arrived = AtomicBool::new(false);
         let mut computed = Duration::ZERO;
         while !arrived.load(Ordering::SeqCst) {
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn panic_reaches_caller_after_all_tasks() {
-        let team = Team::new(2, "team-test");
+        let mut team = Team::new(2, "team-test");
         let done = AtomicUsize::new(0);
         let caught = plugin_guard::no_unwind(true, || {
             team.run(8, &|i, _| {

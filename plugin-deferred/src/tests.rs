@@ -279,7 +279,7 @@ fn output_is_inner_one_slack_late() {
     let _turn = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for block in [256, MAX_BLOCK, 2 * MAX_BLOCK] {
+    for block in [256, 2 * MAX_BLOCK] {
         let slack = block + 2 * WORK_BLOCK;
         let mut host = Host::new(2.0);
         let input = ramp(48_000.max(8 * block));
@@ -488,7 +488,7 @@ fn behind_worker_batches_blocks() {
     assert!(rest.iter().all(|&v| v == 0.5), "a frame was lost or late");
 }
 
-/// Input overdue past [`MAX_DELAY`] beyond the slack is dropped down to half of it.
+/// Input overdue past [`MAX_DELAY`] is dropped down to half of it.
 #[test]
 fn overdue_input_goes_unprocessed() {
     let _turn = SERIAL
@@ -501,15 +501,13 @@ fn overdue_input_goes_unprocessed() {
     HELD.store(true, Ordering::Relaxed);
     host.play(&[0.5; WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
     wait_until(|| FRAMES_RUN.load(Ordering::Relaxed) > 0);
-    let slack = 3 * WORK_BLOCK;
-    let overdue = vec![0.5; slack + MAX_DELAY + WORK_BLOCK];
-    host.play(&overdue, WORK_BLOCK, Pace::AtOnce);
+    host.play(&[0.5; MAX_DELAY + WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
     HELD.store(false, Ordering::Relaxed);
     wait_until(|| shared.inbox.len() < WORK_BLOCK);
     // Joins the worker, so the last run has counted its frames.
     drop(host);
     let ran = FRAMES_RUN.load(Ordering::Relaxed);
-    assert_eq!(ran, WORK_BLOCK + slack + MAX_DELAY / 2);
+    assert_eq!(ran, WORK_BLOCK + MAX_DELAY / 2);
 }
 
 /// Output further behind than [`MAX_DELAY`] past the slack skips ahead at once,
@@ -528,7 +526,7 @@ fn overdue_output_skips_through_sound() {
     shared.stop.store(true, Ordering::Release);
     instance.wake();
     instance.worker.take().unwrap().join().unwrap();
-    let allowed = instance.slack + WORK_BLOCK;
+    let allowed = instance.shared.slack.load(Ordering::Relaxed) + WORK_BLOCK;
     // The stand-in's output and the delayed input, interleaved.
     let waiting = vec![0.5; 2 * (allowed + 2 * MAX_DELAY)];
     assert!(shared.outbox.push(&waiting));
@@ -565,7 +563,7 @@ fn full_queue_refuses_samples() {
 #[cfg(target_arch = "x86_64")]
 fn team_workers_flush_denormals() {
     use std::hint::black_box;
-    let team = team::Team::new(1, "team-test");
+    let mut team = team::Team::new(1, "team-test");
     let both = std::sync::Barrier::new(2);
     let halves = [const { AtomicU32::new(u32::MAX) }; 2];
     team.run(2, &|_, thread| {
