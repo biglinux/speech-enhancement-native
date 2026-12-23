@@ -134,6 +134,7 @@ docs/             design notes per engine and performance method
 - [VoxLock](docs/voxlock.md)
 - [pyannote segmentation](docs/pyannote-segmentation.md)
 - [Voice Isolator](docs/voice-isolator.md)
+- [Plugins on a worker thread](docs/deferred-plugins.md)
 - [Performance and numerical rules](docs/performance.md)
 
 ## License
