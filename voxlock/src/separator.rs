@@ -601,7 +601,8 @@ impl Separator {
 
     /// For whole recordings: `threads` threads pinned one per physical core,
     /// fastest first, the thread that calls [`Self::frames`] on the first during
-    /// each call, and batches of three frames per thread, so that each thread's
+    /// each call (one thread alone goes where the scheduler puts it, so that several
+    /// recordings at once do not share a core), and batches of three frames per thread, so that each thread's
     /// products keep the rows per weight load of two threads at [`MAX_FRAMES`].
     pub fn with_threads(model: &Model, threads: usize) -> Self {
         let threads = threads.max(1);
@@ -612,7 +613,9 @@ impl Separator {
             MAX_FRAMES.max(3 * threads),
             &cpus[1.min(cpus.len())..],
         );
-        sep.caller_cpu = cpus.first().copied();
+        if threads > 1 {
+            sep.caller_cpu = cpus.first().copied();
+        }
         sep
     }
 
