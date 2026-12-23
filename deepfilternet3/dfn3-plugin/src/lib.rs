@@ -58,8 +58,8 @@ pub trait Network {
     fn embedded() -> Self;
     /// Returns the network's state to what `embedded` gives, without allocating.
     fn reset(&mut self);
-    /// Whether every recurrent state is finite. The SIMD GRU gates and quantized layers
-    /// turn a NaN state into a finite output, so the output alone does not tell.
+    /// Whether every recurrent state is finite. The SIMD GRU gates turn a
+    /// NaN state into a finite output, so the output alone does not tell.
     fn state_is_finite(&self) -> bool;
     /// Runs the encoder and both decoders on one hop's features: fills the ERB mask
     /// and the deep-filter coefficients and returns the local SNR estimate in dB.

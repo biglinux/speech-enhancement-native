@@ -225,7 +225,15 @@ mod tests {
             let o = output.as_mut_ptr();
             assert_eq!(dpdfnet_native_spectrum(h, input.as_ptr(), o), -2);
             assert_eq!(output, [0.0; BINS * 2]);
+            output.fill(1.0);
+            let o = output.as_mut_ptr();
+            assert_eq!(
+                dpdfnet_native_process(h, input.as_ptr(), o, BINS * 2, 100.0),
+                -2
+            );
+            assert_eq!(output, [0.0; BINS * 2]);
             dpdfnet_native_reset(h);
+            let o = output.as_mut_ptr();
             assert_eq!(dpdfnet_native_spectrum(h, input.as_ptr(), o), 0);
             dpdfnet_native_destroy(h);
         }
