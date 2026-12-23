@@ -51,6 +51,8 @@ pub unsafe extern "C" fn dpdfnet_native_reset(h: *mut c_void) {
         audio.latch_fault();
     }
 }
+/// 0; -1 for a null pointer, with `output` left alone; -2 once the handle has failed,
+/// from then on with silence in `output` until reset().
 /// # Safety
 /// Input/output each cover n f32 values; either disjoint or exactly identical.
 /// Partial overlap is not supported. No concurrent calls on the same handle.
@@ -89,6 +91,8 @@ pub unsafe extern "C" fn dpdfnet_native_process(
     }
     if audio.faulted() { -2 } else { 0 }
 }
+/// 0; -1 for a null pointer, with `output` left alone; -2 when the output is not finite
+/// or the handle failed, which leaves zeros in `output`.
 /// # Safety
 /// Buffers cover 962 floats, disjoint or exactly identical. Spectrum test API;
 /// do not mix spectrum calls and audio calls without reset().
@@ -131,7 +135,8 @@ pub unsafe extern "C" fn dpdfnet_native_spectrum(
         }
     }
 }
-/// Returns the required length, copying only when capacity suffices.
+/// Returns the required length, copying only when capacity suffices; 0 for a null
+/// handle or an unknown id.
 /// # Safety
 /// Same handle contract; output may be null for length query. Otherwise valid for capacity floats.
 #[unsafe(no_mangle)]

@@ -89,7 +89,7 @@ static PORT_HINTS: [Hint; PORT_COUNT] = {
     let mut h = [Hint::bounded(HINT_DEFAULT_MINIMUM, -200.0, 0.0); PORT_COUNT];
     h[IN] = Hint::NONE;
     h[OUT] = Hint::NONE;
-    h[LATENCY] = Hint::NONE;
+    h[LATENCY] = Hint::LATENCY;
     // 100 dB is full noise reduction, 0 dB passes the input through.
     h[ATTEN] = Hint::bounded(HINT_DEFAULT_MAXIMUM, 0.0, 100.0);
     // -10 dB.
@@ -113,13 +113,6 @@ static PORT_HINTS: [Hint; PORT_COUNT] = {
     h[VOICE_SENSITIVITY] = Hint::bounded(HINT_INTEGER | HINT_DEFAULT_MIDDLE, 1.0, 5.0);
     h
 };
-
-/// The setting an unconnected control has: the one its hint gives a host.
-const fn port_default(port: usize) -> f32 {
-    PORT_HINTS[port]
-        .default_value()
-        .expect("a control's hint has a default")
-}
 
 /// The descriptor of a plugin over network `N`. Label, name and unique ID are what
 /// hosts store in their configurations; they must never change.
@@ -202,51 +195,37 @@ impl<N: Network> Instance<N> {
         }
     }
 
-    /// The value of a control port; unconnected and non-finite both read as `None`.
-    fn control(&self, port: usize) -> Option<f32> {
+    /// The setting of a control port: unconnected or not finite, the one its hint
+    /// gives a host.
+    fn setting(&self, port: usize) -> f32 {
         // SAFETY: a connected port points at host control storage valid during run().
         unsafe { control(self.ports[port]) }
+            .or(PORT_HINTS[port].default_value())
+            .expect("a control's hint has a default")
     }
 
     /// Applies the control ports for a run of `n` samples and writes the latency
     /// port. Returns the expander depth and the silence-floor anchors.
     fn read_controls(&mut self, n: usize) -> (f32, [f32; NUM_ANCHORS]) {
-        if let Some(db) = self.control(ATTEN)
-            && db != self.last_atten_db
-        {
-            self.eng.atten_lim = atten_lim_from_db(db);
-            self.last_atten_db = db;
+        let atten_db = self.setting(ATTEN);
+        if atten_db != self.last_atten_db {
+            self.eng.atten_lim = atten_lim_from_db(atten_db);
+            self.last_atten_db = atten_db;
         }
-        if let Some(beta) = self.control(POST_FILTER) {
-            self.eng.post_filter_beta = beta.clamp(0.0, 1.0);
-        }
-        if let Some(v) = self.control(MIN_DB) {
-            self.eng.min_db = v;
-        }
-        if let Some(v) = self.control(MAX_DB_ERB) {
-            self.eng.max_db_erb = v;
-        }
-        if let Some(v) = self.control(MAX_DB_DF) {
-            self.eng.max_db_df = v;
-        }
-        if let Some(level) = self.control(VOICE_SENSITIVITY) {
-            self.gate
-                .set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
-        }
-        let gate_db = self
-            .control(VOICE_GATE)
-            .unwrap_or(const { port_default(VOICE_GATE) })
-            .max(0.0);
+        self.eng.post_filter_beta = self.setting(POST_FILTER).clamp(0.0, 1.0);
+        self.eng.min_db = self.setting(MIN_DB);
+        self.eng.max_db_erb = self.setting(MAX_DB_ERB);
+        self.eng.max_db_df = self.setting(MAX_DB_DF);
+        self.gate
+            .set_sensitivity(self.setting(VOICE_SENSITIVITY).round().clamp(1.0, 5.0) as u8);
+        let gate_db = self.setting(VOICE_GATE).max(0.0);
         // Read once, so a live control change neither restarts the mute nor changes
         // the delay the gate adds.
         if self.first_run && n > 0 {
-            if let Some(ms) = self.control(STARTUP_MS) {
-                self.startup_samples =
-                    (ms.clamp(0.0, 1000.0) * SR as f32 / 1000.0).round() as usize;
-            }
+            let startup_ms = self.setting(STARTUP_MS).clamp(0.0, 1000.0);
+            self.startup_samples = (startup_ms * SR as f32 / 1000.0).round() as usize;
             self.gate_on = gate_db > 0.0;
-            self.gate
-                .use_firered(self.control(VOICE_DETECTOR).is_some_and(|v| v >= 0.5));
+            self.gate.use_firered(self.setting(VOICE_DETECTOR) >= 0.5);
             self.first_run = false;
         }
         let gate_on = if self.first_run {
@@ -265,12 +244,9 @@ impl<N: Network> Instance<N> {
             self.gate.set_depth(gate_db);
             self.last_gate_db = gate_db;
         }
-        // The attenuation limit caps the expander's depth; NaN while it is unset.
-        let depth = self
-            .control(DEPTH)
-            .unwrap_or(const { port_default(DEPTH) })
-            .min(self.last_atten_db);
-        let anchors = std::array::from_fn(|k| self.control(ANCHORS + k).unwrap_or(ANCHOR_SENTINEL));
+        // The attenuation limit caps the expander's depth.
+        let depth = self.setting(DEPTH).min(atten_db);
+        let anchors = std::array::from_fn(|k| self.setting(ANCHORS + k));
         (depth, anchors)
     }
 }

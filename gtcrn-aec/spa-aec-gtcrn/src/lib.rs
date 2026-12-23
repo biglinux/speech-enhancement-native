@@ -26,7 +26,6 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::DirBuilder;
-use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::ptr;
@@ -276,19 +275,15 @@ fn late_notice(instance: usize) -> Option<PathBuf> {
         return None;
     }
     if let Err(error) = DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
-        let _ = writeln!(
-            std::io::stderr(),
-            "spa_aec_gtcrn: cannot make {}: {error}",
-            dir.display()
-        );
+        plugin_guard::log(LABEL, &format!("cannot make {}: {error}", dir.display()));
         return None;
     }
     let path = dir.join(format!("{}-{instance:x}", std::process::id()));
     if path.as_os_str().len() > LONGEST_NOTICE {
-        let _ = writeln!(
-            std::io::stderr(),
-            "spa_aec_gtcrn: {} is too long to open without allocating: a late reference goes untold",
-            path.display()
+        let path = path.display();
+        plugin_guard::log(
+            LABEL,
+            &format!("{path} is too long to open without allocating: a late reference goes untold"),
         );
         return None;
     }

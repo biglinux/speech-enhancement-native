@@ -8,15 +8,18 @@
 //! [`Guarded::activate`] or [`Guarded::run`] marks the instance failed. A failed
 //! instance never calls the DSP again: its `run` passes the input through
 //! ([`pass_through`]), so the microphone keeps working unfiltered until `cleanup`.
-//! Catching needs `panic = "unwind"`, the release profile's. The default panic hook still reports the panic on stderr.
+//! Catching needs `panic = "unwind"`, the release profile's. The default panic hook
+//! still reports the panic on stderr. `plugin-deferred`'s own entry points and worker
+//! run no model code outside these guards, the inner plugin's.
 //!
 //! # Faults
 //! At the panic a failed instance writes `$XDG_RUNTIME_DIR/bigsound/faults/
 //! <pid>-<instance>`, holding its plugin label, and [`cleanup`] removes it.
 //! BigSound reports the files whose process still runs and never reloads a plugin
-//! that failed. The write happens once, on the audio thread, at the panic: the only
-//! allocation and blocking I/O a `run` ever does. The panic hook has already done
-//! its own on that thread.
+//! that failed. The write happens once, on the audio thread, at the panic. With the
+//! notice of a late reference that the echo canceller leaves once per start, it is
+//! all the blocking I/O a `run` does; the panic hook has already done its own on that
+//! thread.
 //!
 //! # Input
 //! [`input_sample`] is all a model sees of a host sample.
@@ -234,14 +237,7 @@ impl<P> Guarded<P> {
             .and_then(|mut fault| fault.write_all(self.label.to_bytes()));
         match written {
             Ok(()) => self.fault_file = Some(file),
-            Err(e) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{}: writing {}: {e}",
-                    self.label.to_string_lossy(),
-                    file.display()
-                );
-            }
+            Err(e) => log(self.label, &format!("writing {}: {e}", file.display())),
         }
     }
 }
@@ -251,12 +247,7 @@ impl<P> Drop for Guarded<P> {
         if let Some(file) = &self.fault_file
             && let Err(e) = fs::remove_file(file)
         {
-            let _ = writeln!(
-                std::io::stderr(),
-                "{}: removing {}: {e}",
-                self.label.to_string_lossy(),
-                file.display()
-            );
+            log(self.label, &format!("removing {}: {e}", file.display()));
         }
     }
 }

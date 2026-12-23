@@ -245,7 +245,7 @@ static PORT_HINTS: [Hint; PORT_COUNT] = [
     // Defaults: -5 dB ceiling, 1.5 s release.
     Hint::bounded(HINT_DEFAULT_HIGH, CEILING_DB.0, CEILING_DB.1),
     Hint::bounded(HINT_DEFAULT_HIGH, RELEASE_S.0, RELEASE_S.1),
-    Hint::NONE,
+    Hint::LATENCY,
 ];
 static DESCRIPTOR: Descriptor = Descriptor {
     unique_id: 0x00B6_4C31,
