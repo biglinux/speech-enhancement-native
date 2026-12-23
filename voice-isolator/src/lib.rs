@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "(1..=MAX_FRAMES).contains(&capacity)")]
-    fn more_frames_than_a_call_takes_refused() {
+    fn too_many_frames_refused() {
         if skipped() {
             panic!("(1..=MAX_FRAMES).contains(&capacity)");
         }
