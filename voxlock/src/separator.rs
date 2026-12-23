@@ -796,10 +796,6 @@ impl Separator {
         unsafe { work(scratch, &job) };
         handoff.finished = true;
         drop(handoff);
-        assert!(
-            !job.failed.load(Ordering::Acquire),
-            "the separator thread failed"
-        );
         let late = job.late.into_inner();
         if !(ops::all_finite(&self.h) && ops::all_finite(&self.c)) {
             out.fill(f32::NAN);
@@ -1576,9 +1572,52 @@ mod tests {
             });
             assert!(panicked, "call {call}");
         }
+        // The detector is one task: the thread without it waits for one that
+        // never finishes.
+        sep.rest_absent(true);
+        sep.script_presence(|_| panic!("injected fault"));
+        for call in 0..16 {
+            let panicked = std::thread::scope(|s| {
+                s.spawn(|| sep.frames(&model, &voice, &wav, &mut out))
+                    .join()
+                    .is_err()
+            });
+            assert!(panicked, "call {call}");
+        }
+        sep.rest_absent(false);
         sep.reset();
         sep.frames(&model, &voice, &wav, &mut out);
         assert_eq!(out, want);
+    }
+
+    // An infinite cell gives finite gates and so a finite, wrong mask: the state,
+    // not the output, shows it.
+    #[test]
+    fn infinite_cell_gives_nan_until_reset() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let wav = synthetic_speech(N_FFT);
+        let mut sep = Separator::new(&model);
+        let mut out = vec![0.0; N_FFT];
+        sep.c[HIDDEN / 2] = f32::INFINITY;
+        for call in 0..2 {
+            sep.frames(&model, &voice, &wav, &mut out);
+            assert!(out.iter().all(|v| v.is_nan()), "call {call}");
+        }
+        sep.reset();
+        sep.frames(&model, &voice, &wav, &mut out);
+        assert!(ops::all_finite(&out));
+    }
+
+    #[test]
+    #[should_panic(expected = "r.end <= self.len")]
+    fn part_past_the_plane_refused() {
+        let mut buffer = [0.0f32; 4];
+        // SAFETY: no other thread uses the plane.
+        unsafe { Plane::new(&mut buffer).part(2..5) };
     }
 
     // A whole-recording separator pins its caller during a call only, so a

@@ -217,6 +217,8 @@ mod tests {
         ));
         std::fs::write(&saved, [0; 7]).unwrap();
         assert!(voice_source(None, set(&dir), None).is_err());
+        // The data home is a file: nothing says there is no voice in it.
+        assert!(voice_source(None, set(&saved), None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
