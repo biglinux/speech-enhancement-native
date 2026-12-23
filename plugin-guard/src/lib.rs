@@ -173,6 +173,11 @@ impl<P> Guarded<P> {
         &mut self.plugin
     }
 
+    /// The plugin while it has not failed, for calls beside the entry points.
+    pub fn healthy(&mut self) -> Option<&mut P> {
+        (!self.failed).then_some(&mut self.plugin)
+    }
+
     /// LADSPA `activate`: runs `reset`, unless the instance failed; a panic fails it.
     pub fn activate(&mut self, reset: impl FnOnce(&mut P)) {
         if !self.failed {
