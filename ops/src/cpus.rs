@@ -33,7 +33,7 @@ pub fn by_speed() -> (Vec<usize>, usize) {
     (order, fast)
 }
 
-/// CPUs this process may run on.
+/// CPUs the calling thread may run on.
 fn allowed_cpus() -> Vec<usize> {
     // SAFETY: cpu_set_t is a plain bit array, all zeroes is the empty set, the
     // kernel writes at most the size passed, and every index is below CPU_SETSIZE.
@@ -49,8 +49,13 @@ fn allowed_cpus() -> Vec<usize> {
 }
 
 /// The calling thread kept on one CPU until this is dropped, which gives it back
-/// the CPUs it had, so that threads it spawns later do not inherit the pin.
-pub struct Pinned(Option<libc::cpu_set_t>);
+/// the CPUs it had, so that threads it spawns later do not inherit the pin. Not
+/// `Send`: dropped on another thread, it would move that one.
+#[must_use]
+pub struct Pinned {
+    before: Option<libc::cpu_set_t>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
 
 impl Pinned {
     /// On failure the thread stays where it was.
@@ -62,13 +67,16 @@ impl Pinned {
             libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut old) == 0
         };
         pin(cpu);
-        Self(ok.then_some(old))
+        Self {
+            before: ok.then_some(old),
+            _not_send: std::marker::PhantomData,
+        }
     }
 }
 
 impl Drop for Pinned {
     fn drop(&mut self) {
-        if let Some(old) = &self.0 {
+        if let Some(old) = &self.before {
             // SAFETY: `old` is the valid set read in `new`, for the same thread.
             unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), old) };
         }

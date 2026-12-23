@@ -362,8 +362,9 @@ macro_rules! wrapper {
     ($name:ident,$target:ident) => {
         fn $name(c: &Conv, x: View<'_>, out: &mut [f32], of: usize, spacing: usize, offset: usize) {
             assert_eq!((x.c, x.t), (c.ci, c.kt));
-            assert!(x.start < x.t && x.data.len() >= x.t * x.f * x.c);
-            assert!(of == 0 || out.len() >= (of - 1) * spacing + offset + c.co);
+            let frame = ops::matrix_len(x.f, x.c);
+            assert!(x.start < x.t && x.data.len() >= ops::matrix_len(x.t, frame));
+            assert!(of == 0 || out[offset..].len() >= ops::batch_span(of, spacing, c.co));
             // SAFETY: select() matched the geometry and ISA; the kernels skip
             // padded positions, so the asserts bound every access.
             unsafe { $target(c, x, out, of, spacing, offset) }

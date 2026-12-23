@@ -533,7 +533,7 @@ impl Squeezed {
     }
     /// Whether the recurrent states are finite.
     pub fn is_finite(&self) -> bool {
-        self.states.iter().flatten().all(|v| v.is_finite())
+        self.states.iter().all(|s| ops::all_finite(s))
     }
 }
 
@@ -908,6 +908,50 @@ mod conv_tests {
                         assert_bits(&out, &want);
                     }
                 }
+            }
+        }
+    }
+    /// Past these checks the kernels read and write without bounds.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test asks whether each call panics"
+    )]
+    fn convolutions_refuse_short_buffers() {
+        for (ci, co, kt, kf, groups) in [
+            (1, 64, 3, 3, 1),
+            (2, 64, 3, 3, 2),
+            (64, 10, 5, 1, 2),
+            (64, 64, 1, 1, 64),
+        ] {
+            let mut w = Writer::new();
+            let weight = w.random_floats(kt * kf * ci * (co / groups));
+            let bias = w.random_floats(co);
+            let bundle = w.finish();
+            let v = serde_json::json!({"ci":ci,"co":co,"kt":kt,"kf":kf,"groups":groups,
+                "stride":1,"pad":kf / 2,"weight":weight,"bias":bias,"activation":"none"});
+            let c = Conv::load(&bundle, &v).unwrap();
+            let (f, spacing, offset) = (17, co + 8, 4);
+            let of = c.out_f(f).unwrap();
+            let run = |input: usize, output: usize| {
+                let (data, mut out) = (vec![0.5; input], vec![0.0; output]);
+                let start = 0;
+                let x = View {
+                    data: &data,
+                    t: kt,
+                    f,
+                    c: ci,
+                    start,
+                };
+                c.apply(x, &mut out, of, spacing, offset);
+            };
+            let (input, output) = (kt * f * ci, (of - 1) * spacing + offset + co);
+            run(input, output);
+            for (what, input, output) in
+                [("input", input - 1, output), ("output", input, output - 1)]
+            {
+                let refused = std::panic::catch_unwind(|| run(input, output)).is_err();
+                assert!(refused, "{ci}x{co} took a short {what}");
             }
         }
     }

@@ -51,9 +51,25 @@ pub fn fast_peak() -> u8 {
     }
 }
 
+/// The asymmetric uint8 scale of values from `lo` to `hi`, `(hi - lo) / peak`: the
+/// size of the one value where all are equal, which a zero point of ±1 then gives back
+/// exactly, and 1 for zeros. `None` for a range too narrow for a normal scale, whose
+/// values all count as zero.
+pub(crate) fn uint8_scale(lo: f32, hi: f32, peak: f32) -> Option<f32> {
+    let scale = if hi > lo {
+        (hi - lo) / peak
+    } else if hi != 0.0 {
+        hi.abs()
+    } else {
+        1.0
+    };
+    (!(scale.is_subnormal() || scale == 0.0)).then_some(scale)
+}
+
 /// Quantizes `x` into `out[..x.len()]` and returns `(scale, zero)`:
 /// `q = clamp(round(x / scale) + zero, 0, peak)` with `scale = (max - min) / peak`
-/// and `zero = round(-min / scale)`, rounding half away from zero.
+/// and `zero = round(-min / scale)`, rounding half away from zero. NaN is skipped, so
+/// a state it is in must be checked by itself.
 ///
 /// # Panics
 /// If `out` is shorter than `x`.
@@ -66,7 +82,10 @@ pub fn quantize_u8(x: &[f32], out: &mut [u8], peak: u8) -> (f32, f32) {
         SIMD_CALLS.set(SIMD_CALLS.get() + 1);
         // SAFETY: `simd_levels` found AVX2.
         let (lo, hi) = unsafe { range_avx2(x) };
-        let scale = if hi > lo { (hi - lo) / peak } else { 1.0 };
+        let Some(scale) = uint8_scale(lo, hi, peak) else {
+            out[..x.len()].fill(0);
+            return (0.0, 0.0);
+        };
         let zero = (-lo / scale).round();
         if lo.is_finite() && hi.is_finite() && scale.is_normal() {
             // SAFETY: `simd_levels` found AVX2, and `out` holds `x.len()` values.
@@ -76,7 +95,10 @@ pub fn quantize_u8(x: &[f32], out: &mut [u8], peak: u8) -> (f32, f32) {
     }
     let lo = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
     let hi = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-    let scale = if hi > lo { (hi - lo) / peak } else { 1.0 };
+    let Some(scale) = uint8_scale(lo, hi, peak) else {
+        out[..x.len()].fill(0);
+        return (0.0, 0.0);
+    };
     let zero = (-lo / scale).round();
     for (o, &v) in out.iter_mut().zip(x) {
         *o = ((v / scale).round() + zero).clamp(0.0, peak) as u8;
@@ -166,8 +188,8 @@ unsafe fn quantize_avx2(x: &[f32], out: &mut [u8], scale: f32, zero: f32, peak: 
 /// `y[n·ys + r] = ((Σj w[r,j] · q[n·qs + j]) − zero[n] · sums[r]) · s[r] · sx[n]`
 /// over a quad-packed `rows × cols` matrix whose row sums are `sums`: `rows` a
 /// multiple of 8, `cols` of 4 and at most 4096, so the integer sums are exact. The
-/// zero-point term is taken in f64, exact, and the difference rounded once. No
-/// value of `q` is above `peak`; without AVX-VNNI, a `peak` above 127 is slow.
+/// zero-point term is taken in f64 and the difference rounded once, exact but for
+/// that where |zero| stays below 2²⁴, as a quantizer's does. No value of `q` is above `peak`; without AVX-VNNI, a `peak` above 127 is slow.
 ///
 /// # Panics
 /// If the dimensions break the bounds above or a slice is shorter than they need.
@@ -543,7 +565,11 @@ mod tests {
             let peak = f32::from(peak);
             let lo = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
             let hi = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-            let want_scale = if hi > lo { (hi - lo) / peak } else { 1.0 };
+            let want_scale = if hi > lo {
+                (hi - lo) / peak
+            } else {
+                hi.abs() // the constant vector's, 4
+            };
             assert_eq!((scale, zero), (want_scale, (-lo / want_scale).round()));
             let want: Vec<u8> = x
                 .iter()
