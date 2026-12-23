@@ -100,7 +100,8 @@ impl Tensors {
     /// The f32 tensor `name`, which must have exactly `shape`.
     ///
     /// # Errors
-    /// If the tensor is missing, is not F32 of exactly `shape`, or cannot be read.
+    /// If the tensor is missing, is not F32 of exactly `shape`, cannot be read, or holds
+    /// a value that is not finite.
     pub fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
         #[cfg(any(test, feature = "synthetic-weights"))]
         if self.synthetic {
@@ -123,13 +124,17 @@ impl Tensors {
                 })
                 .collect());
         }
-        Ok(self
+        let values: Vec<f32> = self
             .bytes(name, "F32", shape, 4)?
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
-            .collect())
+            .collect();
+        if !crate::all_finite(&values) {
+            return Err(format!("tensor {name} holds a value that is not finite"));
+        }
+        Ok(values)
     }
 
     /// The matrix `name` shaped `shape`, its axes after the first taken as columns,
@@ -461,6 +466,12 @@ mod tests {
         assert_eq!(t.metadata("config"), None);
         assert!(t.get("a", &[1, 2]).is_err());
         assert!(t.get("b", &[2]).is_err());
+        for bad in [f32::NAN, f32::INFINITY] {
+            let data = [1.5f32.to_le_bytes(), bad.to_le_bytes()].concat();
+            let header = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+            let t = Tensors::parse(file(header, &data)).unwrap();
+            assert!(t.get("a", &[2]).unwrap_err().contains("not finite"));
+        }
     }
 
     #[test]

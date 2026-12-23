@@ -211,7 +211,7 @@ impl dfn3_plugin::Network for Dfn3Network {
         coefs: &mut [f32; DF_COEFS],
     ) -> f32 {
         #[cfg(test)]
-        crate::plugin_faults::hit(&mut self.enc_h);
+        crate::plugin_faults::hit(&mut self.df0_h);
         let lsnr = self.encoder(feat_erb, feat_spec);
         self.erb_decoder(erb_mask);
         self.df_decoder(coefs);
