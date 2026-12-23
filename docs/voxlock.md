@@ -199,8 +199,8 @@ For whole recordings, `Separator::with_threads` splits each phase into one task
 per thread, a group of bands or a direction of the BiLSTM over a group of
 frames, and takes three frames per thread in a call, so that each thread's
 products keep the rows per weight load of two threads at six frames. Every
-thread is pinned to its own physical core, fastest first, the caller at its
-first call; no sum is split, so the output is the same for any thread count.
+thread is pinned to its own physical core, fastest first, the caller during
+each call only; no sum is split, so the output is the same for any thread count.
 Over a 132 s call on the 5700U:
 
 | Threads | Wall time | CPU |
