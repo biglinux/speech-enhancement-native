@@ -11,6 +11,9 @@ use crate::{packed, quantize_i16, sigmoid, simd_tier};
 /// Updates `h` from already computed projections, with PyTorch's reset-after
 /// equation (`linear_before_reset=1`). Gate order is z, r, n in `wx` and `rh`; `b`
 /// holds the input biases z, r, n followed by the recurrent ones.
+///
+/// # Panics
+/// If `wx` or `rh` is shorter than `3 * h.len()` or `b` than `6 * h.len()`.
 pub fn gru_update(h: &mut [f32], wx: &[f32], rh: &[f32], b: &[f32]) {
     gru_update_on(simd_tier(), h, wx, rh, b);
 }

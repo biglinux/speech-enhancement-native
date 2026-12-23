@@ -491,7 +491,7 @@ macro_rules! one_body {
             );
             r += 32;
         }
-        // Rows past the last 32-row tile; the shipped 768- and 1536-row matrices have none.
+        // Rows past the last 32-row tile.
         while r < rows {
             let mut a = _mm_setzero_si128();
             let mut b = _mm_setzero_si128();

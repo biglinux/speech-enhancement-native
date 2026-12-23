@@ -68,8 +68,10 @@ pub(crate) fn uint8_scale(lo: f32, hi: f32, peak: f32) -> Option<f32> {
 
 /// Quantizes `x` into `out[..x.len()]` and returns `(scale, zero)`:
 /// `q = clamp(round(x / scale) + zero, 0, peak)` with `scale = (max - min) / peak`
-/// and `zero = round(-min / scale)`, rounding half away from zero. NaN is skipped, so
-/// a state it is in must be checked by itself.
+/// and `zero = round(-min / scale)`, rounding half away from zero. Where all values are
+/// equal the scale is their size, 1 for zeros, and a range too narrow for a normal scale
+/// gives zeros and `(0, 0)`. NaN is skipped, so a state it is in must be checked by
+/// itself.
 ///
 /// # Panics
 /// If `out` is shorter than `x`.
