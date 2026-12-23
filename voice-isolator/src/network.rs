@@ -313,7 +313,7 @@ impl Network {
             raw: Shared::new(raw),
         };
         let threads = &self.threads;
-        let team = &self.team;
+        let team = &mut self.team;
         // One range per thread: each streams the weights of every product, so
         // more ranges would only read them more often.
         let per_task = tokens

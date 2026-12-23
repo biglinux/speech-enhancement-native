@@ -149,6 +149,11 @@ strides whose loads waited on the stores before them. A stream holds about
 320 MB once 12 s have passed: the weights, 61 MB and shared by the streams of
 a model, and the attention's keys and values, 242 MB.
 
+The streams of a process pin their threads to the same cores, so two at once do not
+keep up on the i5-13400: each 40 ms call takes 45 to 54 ms on four threads. On cores
+of their own the first takes 22 to 29 ms, but the second, left with two P-cores and
+two E-cores, 61 ms, for half as much CPU again.
+
 `voice-isolator-enhance` streams raw f32 48 kHz mono from stdin to stdout;
 `--threads` sets its threads, by default one per core of the fastest kind, at
 most 8, and `--lookahead` 0, 20 or 40 ms:
@@ -184,10 +189,10 @@ A call is one submission of about 110 steps over 7 compute shaders, waited
 for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
 weights are shared by the streams of a model.
 
-It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, bytes in storage,
-full subgroups of 4 to 64 invocations with arithmetic and quad operations,
-buffer device addresses and `VK_KHR_external_fence_fd`,
-and a CPU with F16C. It prefers a discrete GPU to an integrated one. It has run
+It needs Vulkan 1.3, 64-bit integers, 16-bit floats in storage and arithmetic,
+bytes in storage, full subgroups of 4 to 64 invocations with arithmetic and quad
+operations, buffer device addresses and `VK_KHR_external_fence_fd`, and a CPU
+with F16C. It prefers a discrete GPU to an integrated one. It has run
 on a GTX 1660 Ti with NVIDIA's driver and on a Ryzen 7 5700U's Radeon with
 Mesa's. On the GTX 1660 Ti, at 30 ms a call:
 
@@ -294,7 +299,7 @@ ones.
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `Attenuation Limit (dB)` | control in | 0 to 100: the output is the voice and what the model removes that many dB down. 100 (default) keeps the voice alone, 0 passes the input; read every run, without a ramp |
 | 3 `latency` | control out | 2047 + 480 × look-ahead frames: 3007 samples (62.6 ms) at 20 ms |
-| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate` |
+| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate`, or, when the driver lost the GPU, until the process has cleaned up every instance on it |
 | 5 `Look-ahead (0 none, 1 20 ms, 2 40 ms)` | control in | 1 by default. A change starts the stream again at the new latency |
 | 6 `Pause in silence` | control in | 0 by default. On, from 0.5, the network [rests while nobody speaks](#pause-in-silence); read every run |
 

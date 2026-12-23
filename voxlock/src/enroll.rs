@@ -647,6 +647,10 @@ fn interleave_pairs(q: &[i16], len: usize) -> Vec<i16> {
         .collect()
 }
 
+/// Below any recording, -200 dBFS; from about 1e-22 a sample's normalization leaves
+/// the range of an f32, and every separated frame is NaN.
+const SILENCE: f32 = 1e-10;
+
 impl Voice {
     /// Enrolls exactly [`VOICE_LEN`] samples of the speaker at 16 kHz.
     pub(crate) fn enroll(
@@ -656,10 +660,9 @@ impl Voice {
         sample: &[f32],
     ) -> Result<Self, String> {
         assert_eq!(sample.len(), VOICE_LEN);
-        if sample.iter().all(|&v| v == 0.0) {
+        if sample.iter().all(|&v| v.abs() < SILENCE) {
             return Err("the voice sample is silent".into());
         }
-        crate::check_samples("the voice sample", sample)?;
         let _denormals = ops::DenormalGuard::new();
 
         // Normalized magnitude spectrum, `[frequency][frame]`.

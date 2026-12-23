@@ -147,7 +147,7 @@ impl Device {
             .min_by_key(|&(rank, ..)| rank)
             .map(|(_, d, family)| (d, family))
             .ok_or_else(|| {
-                "no GPU with Vulkan 1.3, 16-bit floats, 8-bit storage, full subgroups, buffer addresses and exportable fences"
+                "no GPU with Vulkan 1.3, 64-bit integers, 16-bit floats, 8-bit storage, full subgroups, buffer addresses and exportable fences"
                     .into()
             })
     }
@@ -175,7 +175,9 @@ impl Device {
             e.iter()
                 .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::external_fence_fd::NAME))
         });
+        let int64 = all.features.shader_int64 == vk::TRUE;
         fences
+            && int64
             && subgroups
                 .subgroup_supported_stages
                 .contains(vk::ShaderStageFlags::COMPUTE)
@@ -220,7 +222,10 @@ impl Device {
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
             .compute_full_subgroups(true);
+        // The shaders step their buffer addresses in 64 bits.
+        let core = vk::PhysicalDeviceFeatures::default().shader_int64(true);
         let info = vk::DeviceCreateInfo::default()
+            .enabled_features(&core)
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
             .push_next(&mut v11)
@@ -381,7 +386,7 @@ impl Buffer {
         let bytes = size_of_val(values);
         assert!(!self.mapped.is_null() && at + bytes <= self.size);
         // SAFETY: the bytes lie in the mapping, and no work runs between
-        // `Commands::submit`'s return and the next one.
+        // `Commands::submit`'s success, or `Commands::idle`'s, and the next submission.
         unsafe {
             std::ptr::copy_nonoverlapping(values.as_ptr().cast(), self.mapped.add(at), bytes);
         }
@@ -573,13 +578,20 @@ impl Commands {
         }
     }
 
-    /// Runs what was recorded and sleeps until it is done: `vkWaitForFences`
-    /// spins in NVIDIA's driver, `poll` does not.
-    pub fn submit<const N: usize>(&mut self, programs: [usize; N]) -> Result<(), String> {
+    /// Refuses while the GPU still runs a submission that timed out. The mapped
+    /// buffers of these commands are the CPU's only past this check.
+    pub fn idle(&mut self) -> Result<(), String> {
         if let Some(fd) = &self.late {
             wait(fd, 0)?;
             self.late = None;
         }
+        Ok(())
+    }
+
+    /// Runs what was recorded and sleeps until it is done: `vkWaitForFences`
+    /// spins in NVIDIA's driver, `poll` does not.
+    pub fn submit<const N: usize>(&mut self, programs: [usize; N]) -> Result<(), String> {
+        self.idle()?;
         let d = &self.device.device;
         let commands = programs.map(|n| {
             let (cmd, recorded) = self.programs[n];
@@ -627,7 +639,7 @@ impl Commands {
     }
 }
 
-/// Sleeps until `fence` is signaled, `timeout` ms at most.
+/// Sleeps until `fence` is signaled, `timeout` ms at most unless it is negative.
 fn wait(fence: &OwnedFd, timeout: i32) -> Result<(), String> {
     let mut wait = libc::pollfd {
         fd: fence.as_raw_fd(),
@@ -651,17 +663,15 @@ fn wait(fence: &OwnedFd, timeout: i32) -> Result<(), String> {
 
 impl Drop for Commands {
     fn drop(&mut self) {
-        // SAFETY: the handles are this value's own; the wait covers work a
-        // failed `submit` left running.
+        // Without a limit: the work still uses the handles and the buffers. A lost
+        // device signals it too.
+        if let Some(fd) = &self.late {
+            let _ = wait(fd, -1);
+        }
+        // SAFETY: the handles are this value's own, and no work uses them: `submit`
+        // waited for all but the late one.
         unsafe {
             let d = &self.device.device;
-            let _queue = self
-                .device
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // A lost device has no work left to wait for.
-            let _ = d.device_wait_idle();
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
         }

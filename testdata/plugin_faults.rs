@@ -70,6 +70,8 @@ pub trait Instance {
     /// Runs one block with the audio input unconnected and one with the output,
     /// where the host may leave a port so.
     fn run_unconnected(&mut self) {}
+    /// Runs `x` with every control far out of its range, for a plugin with controls.
+    fn run_extreme_controls(&mut self, _x: &[f32]) {}
     /// The label the instance's fault file holds.
     fn label(&self) -> &'static CStr;
 }
@@ -80,7 +82,7 @@ struct Host {
     d: &'static Descriptor,
     h: ladspa::Handle,
     // Boxed so the buffers stay put while connected.
-    _controls: Box<[f32]>,
+    controls: Box<[f32]>,
     input: Box<[f32; BLOCK]>,
     output: Box<[f32; BLOCK]>,
 }
@@ -125,7 +127,7 @@ impl Host {
         let mut host = Self {
             d,
             h,
-            _controls: controls,
+            controls,
             input,
             output,
         };
@@ -135,6 +137,18 @@ impl Host {
 }
 
 impl Instance for Host {
+    fn run_extreme_controls(&mut self, x: &[f32]) {
+        for value in [-1e9, 1e9] {
+            self.activate();
+            for block in x.as_chunks::<BLOCK>().0 {
+                // Each time, as a run writes the output controls again.
+                self.controls.fill(value);
+                let y = self.run(block);
+                assert!(y.iter().all(|v| v.is_finite()), "controls at {value}");
+            }
+        }
+    }
+
     fn activate(&mut self) {
         // SAFETY: `h` is live until drop.
         unsafe { self.d.activate.unwrap()(self.h) };
@@ -285,7 +299,8 @@ pub fn panic_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl F
 
 /// NaN, ±Inf, subnormal, huge and full-scale square input never make the output
 /// non-finite or fail the instance, and the model keeps running; an unconnected
-/// audio port neither crashes the host nor fails the instance.
+/// audio port neither crashes the host nor fails the instance, and neither does a
+/// control far out of its range.
 pub fn hostile_input_stays_finite(plugin: &Plugin, test: &str) {
     hostile_contract(test, plugin.env, || Host::new(plugin));
 }
@@ -330,6 +345,7 @@ pub fn hostile_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl
             host.run(block);
         }
         assert!(HITS.get() > hits, "the model stopped running");
+        host.run_extreme_controls(&speech);
         assert!(fault_files().is_empty(), "the instance failed");
     });
 }

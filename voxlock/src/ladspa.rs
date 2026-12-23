@@ -103,7 +103,8 @@ static HINTS: [Hint; PORT_COUNT] = [
     Hint::NONE,
     Hint::LATENCY,
     Hint::toggled(0),
-    // 1 once a voice is enrolled; 0 while the input passes through.
+    // 1 once a voice is enrolled, also in the pauses the speech gate passes through;
+    // 0 while a worker that fell behind passes the input.
     Hint::toggled(0),
     // On: the separator rests while no one speaks, for a denoiser placed before
     // the plugin. Off: it also works on the pauses, where it lowers the noise.
@@ -750,8 +751,8 @@ const BEHIND: usize = 2880;
 /// `h` is a live handle from `instantiate`, used by the calling worker alone.
 unsafe fn before_run(h: Handle, overdue: usize) {
     // SAFETY: the caller's contract.
-    if let Some(guarded) = unsafe { plugin_guard::instance::<Instance>(h) } {
-        let instance = guarded.plugin();
+    let guarded = unsafe { plugin_guard::instance::<Instance>(h) };
+    if let Some(instance) = guarded.and_then(|g| g.healthy()) {
         if !instance.on_worker {
             instance.on_worker = true;
             instance.stream.allow_blocking();
@@ -930,7 +931,11 @@ mod tests {
             return;
         }
         plugin_faults::hostile_input_stays_finite(
-            &plugin(),
+            // The one with `Raw`, whose controls an extreme value turns on.
+            &Plugin {
+                descriptor: &RAW_DESC,
+                ..plugin()
+            },
             concat!(module_path!(), "::hostile_input_stays_finite"),
         );
     }

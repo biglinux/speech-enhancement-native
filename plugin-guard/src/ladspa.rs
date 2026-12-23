@@ -213,7 +213,8 @@ pub unsafe extern "C" fn activate<P: Plugin>(h: Handle) {
     }
 }
 
-/// `run`; nothing happens while [`INPUT`] or [`OUTPUT`] is unconnected.
+/// `run`; without [`INPUT`] the output is silence, without [`OUTPUT`] nothing
+/// happens.
 ///
 /// # Safety
 /// As for [`crate::instance`], and the connected ports hold what [`Plugin::run`]
@@ -225,10 +226,15 @@ pub unsafe extern "C" fn run<P: Plugin>(h: Handle, n: c_ulong) {
     };
     let ports = guarded.plugin().ports();
     let (input, output) = (ports[INPUT], ports[OUTPUT]);
-    if input.is_null() || output.is_null() {
+    let n = n as usize;
+    if output.is_null() {
         return;
     }
-    let n = n as usize;
+    if input.is_null() {
+        // SAFETY: the caller answers for the output's size.
+        unsafe { std::ptr::write_bytes(output, 0, n) };
+        return;
+    }
     guarded.run(
         // SAFETY: both are connected, and the caller answers for the sizes.
         |plugin| unsafe { plugin.run(n) },
@@ -255,6 +261,39 @@ pub unsafe extern "C" fn cleanup<P: Plugin>(h: Handle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Copies([*mut f32; 2]);
+
+    impl Plugin for Copies {
+        const FAILED: &'static [(usize, f32)] = &[];
+        fn ports(&mut self) -> &mut [*mut f32] {
+            &mut self.0
+        }
+        fn reset(&mut self) {}
+        unsafe fn run(&mut self, n: usize) {
+            // SAFETY: the caller's contract.
+            unsafe { pass_through(self.0[INPUT], self.0[OUTPUT], n) };
+        }
+    }
+
+    #[test]
+    fn lost_input_plays_silence() {
+        let (mut input, mut output) = ([0.5f32; 4], [0.0f32; 4]);
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 2])));
+        let mut play = |input: *mut f32| {
+            // SAFETY: a live handle, and each buffer null or of 4 samples.
+            unsafe {
+                connect_port::<Copies>(h, INPUT as c_ulong, input);
+                connect_port::<Copies>(h, OUTPUT as c_ulong, output.as_mut_ptr());
+                run::<Copies>(h, 4);
+            }
+            output
+        };
+        assert_eq!(play(input.as_mut_ptr()), [0.5; 4]);
+        assert_eq!(play(std::ptr::null_mut()), [0.0; 4]);
+        // SAFETY: the handle is used no more.
+        unsafe { cleanup::<Copies>(h) };
+    }
 
     /// The values are `ladspa.h`'s, by the numbers of its `LADSPA_HINT_DEFAULT_*`.
     #[test]

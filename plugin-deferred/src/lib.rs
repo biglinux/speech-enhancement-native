@@ -328,6 +328,9 @@ struct Shared {
     control_out: Vec<AtomicU32>,
     /// The current host block.
     host_block: AtomicUsize,
+    /// Frames of delay the host's side starts with and keeps, stored before the
+    /// frames of the block that widened it.
+    slack: AtomicUsize,
 }
 
 struct Instance {
@@ -340,7 +343,6 @@ struct Instance {
     generation: u32,
     /// Whether the outbox was cut to `generation`'s first sample.
     synced: bool,
-    slack: usize,
     lead_in: usize,
     /// Frames of sound played since the worker was last late.
     steady: usize,
@@ -422,6 +424,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         out_generation: AtomicU32::new(u32::MAX),
         out_reset_at: AtomicUsize::new(0),
         host_block: AtomicUsize::new(0),
+        slack: AtomicUsize::new(0),
         audio_in_connected: w.audio_in.iter().map(|_| AtomicBool::new(true)).collect(),
         control_in: w
             .control_in
@@ -456,7 +459,6 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         inner_handle: handle,
         generation: 0,
         synced: false,
-        slack: 0,
         lead_in: 0,
         steady: 0,
         started: false,
@@ -496,6 +498,9 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
         return;
     };
     let n = n as usize;
+    if n > 0 {
+        instance.widen(n);
+    }
     let mut start = 0;
     // A run of no frames says nothing of the host's block size.
     let mut queued = n > 0;
@@ -520,6 +525,23 @@ impl Instance {
         }
     }
 
+    /// The slack for a run of `n` frames. The outbox must hold a whole host block
+    /// of output before the worker can have seen its input, so a larger block
+    /// widens the slack at once.
+    fn widen(&mut self, n: usize) {
+        let slack = n + self.w.least + self.w.compute;
+        let before = self.shared.slack.load(Ordering::Relaxed);
+        if !self.started {
+            self.lead_in = slack;
+            self.started = true;
+        } else if slack > before {
+            self.lead_in += slack - before;
+        } else {
+            return;
+        }
+        self.shared.slack.store(slack, Ordering::Relaxed);
+    }
+
     /// Frames `start..start + n` of the host's buffers; whether the inbox
     /// took them.
     ///
@@ -529,17 +551,6 @@ impl Instance {
     unsafe fn block(&mut self, start: usize, n: usize) -> bool {
         let w = self.w;
         let s = &*self.shared;
-        // The outbox must hold a whole host block of output before the worker
-        // can have seen its input, so a larger block widens the slack at once.
-        let slack = n + w.least + w.compute;
-        if !self.started {
-            self.slack = slack;
-            self.lead_in = slack;
-            self.started = true;
-        } else if slack > self.slack {
-            self.lead_in += slack - self.slack;
-            self.slack = slack;
-        }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];
             let value = if p.is_null() {
@@ -623,7 +634,7 @@ impl Instance {
             }
             let mut value = f32::from_bits(slot.load(Ordering::Relaxed));
             if Some(k) == w.latency {
-                value += self.slack as f32;
+                value += s.slack.load(Ordering::Relaxed) as f32;
             }
             // SAFETY: a connected control port points to one float.
             unsafe { *p = value };
@@ -634,7 +645,7 @@ impl Instance {
         }
         let behind = s.inbox.len() / channels_in + s.outbox.len() / channels_out + self.lead_in;
         // Behind by more than the slack and the hop in the worker's hands.
-        let over = behind.saturating_sub(self.slack + WORK_BLOCK);
+        let over = behind.saturating_sub(s.slack.load(Ordering::Relaxed) + WORK_BLOCK);
         if over > MAX_DELAY {
             s.outbox.skip((over - MAX_DELAY / 2) * channels_out);
         } else if over > 0 && quiet && self.steady > SETTLE {
@@ -723,17 +734,20 @@ fn work(s: &Shared, mut worker: Worker) {
             }
             active = true;
         }
-        // Hopelessly behind: the oldest goes unprocessed, so the delay
-        // stays bounded.
+        // Hopelessly behind: the oldest goes unprocessed, so the delay stays
+        // bounded. A worker that keeps up may have the whole slack waiting.
         let mut waiting = s.inbox.len() / channels_in;
-        if waiting > MAX_DELAY {
+        // Read after the frames, which the queue publishes with it.
+        let slack = s.slack.load(Ordering::Relaxed);
+        if waiting > MAX_DELAY.max(slack + MAX_DELAY / 2) {
             // An `activate` since the loop's top: the new stream's frames may
             // be among the oldest here, and its reset decides what goes.
             if s.generation.load(Ordering::Acquire) != generation {
                 continue;
             }
-            s.inbox.skip((waiting - MAX_DELAY / 2) * channels_in);
-            waiting = MAX_DELAY / 2;
+            let kept = slack.max(MAX_DELAY / 2);
+            s.inbox.skip((waiting - kept) * channels_in);
+            waiting = kept;
         }
         if waiting < w.least {
             // A wake-up token left by an earlier `unpark` returns at once
@@ -867,7 +881,7 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 /// Returns the heap freed so far to the system. glibc raises its mmap
 /// threshold after a large free, so a model's weights and buffers freed by
 /// a plugin would otherwise stay in its host for good. It walks the whole
-/// heap: call it on the host's main thread, after a model goes.
+/// heap: call it off the audio thread, after a model or its weights go.
 pub fn release_freed() {
     // SAFETY: malloc_trim only releases free memory and is thread-safe.
     #[expect(clippy::disallowed_methods, reason = "the owner of the call")]

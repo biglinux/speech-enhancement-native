@@ -36,6 +36,7 @@ pub(crate) struct Enrollment {
 
 impl Enrollment {
     pub(crate) fn worker(&self, model: &Model) {
+        let mut told = false;
         loop {
             while self.state.load(Ordering::Acquire) != FULL {
                 if self.stop.load(Ordering::Acquire) {
@@ -49,7 +50,7 @@ impl Enrollment {
                 .map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
                 .collect();
             let sample = crate::loud_sample(&speech, 30);
-            match no_unwind(Err(String::new()), || model.enroll(sample)) {
+            match no_unwind(Err("it panicked".into()), || model.enroll(sample)) {
                 Ok(voice) => {
                     let _ = self.voice.set(voice);
                     self.state.store(DONE, Ordering::Release);
@@ -58,7 +59,12 @@ impl Enrollment {
                         // A failed save leaves the next stream the voice another
                         // instance saved, or none to enroll again.
                         Keep::File(path) => {
-                            let _ = save_voice(path, sample);
+                            if let Err(e) = save_voice(path, sample)
+                                && !path.exists()
+                            {
+                                let path = path.display();
+                                log(&format!("cannot save the voice to {path}: {e}"));
+                            }
                         }
                         Keep::Process => {
                             *LEARNED.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -67,11 +73,20 @@ impl Enrollment {
                     }
                     return;
                 }
-                // Hear more speech and try again.
-                Err(_) => self.state.store(COLLECTING, Ordering::Release),
+                Err(e) => {
+                    if !told {
+                        log(&format!("cannot enroll the voice, trying on: {e}"));
+                        told = true;
+                    }
+                    self.state.store(COLLECTING, Ordering::Release);
+                }
             }
         }
     }
+}
+
+fn log(message: &str) {
+    plugin_guard::log(c"voxlock_native", message);
 }
 
 /// Where a voice the plugin enrolls from what it hears is kept.
@@ -108,7 +123,8 @@ pub(crate) fn voice_source(
     let data_home = data_home
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| home.map(|h| Path::new(&h).join(".local/share")));
+        .or_else(|| home.map(|h| Path::new(&h).join(".local/share")))
+        .filter(|p| p.is_absolute());
     let Some(data_home) = data_home else {
         return Ok(VoiceSource::Heard(Keep::Nowhere));
     };
@@ -133,15 +149,22 @@ pub(crate) fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
     let n = SAVES.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_added_extension(format!("{}-{n}.tmp", std::process::id()));
     let bytes: Vec<u8> = sample.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let written = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(&bytes))
+        .open(&tmp)?;
+    // A link can reach the disk before the bytes: after a power cut the voice would
+    // be an empty file, which every later stream refuses.
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_data())
         .and_then(|()| std::fs::hard_link(&tmp, path));
     let _ = std::fs::remove_file(&tmp);
-    written
+    written?;
+    // Until then a power cut can take the voice and leave its temporary copy.
+    path.parent()
+        .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
 }
 
 /// A voice file's samples, at most 30 s.
@@ -184,10 +207,12 @@ mod tests {
             Ok(VoiceSource::Heard(Keep::File(path)))
                 if path == home.join(".local/share/voxlock-native/voice.f32")
         ));
-        assert!(matches!(
-            voice_source(None, None, None),
-            Ok(VoiceSource::Heard(Keep::Nowhere))
-        ));
+        for home in [None, Some("".into()), Some("relative".into())] {
+            assert!(matches!(
+                voice_source(None, None, home),
+                Ok(VoiceSource::Heard(Keep::Nowhere))
+            ));
+        }
         save_voice(&saved, &[0.25; 8]).unwrap();
         assert!(matches!(
             voice_source(None, set(&dir), None),
@@ -195,6 +220,8 @@ mod tests {
         ));
         std::fs::write(&saved, [0; 7]).unwrap();
         assert!(voice_source(None, set(&dir), None).is_err());
+        // The data home is a file: nothing says there is no voice in it.
+        assert!(voice_source(None, set(&saved), None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -3,8 +3,9 @@
 //! until the first output sample is final. A change of the look-ahead port
 //! starts the stream again at the new latency. The first five ports are
 //! DPDFNet's, so a host drives either plugin through the same ones.
-//! No initialization, locks, files, logging, worker waits or allocations in
-//! run() once the stream's buffers have grown to the host's block.
+//! No initialization, files or allocations in run() once the stream's buffers have
+//! grown to the host's block. It does wait, for the network's other threads or for
+//! the GPU, so an audio thread takes the deferred labels.
 
 use crate::{LOOKAHEADS, Model, Stream};
 use ops::DenormalGuard;
@@ -262,8 +263,9 @@ unsafe extern "C" fn instantiate_vulkan(_: *const Descriptor, rate: c_ulong) -> 
 /// `h` is a live handle from `instantiate`.
 unsafe fn before_run(h: Handle, _overdue: usize) {
     // SAFETY: the caller's contract.
-    if let Some(i) = unsafe { plugin_guard::instance::<Instance>(h) } {
-        i.plugin().stream.allow_blocking();
+    let guarded = unsafe { plugin_guard::instance::<Instance>(h) };
+    if let Some(instance) = guarded.and_then(|g| g.healthy()) {
+        instance.stream.allow_blocking();
     }
 }
 
@@ -378,6 +380,23 @@ mod tests {
         }
         assert_eq!(fault, 0.0);
         latency
+    }
+
+    #[test]
+    fn refusals_name_their_cause() {
+        let unread = |_: &Path| -> Result<Model, String> { Err("the model was read".into()) };
+        let refusal = open(44_100, &CPU_MODEL, unread).err();
+        assert!(refusal.is_some_and(|e| e.contains("44100")));
+        for (value, count) in [("1", 1), ("32", 32)] {
+            assert_eq!(threads(Some(OsStr::new(value))), Ok(count));
+        }
+        for value in ["", "0", "33", "-1", "two"] {
+            let refusal = threads(Some(OsStr::new(value))).unwrap_err();
+            assert!(
+                refusal.contains("VOICE_ISOLATOR_NATIVE_THREADS"),
+                "{value:?}"
+            );
+        }
     }
 
     // The output is the stream's, as late as the port says, at each look-ahead.

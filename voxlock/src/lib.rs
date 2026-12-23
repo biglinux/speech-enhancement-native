@@ -153,6 +153,7 @@ impl Model {
                 sample.len() as f32 / SAMPLE_RATE as f32
             ));
         }
+        check_samples("the voice sample", sample)?;
         let sample = if sample.len() == VOICE_LEN {
             sample
         } else {
@@ -523,9 +524,14 @@ mod tests {
         for (what, sample) in [
             ("too short", speech[..VOICE_LEN - 1].to_vec()),
             ("silent", vec![0.0; VOICE_LEN]),
+            ("almost silent", speech.iter().map(|v| v * 1e-22).collect()),
             ("NaN", holding(1000, f32::NAN)),
             ("infinite", holding(1000, f32::INFINITY)),
             ("too large", holding(VOICE_LEN - 1, 1.1 * MAX_SAMPLE)),
+            (
+                "NaN outside the loudest 3 s",
+                [&speech[..], &[0.0; 1000], &[f32::NAN]].concat(),
+            ),
         ] {
             assert!(model.enroll(&sample).is_err(), "{what}");
         }

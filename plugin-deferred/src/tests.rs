@@ -126,7 +126,7 @@ fn wrapped() -> &'static Deferred {
 }
 
 /// The longest block a test plays.
-const MAX_TEST_BLOCK: usize = 2048;
+const MAX_TEST_BLOCK: usize = 2 * MAX_BLOCK;
 
 /// How a test hands the worker time between runs.
 #[derive(Clone, Copy)]
@@ -272,23 +272,25 @@ fn delayed_input_port_appended() {
 }
 
 /// A worker that keeps up: the output is the inner plugin's, the slack
-/// later, the delayed port the input as late, and `latency` says both.
+/// later, the delayed port the input as late, and `latency` says both, for
+/// blocks past [`MAX_BLOCK`] too.
 #[test]
 fn output_is_inner_one_slack_late() {
     let _turn = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let block = 256;
-    let slack = block + 2 * WORK_BLOCK;
-    let mut host = Host::new(2.0);
-    let input = ramp(48_000);
-    let (out, delayed) = host.play(&input, block, Pace::Drain);
-    for (k, &x) in input[..input.len() - slack].iter().enumerate() {
-        assert_eq!(out[k + slack], 2.0 * x, "frame {k}");
-        assert_eq!(delayed[k + slack], x, "frame {k}");
+    for block in [256, 2 * MAX_BLOCK] {
+        let slack = block + 2 * WORK_BLOCK;
+        let mut host = Host::new(2.0);
+        let input = ramp(48_000.max(8 * block));
+        let (out, delayed) = host.play(&input, block, Pace::Drain);
+        for (k, &x) in input[..input.len() - slack].iter().enumerate() {
+            assert_eq!(out[k + slack], 2.0 * x, "frame {k} of blocks of {block}");
+            assert_eq!(delayed[k + slack], x, "frame {k} of blocks of {block}");
+        }
+        assert!(out[..slack].iter().all(|&v| v == 0.0));
+        assert_eq!(host.latency, 7.0 + slack as f32);
     }
-    assert!(out[..slack].iter().all(|&v| v == 0.0));
-    assert_eq!(host.latency, 7.0 + slack as f32);
 }
 
 /// The delayed copy carries the input as the inner plugin hears it: what
@@ -524,7 +526,7 @@ fn overdue_output_skips_through_sound() {
     shared.stop.store(true, Ordering::Release);
     instance.wake();
     instance.worker.take().unwrap().join().unwrap();
-    let allowed = instance.slack + WORK_BLOCK;
+    let allowed = instance.shared.slack.load(Ordering::Relaxed) + WORK_BLOCK;
     // The stand-in's output and the delayed input, interleaved.
     let waiting = vec![0.5; 2 * (allowed + 2 * MAX_DELAY)];
     assert!(shared.outbox.push(&waiting));
@@ -561,7 +563,7 @@ fn full_queue_refuses_samples() {
 #[cfg(target_arch = "x86_64")]
 fn team_workers_flush_denormals() {
     use std::hint::black_box;
-    let team = team::Team::new(1, "team-test");
+    let mut team = team::Team::new(1, "team-test");
     let both = std::sync::Barrier::new(2);
     let halves = [const { AtomicU32::new(u32::MAX) }; 2];
     team.run(2, &|_, thread| {
