@@ -184,10 +184,10 @@ A call is one submission of about 110 steps over 7 compute shaders, waited
 for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
 weights are shared by the streams of a model.
 
-It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, bytes in storage,
-full subgroups of 4 to 64 invocations with arithmetic and quad operations,
-buffer device addresses and `VK_KHR_external_fence_fd`,
-and a CPU with F16C. It prefers a discrete GPU to an integrated one. It has run
+It needs Vulkan 1.3, 64-bit integers, 16-bit floats in storage and arithmetic,
+bytes in storage, full subgroups of 4 to 64 invocations with arithmetic and quad
+operations, buffer device addresses and `VK_KHR_external_fence_fd`, and a CPU
+with F16C. It prefers a discrete GPU to an integrated one. It has run
 on a GTX 1660 Ti with NVIDIA's driver and on a Ryzen 7 5700U's Radeon with
 Mesa's. On the GTX 1660 Ti, at 30 ms a call:
 

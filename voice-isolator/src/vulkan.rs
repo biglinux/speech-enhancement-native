@@ -699,6 +699,7 @@ impl Gpu {
     ) -> Result<(), String> {
         let frames = spectra.len() / BINS;
         assert!((1..=self.capacity).contains(&frames) && raw.len() >= frames * BINS * 4);
+        self.commands.idle()?;
         let p = self.position;
         let window = self.backbone.window;
         self.upload.write(
