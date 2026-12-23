@@ -149,6 +149,11 @@ strides whose loads waited on the stores before them. A stream holds about
 320 MB once 12 s have passed: the weights, 61 MB and shared by the streams of
 a model, and the attention's keys and values, 242 MB.
 
+The streams of a process pin their threads to the same cores, so two at once do not
+keep up on the i5-13400: each 40 ms call takes 45 to 54 ms on four threads. On cores
+of their own the first takes 22 to 29 ms, but the second, left with two P-cores and
+two E-cores, 61 ms, for half as much CPU again.
+
 `voice-isolator-enhance` streams raw f32 48 kHz mono from stdin to stdout;
 `--threads` sets its threads, by default one per core of the fastest kind, at
 most 8, and `--lookahead` 0, 20 or 40 ms:

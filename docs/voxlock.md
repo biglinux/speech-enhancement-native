@@ -234,7 +234,9 @@ where it runs in real time and `int8` does not. At 6 frames it costs what `int8`
 does at 80 ms on the i5, and 11% less on the 5700U.
 
 Against that, the engine's activations take 23% fewer cycles at 6 frames a call on
-the 5600H, 103 G per minute of audio, and 26% fewer instructions on the i5.
+the 5600H, 103 G per minute of audio, and 26% fewer instructions on the i5. One i5
+P-core then spends 20.7 s per minute of audio at 2 frames a call, 18.7 s at 3 and
+16.0 s at 6.
 
 Loading the model and enrolling a voice take 0.15 s more. The products
 take about two thirds of the cycles. Each call streams the weights it uses
@@ -461,7 +463,7 @@ than `voxlock-isolate` as each call holds only the frames of ffmpeg's block; a
 larger block (`asetnsamples`) saves nothing on two threads, as ffmpeg's 3072
 samples already complete a batch of six frames and one of two.
 
-Under `applyplugin` the plugin takes 23 s of CPU per minute of audio on an i5
+Under `applyplugin` the plugin takes 20 s of CPU per minute of audio on an i5
 P-core. In a PipeWire filter-chain on the 5700U, with a 2048-sample quantum, it
 keeps the audio thread busy 39–46% of each cycle, 70–85% on one thread, for 7%
 more CPU, and its output matches the plugin run offline on the input the filter
