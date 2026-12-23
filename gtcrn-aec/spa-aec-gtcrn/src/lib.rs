@@ -309,32 +309,21 @@ unsafe fn do_init(object: *mut c_void, args: *const spa_dict) -> c_int {
     // SAFETY: forwarded from the caller.
     let path = unsafe { dict_get(args, "gtcrn.model") }.unwrap_or_else(|| DEFAULT_MODEL.into());
     let notice = late_notice(object.addr());
-    let mut failure = None;
+    // init runs on the main thread, so stderr (the PipeWire log) is usable.
     h.engine = plugin_guard::instantiate(LABEL, || {
         Model::load(&path)
             .and_then(|model| Engine::new(model, notice))
-            .map_err(|error| failure = Some(error))
-            .ok()
+            .map_err(|error| format!("cannot use model {path}: {error}"))
     });
-    match failure {
-        // A panic leaves no error: the panic hook has reported it.
-        None if h.engine.is_null() => -EINVAL,
-        None => 0,
-        Some(error) => {
-            // init runs on the main thread, so stderr (the PipeWire log) is
-            // usable; a failed write must not abort the host.
-            let _ = writeln!(
-                std::io::stderr(),
-                "spa-aec-gtcrn: cannot use model {path}: {error}"
-            );
-            // A file that cannot be opened reports why; one that opens but is
-            // not a usable model is invalid.
-            -std::fs::File::open(&path)
-                .err()
-                .and_then(|e| e.raw_os_error())
-                .unwrap_or(EINVAL)
-        }
+    if !h.engine.is_null() {
+        return 0;
     }
+    // A file that cannot be opened reports why; one that opens but is not a usable
+    // model is invalid.
+    -std::fs::File::open(&path)
+        .err()
+        .and_then(|e| e.raw_os_error())
+        .unwrap_or(EINVAL)
 }
 
 fn valid_format(info: Option<&spa_audio_info_raw>) -> bool {

@@ -293,9 +293,9 @@ pub fn share_priority(
         .or_else(|| may_block.then(|| Realtime::request(tid, priority)));
 }
 
-/// Sleeps while `word` holds `seen`, at most a millisecond, so a missed wake
-/// costs no more.
-fn futex_wait(word: &AtomicU32, seen: u32) {
+/// Sleeps while `word` holds `seen`, at most a millisecond, so a missed wake or a
+/// flag set without one costs no more; it may return sooner for no reason.
+pub fn futex_wait(word: &AtomicU32, seen: u32) {
     let timeout = libc::timespec {
         tv_sec: 0,
         tv_nsec: 1_000_000,
@@ -313,7 +313,8 @@ fn futex_wait(word: &AtomicU32, seen: u32) {
     }
 }
 
-fn futex_wake(word: &AtomicU32) {
+/// Wakes every thread of this process in [`futex_wait`] on `word`.
+pub fn futex_wake(word: &AtomicU32) {
     // SAFETY: `word` is a live, aligned u32.
     unsafe {
         libc::syscall(

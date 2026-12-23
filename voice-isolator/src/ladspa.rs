@@ -8,22 +8,16 @@
 
 use crate::{LOOKAHEADS, Model, Stream};
 use ops::DenormalGuard;
-use plugin_guard::{Guarded, input_sample, no_unwind};
+use plugin_guard::ladspa::{
+    self, Descriptor, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MIDDLE, HINT_INTEGER, Handle, Hint,
+    PORT_AUDIO, PORT_CONTROL, PORT_INPUT, PORT_OUTPUT, PortNames, control, report,
+};
+use plugin_guard::{SharedModel, input_sample};
 use std::collections::VecDeque;
-use std::ffi::{CStr, OsStr, OsString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, OsStr, OsString, c_int, c_ulong};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock};
 
-const PORT_INPUT: c_int = 0x1;
-const PORT_OUTPUT: c_int = 0x2;
-const PORT_CONTROL: c_int = 0x4;
-const PORT_AUDIO: c_int = 0x8;
-const HINT_BOUNDED_BELOW: c_int = 0x1;
-const HINT_BOUNDED_ABOVE: c_int = 0x2;
-const HINT_TOGGLED: c_int = 0x4;
-const HINT_INTEGER: c_int = 0x20;
-const HINT_DEFAULT_MIDDLE: c_int = 0xC0;
-const HINT_DEFAULT_MAXIMUM: c_int = 0x140;
 // Port indices are public contract: hosts address controls by index, so new
 // ports are only appended.
 const PORT_COUNT: usize = 7;
@@ -39,44 +33,6 @@ const SLICE: usize = crate::stream::RESERVED_PUSH / 2;
 /// The look-ahead index a stream starts at, 20 ms.
 const DEFAULT_LOOKAHEAD: usize = 1;
 
-#[repr(C)]
-struct Hint {
-    descriptor: c_int,
-    lower: f32,
-    upper: f32,
-}
-
-#[repr(C)]
-pub struct Descriptor {
-    unique_id: c_ulong,
-    label: *const c_char,
-    properties: c_int,
-    name: *const c_char,
-    maker: *const c_char,
-    copyright: *const c_char,
-    port_count: c_ulong,
-    port_descriptors: *const c_int,
-    port_names: *const *const c_char,
-    port_range_hints: *const Hint,
-    implementation_data: *mut c_void,
-    instantiate: Option<unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void>,
-    connect_port: Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut f32)>,
-    activate: Option<unsafe extern "C" fn(*mut c_void)>,
-    run: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    run_adding: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    set_run_adding_gain: Option<unsafe extern "C" fn(*mut c_void, f32)>,
-    deactivate: Option<unsafe extern "C" fn(*mut c_void)>,
-    cleanup: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
-// SAFETY: the descriptor and all it points to are immutable statics the host
-// may not change.
-unsafe impl Sync for Descriptor {}
-
-struct Names([*const c_char; PORT_COUNT]);
-// SAFETY: the names point to immutable C string literals.
-unsafe impl Sync for Names {}
-
 static PORTS: [c_int; PORT_COUNT] = [
     PORT_INPUT | PORT_AUDIO,
     PORT_OUTPUT | PORT_AUDIO,
@@ -87,57 +43,29 @@ static PORTS: [c_int; PORT_COUNT] = [
     PORT_INPUT | PORT_CONTROL,
 ];
 
-static NAMES: Names = Names([
-    c"Input".as_ptr(),
-    c"Output".as_ptr(),
-    c"Attenuation Limit (dB)".as_ptr(),
-    c"latency".as_ptr(),
-    c"Processing fault".as_ptr(),
-    c"Look-ahead (0 none, 1 20 ms, 2 40 ms)".as_ptr(),
-    c"Pause in silence".as_ptr(),
+static NAMES: PortNames<PORT_COUNT> = PortNames::new([
+    c"Input",
+    c"Output",
+    c"Attenuation Limit (dB)",
+    c"latency",
+    c"Processing fault",
+    c"Look-ahead (0 none, 1 20 ms, 2 40 ms)",
+    c"Pause in silence",
 ]);
 
 static HINTS: [Hint; PORT_COUNT] = [
-    Hint {
-        descriptor: 0,
-        lower: 0.0,
-        upper: 0.0,
-    },
-    Hint {
-        descriptor: 0,
-        lower: 0.0,
-        upper: 0.0,
-    },
+    Hint::NONE,
+    Hint::NONE,
     // The voice alone by default.
-    Hint {
-        descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_DEFAULT_MAXIMUM,
-        lower: 0.0,
-        upper: 100.0,
-    },
-    Hint {
-        descriptor: HINT_BOUNDED_BELOW | HINT_INTEGER,
-        lower: 0.0,
-        upper: 0.0,
-    },
-    Hint {
-        descriptor: HINT_TOGGLED,
-        lower: 0.0,
-        upper: 1.0,
-    },
+    Hint::bounded(HINT_DEFAULT_MAXIMUM, 0.0, 100.0),
+    Hint::LATENCY,
+    Hint::toggled(0),
     // 20 ms, the look-ahead the model card recommends.
-    Hint {
-        descriptor: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_INTEGER | HINT_DEFAULT_MIDDLE,
-        lower: 0.0,
-        upper: 2.0,
-    },
-    Hint {
-        descriptor: HINT_TOGGLED,
-        lower: 0.0,
-        upper: 1.0,
-    },
+    Hint::bounded(HINT_INTEGER | HINT_DEFAULT_MIDDLE, 0.0, 2.0),
+    Hint::toggled(0),
 ];
 
-type Instantiate = unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void;
+type Instantiate = unsafe extern "C" fn(*const Descriptor, c_ulong) -> Handle;
 
 const fn describe(
     unique_id: c_ulong,
@@ -156,17 +84,17 @@ const fn describe(
         copyright: c"MIT OR Apache-2.0; Voice Isolator weights Apache-2.0".as_ptr(),
         port_count: PORT_COUNT as c_ulong,
         port_descriptors: PORTS.as_ptr(),
-        port_names: NAMES.0.as_ptr(),
+        port_names: NAMES.as_ptr(),
         port_range_hints: HINTS.as_ptr(),
         implementation_data: std::ptr::null_mut(),
         instantiate: Some(instantiate),
-        connect_port: Some(connect),
-        activate: Some(activate),
-        run: Some(run),
+        connect_port: Some(ladspa::connect_port::<Instance>),
+        activate: Some(ladspa::activate::<Instance>),
+        run: Some(ladspa::run::<Instance>),
         run_adding: None,
         set_run_adding_gain: None,
         deactivate: None,
-        cleanup: Some(cleanup),
+        cleanup: Some(ladspa::cleanup::<Instance>),
     }
 }
 
@@ -185,12 +113,8 @@ static VULKAN_DESC: Descriptor = describe(
     instantiate_vulkan,
 );
 
-// Weak caches, one an engine: instances share live weights, released with the last instance.
-// Only instantiate and cleanup take these mutexes, never both at once.
-static CACHE: Cache = Mutex::new(None);
-static VULKAN_CACHE: Cache = Mutex::new(None);
-
-type Cache = Mutex<Option<(PathBuf, Weak<Model>)>>;
+static CPU_MODEL: SharedModel<Model> = SharedModel::new();
+static VULKAN_MODEL: SharedModel<Model> = SharedModel::new();
 
 struct Instance {
     model: Arc<Model>,
@@ -222,12 +146,17 @@ impl Instance {
     /// The value of a control port; unconnected and non-finite both read as
     /// `None`.
     fn control(&self, port: usize) -> Option<f32> {
-        let p = self.ports[port];
         // SAFETY: a connected port points at host control storage valid during
         // run().
-        (!p.is_null())
-            .then(|| unsafe { *p })
-            .filter(|v| v.is_finite())
+        unsafe { control(self.ports[port]) }
+    }
+}
+
+impl ladspa::Plugin for Instance {
+    const FAILED: &'static [(usize, f32)] = &[(LATENCY_PORT, 0.0), (FAULT_PORT, 1.0)];
+
+    fn ports(&mut self) -> &mut [*mut f32] {
+        &mut self.ports
     }
 
     fn reset(&mut self) {
@@ -236,11 +165,6 @@ impl Instance {
         self.played = 0;
     }
 
-    /// Processes `n` samples.
-    ///
-    /// # Safety
-    /// The audio ports are connected to at least `n` samples, each connected
-    /// control port to one.
     unsafe fn run(&mut self, n: usize) {
         let _denormals = DenormalGuard::new();
         let [input, output, ..] = self.ports;
@@ -284,23 +208,10 @@ impl Instance {
         }
         let fault = f32::from(self.stream.failed());
         for (port, value) in [(LATENCY_PORT, latency as f32), (FAULT_PORT, fault)] {
-            let p = self.ports[port];
-            if !p.is_null() {
-                // SAFETY: connected control ports point to one float each.
-                unsafe { *p = value };
-            }
+            // SAFETY: a connected control port points to one float.
+            unsafe { report(self.ports[port], value) };
         }
     }
-}
-
-/// The instance behind a handle from `instantiate`.
-///
-/// # Safety
-/// `h` is null or a live handle from `instantiate`, not used concurrently
-/// (LADSPA 1.1 instance contract).
-unsafe fn instance<'a>(h: *mut c_void) -> Option<&'a mut Guarded<Instance>> {
-    // SAFETY: the caller's contract.
-    unsafe { plugin_guard::instance(h) }
 }
 
 /// The model file, given the value of `VOICE_ISOLATOR_NATIVE_MODEL`.
@@ -324,10 +235,10 @@ fn threads(value: Option<&OsStr>) -> Result<usize, String> {
         .ok_or_else(|| format!("VOICE_ISOLATOR_NATIVE_THREADS must be 1 to 32, not {value:?}"))
 }
 
-/// An instance over the model `load` reads, or the one `cache` still has.
+/// An instance over the model `load` reads, or the one `shared` still has.
 fn open(
     rate: c_ulong,
-    cache: &Cache,
+    shared: &SharedModel<Model>,
     load: fn(&Path) -> Result<Model, String>,
 ) -> Result<Instance, String> {
     if rate != crate::SAMPLE_RATE as c_ulong {
@@ -335,93 +246,22 @@ fn open(
     }
     let path = model_path(std::env::var_os("VOICE_ISOLATOR_NATIVE_MODEL"));
     let threads = threads(std::env::var_os("VOICE_ISOLATOR_NATIVE_THREADS").as_deref())?;
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let cached = cache
-        .as_ref()
-        .filter(|(p, _)| p == &path)
-        .and_then(|(_, weak)| weak.upgrade());
-    let model = match cached {
-        Some(model) => model,
-        None => {
-            let model = Arc::new(load(&path)?);
-            *cache = Some((path, Arc::downgrade(&model)));
-            model
-        }
-    };
-    drop(cache);
+    let model = shared.get(path, |path| load(path).map(Arc::new))?;
     Instance::new(model, threads)
 }
 
-unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
+unsafe extern "C" fn instantiate(_: *const Descriptor, rate: c_ulong) -> Handle {
     plugin_guard::instantiate(c"voice_isolator_native", || {
-        open(rate, &CACHE, Model::load).ok()
+        open(rate, &CPU_MODEL, Model::load)
     })
 }
 
-/// Null without a GPU the network runs on, with the reason on stderr: the host
-/// chooses the CPU's plugin, which costs far more of it.
-unsafe extern "C" fn instantiate_vulkan(_: *const Descriptor, rate: c_ulong) -> *mut c_void {
+/// Null without a GPU the network runs on: the host chooses the CPU's plugin,
+/// which costs far more of it.
+unsafe extern "C" fn instantiate_vulkan(_: *const Descriptor, rate: c_ulong) -> Handle {
     plugin_guard::instantiate(c"voice_isolator_vulkan", || {
-        open(rate, &VULKAN_CACHE, Model::load_vulkan)
-            .inspect_err(|e| eprintln!("voice_isolator_vulkan: {e}"))
-            .ok()
+        open(rate, &VULKAN_MODEL, Model::load_vulkan)
     })
-}
-
-unsafe extern "C" fn connect(h: *mut c_void, p: c_ulong, data: *mut f32) {
-    // SAFETY: the host passes null or a handle from instantiate().
-    if let Some(i) = unsafe { instance(h) }
-        && let Some(port) = i.plugin().ports.get_mut(p as usize)
-    {
-        *port = data;
-    }
-}
-
-unsafe extern "C" fn activate(h: *mut c_void) {
-    // SAFETY: the host passes null or a handle from instantiate().
-    if let Some(i) = unsafe { instance(h) } {
-        i.activate(Instance::reset);
-    }
-}
-
-unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
-    // SAFETY: the host passes null or a handle from instantiate().
-    let Some(i) = (unsafe { instance(h) }) else {
-        return;
-    };
-    let [input, output, _, latency, fault, ..] = i.plugin().ports;
-    if input.is_null() || output.is_null() {
-        return;
-    }
-    let n = n as usize;
-    i.run(
-        // SAFETY: the host connects audio buffers of at least `n` samples and
-        // control ports of one float.
-        |i| unsafe { i.run(n) },
-        |_| {
-            // SAFETY: as above.
-            unsafe { plugin_guard::pass_through(input, output, n) };
-            for (port, value) in [(latency, 0.0), (fault, 1.0)] {
-                if !port.is_null() {
-                    // SAFETY: as above.
-                    unsafe { *port = value };
-                }
-            }
-        },
-    );
-}
-
-unsafe extern "C" fn cleanup(h: *mut c_void) {
-    // SAFETY: the host calls cleanup once and never uses the handle afterwards.
-    unsafe { plugin_guard::cleanup::<Instance>(h) };
-    no_unwind((), || {
-        for cache in [&CACHE, &VULKAN_CACHE] {
-            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if cache.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
-                *cache = None;
-            }
-        }
-    });
 }
 
 /// Before each run of the deferred plugin, on its worker: the network's
@@ -429,9 +269,9 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 ///
 /// # Safety
 /// `h` is a live handle from `instantiate`.
-unsafe fn before_run(h: *mut c_void, _overdue: usize) {
+unsafe fn before_run(h: Handle, _overdue: usize) {
     // SAFETY: the caller's contract.
-    if let Some(i) = unsafe { instance(h) } {
+    if let Some(i) = unsafe { plugin_guard::instance::<Instance>(h) } {
         i.plugin().stream.allow_blocking();
     }
 }
@@ -448,30 +288,22 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     // percentile, and 20 ms take 16 and 22: each gets its own length again. A
     // GPU's 40 ms take 7 on a GTX 1660 Ti, 21 on a laptop's Radeon.
     let (inner, label, id, blocks) = match index {
-        0 => return &raw const DESC,
-        1 => (
-            &raw const DESC,
-            c"voice_isolator_native_deferred",
-            0x00B6_5661,
-            4,
-        ),
+        0 => return &DESC,
+        1 => (&DESC, c"voice_isolator_native_deferred", 0x00B6_5661, 4),
         2 => (
-            &raw const DESC,
+            &DESC,
             c"voice_isolator_native_deferred_20ms",
             0x00B6_5662,
             2,
         ),
         3 => (
-            &raw const VULKAN_DESC,
+            &VULKAN_DESC,
             c"voice_isolator_vulkan_deferred",
             0x00B6_5663,
             4,
         ),
         _ => return std::ptr::null(),
     };
-    // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s too,
-    // and the descriptors are static.
-    let inner = unsafe { &*inner.cast::<plugin_deferred::Descriptor>() };
     DEFERRED[index as usize - 1]
         .get_or_init(|| {
             let pacing = plugin_deferred::Pacing {
@@ -485,7 +317,6 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
             unsafe { plugin_deferred::wrap(inner, label, id, pacing) }
         })
         .descriptor()
-        .cast()
 }
 
 #[cfg(test)]
@@ -493,16 +324,17 @@ mod tests {
     use super::*;
     use crate::plugin_faults::{self, Plugin};
     use crate::tests::{noisy_speech, skipped, synthetic_gpu_model, synthetic_model};
+    use plugin_guard::ladspa::{activate, cleanup, connect_port, run};
 
-    fn synthetic_instance() -> *mut c_void {
+    fn synthetic_instance() -> Handle {
         plugin_guard::instantiate(c"voice_isolator_native", || {
-            Instance::new(Arc::new(synthetic_model()), 2).ok()
+            Instance::new(Arc::new(synthetic_model()), 2)
         })
     }
 
     fn plugin() -> Plugin {
         Plugin {
-            descriptor: (&raw const DESC).cast(),
+            descriptor: &DESC,
             instantiate: Some(synthetic_instance),
             controls: &[],
             env: &[],
@@ -510,15 +342,15 @@ mod tests {
         }
     }
 
-    fn synthetic_gpu_instance() -> *mut c_void {
+    fn synthetic_gpu_instance() -> Handle {
         plugin_guard::instantiate(c"voice_isolator_vulkan", || {
-            Instance::new(Arc::new(synthetic_gpu_model()?), 1).ok()
+            Instance::new(Arc::new(synthetic_gpu_model().ok_or("no GPU")?), 1)
         })
     }
 
     fn gpu_plugin() -> Plugin {
         Plugin {
-            descriptor: (&raw const VULKAN_DESC).cast(),
+            descriptor: &VULKAN_DESC,
             instantiate: Some(synthetic_gpu_instance),
             ..plugin()
         }
@@ -531,7 +363,7 @@ mod tests {
     /// # Safety
     /// `h` is a live handle from `instantiate`.
     unsafe fn run_blocks(
-        h: *mut c_void,
+        h: Handle,
         buf: &mut [f32],
         block: usize,
         lookahead: f32,
@@ -542,14 +374,14 @@ mod tests {
         // SAFETY: `h` is live, and every connected buffer outlives the runs;
         // input and output share one buffer, as hosts may.
         unsafe {
-            connect(h, LOOKAHEAD_PORT as c_ulong, &raw mut control);
-            connect(h, ATTENUATION_PORT as c_ulong, &raw mut attenuation);
-            connect(h, LATENCY_PORT as c_ulong, &raw mut latency);
-            connect(h, FAULT_PORT as c_ulong, &raw mut fault);
+            connect_port::<Instance>(h, LOOKAHEAD_PORT as c_ulong, &raw mut control);
+            connect_port::<Instance>(h, ATTENUATION_PORT as c_ulong, &raw mut attenuation);
+            connect_port::<Instance>(h, LATENCY_PORT as c_ulong, &raw mut latency);
+            connect_port::<Instance>(h, FAULT_PORT as c_ulong, &raw mut fault);
             for piece in buf.chunks_mut(block) {
-                connect(h, 0, piece.as_mut_ptr());
-                connect(h, 1, piece.as_mut_ptr());
-                run(h, piece.len() as c_ulong);
+                connect_port::<Instance>(h, 0, piece.as_mut_ptr());
+                connect_port::<Instance>(h, 1, piece.as_mut_ptr());
+                run::<Instance>(h, piece.len() as c_ulong);
             }
         }
         assert_eq!(fault, 0.0);
@@ -566,14 +398,14 @@ mod tests {
         let input = &noisy_speech()[..24_000];
         for (lookahead, &frames) in LOOKAHEADS.iter().enumerate() {
             let h = plugin_guard::instantiate(c"voice_isolator_native", || {
-                Instance::new(Arc::clone(&model), 2).ok()
+                Instance::new(Arc::clone(&model), 2)
             });
             let mut out = input.to_vec();
             // SAFETY: `h` is live until cleanup.
             let latency = unsafe {
-                activate(h);
+                activate::<Instance>(h);
                 let latency = run_blocks(h, &mut out, 333, lookahead as f32, 100.0);
-                cleanup(h);
+                cleanup::<Instance>(h);
                 latency
             };
             let mut s = Stream::new(&model, lookahead, 8, 2).unwrap();
@@ -601,14 +433,14 @@ mod tests {
         let input = &noisy_speech()[..24_000];
         let run_at = |attenuation: f32| {
             let h = plugin_guard::instantiate(c"voice_isolator_native", || {
-                Instance::new(Arc::clone(&model), 2).ok()
+                Instance::new(Arc::clone(&model), 2)
             });
             let mut out = input.to_vec();
             // SAFETY: `h` is live until cleanup.
             unsafe {
-                activate(h);
+                activate::<Instance>(h);
                 let latency = run_blocks(h, &mut out, 480, 1.0, attenuation) as usize;
-                cleanup(h);
+                cleanup::<Instance>(h);
                 (out, latency)
             }
         };
@@ -637,15 +469,15 @@ mod tests {
         let mut pause = 1.0f32;
         // SAFETY: `h` is live until cleanup.
         unsafe {
-            activate(h);
+            activate::<Instance>(h);
             run_blocks(h, &mut input[..9600], 480, 1.0, 100.0);
             let calls = crate::heap_calls::heap_calls(|| {
                 run_blocks(h, &mut input[9600..96_000], 4096, 1.0, 100.0);
-                connect(h, PAUSE_PORT as c_ulong, &raw mut pause);
+                connect_port::<Instance>(h, PAUSE_PORT as c_ulong, &raw mut pause);
                 run_blocks(h, &mut input[96_000..105_600], 1, 1.0, 100.0);
                 run_blocks(h, &mut input[105_600..], 7, 1.0, 100.0);
             });
-            cleanup(h);
+            cleanup::<Instance>(h);
             assert_eq!(calls, 0);
         }
     }

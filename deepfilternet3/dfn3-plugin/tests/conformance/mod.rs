@@ -8,9 +8,9 @@ use std::os::raw::c_ulong;
 use super::{DESCRIPTOR, ENGINE_DELAY, Net};
 #[path = "../../../../testdata/heap_calls.rs"]
 mod heap_calls;
-use dfn3_plugin::ladspa::{Descriptor, Handle};
 use dfn3_plugin::{Denoiser, HOP, SILENCE_SKIP_MAX};
 use heap_calls::heap_calls;
+use plugin_guard::ladspa::{Descriptor, Handle};
 use silero_vad::VoiceGate;
 
 const ATTEN: c_ulong = 2;
@@ -646,16 +646,9 @@ fn run_never_allocates() {
 /// The value a host that applies the hints starts a control at.
 fn hint_default(port: c_ulong) -> f32 {
     // SAFETY: `port_range_hints` has `port_count` entries.
-    let h = unsafe { *DESCRIPTOR.port_range_hints.add(port as usize) };
-    let (l, u) = (h.lower, h.upper);
-    match h.hint_descriptor & 0x3C0 {
-        0x40 => l,
-        0x80 => 0.75 * l + 0.25 * u,
-        0xC0 => 0.5 * l + 0.5 * u,
-        0x100 => 0.25 * l + 0.75 * u,
-        0x140 => u,
-        other => panic!("port {port}: default hint {other:#x}"),
-    }
+    let hint = unsafe { *DESCRIPTOR.port_range_hints.add(port as usize) };
+    hint.default_value()
+        .expect("a control's hint has a default")
 }
 
 #[test]

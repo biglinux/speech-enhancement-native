@@ -1,4 +1,5 @@
 use super::*;
+use plugin_guard::ladspa::{PORT_CONTROL, PortNames};
 use std::sync::atomic::AtomicU64;
 
 #[path = "../../testdata/heap_calls.rs"]
@@ -70,47 +71,15 @@ unsafe extern "C" fn inner_cleanup(h: *mut c_void) {
     drop(unsafe { Box::from_raw(h.cast::<Inner>()) });
 }
 
-struct Statics([*const c_char; INNER_PORTS]);
-// SAFETY: pointers to string literals.
-unsafe impl Sync for Statics {}
 static KINDS: [c_int; INNER_PORTS] = [
     PORT_INPUT | PORT_AUDIO,
     PORT_OUTPUT | PORT_AUDIO,
-    PORT_INPUT | 0x4,
-    PORT_OUTPUT | 0x4,
+    PORT_INPUT | PORT_CONTROL,
+    PORT_OUTPUT | PORT_CONTROL,
 ];
-static NAMES: Statics = Statics([
-    c"Input".as_ptr(),
-    c"Output".as_ptr(),
-    c"gain".as_ptr(),
-    c"latency".as_ptr(),
-]);
-static HINTS: [Hint; INNER_PORTS] = [
-    Hint {
-        descriptor: 0,
-        lower: 0.0,
-        upper: 0.0,
-    },
-    Hint {
-        descriptor: 0,
-        lower: 0.0,
-        upper: 0.0,
-    },
-    Hint {
-        descriptor: 0,
-        lower: 0.0,
-        upper: 0.0,
-    },
-    Hint {
-        descriptor: 0,
-        lower: 0.0,
-        upper: 0.0,
-    },
-];
-struct InnerDescriptor(Descriptor);
-// SAFETY: immutable statics.
-unsafe impl Sync for InnerDescriptor {}
-static INNER: InnerDescriptor = InnerDescriptor(Descriptor {
+static NAMES: PortNames<INNER_PORTS> = PortNames::new([c"Input", c"Output", c"gain", c"latency"]);
+static HINTS: [Hint; INNER_PORTS] = [Hint::NONE; INNER_PORTS];
+static INNER: Descriptor = Descriptor {
     unique_id: 1,
     label: c"stand_in".as_ptr(),
     properties: 0,
@@ -119,7 +88,7 @@ static INNER: InnerDescriptor = InnerDescriptor(Descriptor {
     copyright: c"".as_ptr(),
     port_count: INNER_PORTS as c_ulong,
     port_descriptors: KINDS.as_ptr(),
-    port_names: NAMES.0.as_ptr(),
+    port_names: NAMES.as_ptr(),
     port_range_hints: HINTS.as_ptr(),
     implementation_data: std::ptr::null_mut(),
     instantiate: Some(inner_instantiate),
@@ -130,7 +99,7 @@ static INNER: InnerDescriptor = InnerDescriptor(Descriptor {
     set_run_adding_gain: None,
     deactivate: None,
     cleanup: Some(inner_cleanup),
-});
+};
 
 fn wrapped() -> &'static Deferred {
     static WRAPPED: OnceLock<Deferred> = OnceLock::new();
@@ -143,7 +112,7 @@ fn wrapped() -> &'static Deferred {
         };
         // SAFETY: the stand-in's static descriptor, its `before_run` taking
         // no handle.
-        unsafe { wrap(&INNER.0, c"stand_in_deferred", 2, pacing) }
+        unsafe { wrap(&INNER, c"stand_in_deferred", 2, pacing) }
     })
 }
 
@@ -518,7 +487,7 @@ fn least_run_sets_slack() {
             before_run: None,
         };
         // SAFETY: the stand-in's static descriptor.
-        unsafe { wrap(&INNER.0, c"stand_in_long_deferred", 3, pacing) }
+        unsafe { wrap(&INNER, c"stand_in_long_deferred", 3, pacing) }
     });
     let block = 256;
     let slack = block + (4 + 3) * WORK_BLOCK;
@@ -632,7 +601,7 @@ fn short_realtime_limit_child() {
 /// instance of it is made.
 #[test]
 fn inputless_plugin_refused() {
-    static OUTPUT_ONLY: InnerDescriptor = InnerDescriptor(Descriptor {
+    static OUTPUT_ONLY: Descriptor = Descriptor {
         unique_id: 4,
         label: c"output_only".as_ptr(),
         properties: 0,
@@ -643,7 +612,7 @@ fn inputless_plugin_refused() {
         // SAFETY: the stand-in's ports past its audio input.
         port_descriptors: unsafe { KINDS.as_ptr().add(1) },
         // SAFETY: as above.
-        port_names: unsafe { NAMES.0.as_ptr().add(1) },
+        port_names: unsafe { NAMES.as_ptr().add(1) },
         // SAFETY: as above.
         port_range_hints: unsafe { HINTS.as_ptr().add(1) },
         implementation_data: std::ptr::null_mut(),
@@ -655,16 +624,11 @@ fn inputless_plugin_refused() {
         set_run_adding_gain: None,
         deactivate: None,
         cleanup: Some(inner_cleanup),
-    });
+    };
     static WRAPPED: OnceLock<Deferred> = OnceLock::new();
     // SAFETY: a static descriptor of the stand-in's own callbacks.
     let w = WRAPPED.get_or_init(|| unsafe {
-        wrap(
-            &OUTPUT_ONLY.0,
-            c"output_only_deferred",
-            4,
-            Pacing::PER_BLOCK,
-        )
+        wrap(&OUTPUT_ONLY, c"output_only_deferred", 4, Pacing::PER_BLOCK)
     });
     // SAFETY: the descriptor `wrap` made, as a host passes it.
     assert!(unsafe { instantiate(w.descriptor(), 48_000) }.is_null());

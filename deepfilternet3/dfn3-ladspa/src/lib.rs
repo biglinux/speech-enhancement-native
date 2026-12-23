@@ -10,13 +10,14 @@
 mod plugin_faults;
 mod weights;
 
-use dfn3_plugin::ladspa::{Descriptor, descriptor};
+use dfn3_plugin::ladspa::descriptor;
 use dfn3_plugin::layers::{DfConvp, conv_p_add, convt_up, df_conv0, erb_conv0};
 use dfn3_plugin::{AlignedBlob, CH, DF_COEFS, Denoiser, NB_DF, NB_ERB, Tensors};
 use ops::gru_cell_packed as gru;
 use ops::{dw_row_k3s1_accum, dw_row_k3s2_accum, grouped_linear, pointwise_conv2d};
 use ops::{relu_inplace, sigmoid, vadd};
-use std::os::raw::c_ulong;
+use plugin_guard::ladspa::Descriptor;
+use std::ffi::c_ulong;
 use std::sync::OnceLock;
 use weights::W;
 
@@ -51,15 +52,12 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     match index {
         0 => &raw const DESCRIPTOR,
         1 => {
-            // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s
-            // too, and `DESCRIPTOR` is static.
-            let inner = unsafe { &*(&raw const DESCRIPTOR).cast::<plugin_deferred::Descriptor>() };
             DEFERRED
                 .get_or_init(|| {
                     // SAFETY: this library's own LADSPA descriptor, static.
                     unsafe {
                         plugin_deferred::wrap(
-                            inner,
+                            &DESCRIPTOR,
                             c"deep_filter_net3_rs_mono_deferred",
                             0x00DF_3144,
                             plugin_deferred::Pacing::PER_BLOCK,
@@ -67,7 +65,6 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
                     }
                 })
                 .descriptor()
-                .cast()
         }
         _ => std::ptr::null(),
     }
@@ -587,7 +584,7 @@ mod tests {
 
     fn plugin() -> Plugin {
         Plugin {
-            descriptor: (&raw const DESCRIPTOR).cast(),
+            descriptor: &DESCRIPTOR,
             instantiate: None,
             controls: &[(STARTUP_MS, 0.0)],
             env: &[],

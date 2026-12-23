@@ -20,6 +20,9 @@
 //!
 //! # Input
 //! [`input_sample`] is all a model sees of a host sample.
+//!
+//! [`ladspa`] is the C interface of the LADSPA plugins and [`SharedModel`] the model
+//! file their instances share.
 
 #[cfg(panic = "abort")]
 compile_error!(
@@ -32,6 +35,10 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+
+pub mod ladspa;
+mod shared_model;
+pub use shared_model::SharedModel;
 
 /// The largest host sample a model takes, +18 dBFS: anything beyond is not audio,
 /// and a value large enough overflows a spectrum.
@@ -90,13 +97,23 @@ pub struct Guarded<P> {
 }
 
 /// LADSPA `instantiate`: the instance `new` builds behind its guard, or null when
-/// `new` returns `None` or panics. `label` names the plugin in its fault file.
-pub fn instantiate<P>(label: &'static CStr, new: impl FnOnce() -> Option<P>) -> *mut c_void {
+/// `new` panics or refuses, with its reason on stderr. `label` names the plugin
+/// there and in its fault file.
+pub fn instantiate<P>(
+    label: &'static CStr,
+    new: impl FnOnce() -> Result<P, String>,
+) -> *mut c_void {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute());
-    no_unwind(None, || {
-        let plugin = new()?;
+    no_unwind(std::ptr::null_mut(), || {
+        let plugin = match new() {
+            Ok(plugin) => plugin,
+            Err(reason) => {
+                refuse(label, &reason);
+                return std::ptr::null_mut();
+            }
+        };
         let guarded = Guarded {
             plugin,
             failed: false,
@@ -104,9 +121,19 @@ pub fn instantiate<P>(label: &'static CStr, new: impl FnOnce() -> Option<P>) -> 
             runtime_dir,
             fault_file: None,
         };
-        Some(Box::into_raw(Box::new(guarded)).cast::<c_void>())
+        Box::into_raw(Box::new(guarded)).cast::<c_void>()
     })
-    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Says on stderr, in one line, why `label` gives no instance. The reason may quote
+/// a path or a file from outside, whose control characters must neither reach a
+/// terminal nor start a line of their own.
+fn refuse(label: &CStr, reason: &str) {
+    let line: String = reason
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    let _ = writeln!(std::io::stderr(), "{}: {line}", label.to_string_lossy());
 }
 
 /// The instance behind `handle`; `None` for null.
@@ -263,7 +290,7 @@ mod tests {
             std::env::temp_dir().join(format!("plugin-guard-test-{}-{test}", std::process::id()));
         // Created here and private, so nothing else can have planted it.
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let handle = instantiate(c"probe_label", || Some(Probe::new()));
+        let handle = instantiate(c"probe_label", || Ok(Probe::new()));
         // SAFETY: a live handle from `instantiate` over a `Probe`.
         unsafe { instance::<Probe>(handle) }.unwrap().runtime_dir = Some(dir.clone());
         (dir, handle)
@@ -297,7 +324,7 @@ mod tests {
     fn panicking_new_returns_null() {
         let handle = instantiate::<Probe>(c"probe_label", || panic!("probe panics in new"));
         assert!(handle.is_null());
-        assert!(instantiate::<Probe>(c"probe_label", || None).is_null());
+        assert!(instantiate::<Probe>(c"probe_label", || Err("refused".into())).is_null());
     }
 
     #[test]
