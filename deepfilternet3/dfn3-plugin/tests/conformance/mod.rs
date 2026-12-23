@@ -20,6 +20,8 @@ const MAX_DB_DF: c_ulong = 5;
 const DEPTH: c_ulong = 6;
 const POST_FILTER: c_ulong = 7;
 const STARTUP_MS: c_ulong = 8;
+/// The first of the silence-floor ports, which end at the voice gate's.
+const ANCHORS: c_ulong = 9;
 const VOICE_GATE: c_ulong = 19;
 const LATENCY: c_ulong = 20;
 const VOICE_DETECTOR: c_ulong = 21;
@@ -28,9 +30,10 @@ const GATE_ON: (c_ulong, f32) = (VOICE_GATE, 40.0);
 const GATE_OFF: (c_ulong, f32) = (VOICE_GATE, 0.0);
 const NO_STARTUP_MUTE: (c_ulong, f32) = (STARTUP_MS, 0.0);
 
-/// The bare engine over `input` in hops, with default settings.
-fn engine(input: &[f32]) -> Vec<f32> {
+/// The bare engine over `input` in hops, with `set` applied to its default settings.
+fn engine(input: &[f32], set: impl Fn(&mut Denoiser<Net>)) -> Vec<f32> {
     let mut e = Denoiser::<Net>::new();
+    set(&mut e);
     let mut out = vec![0.0; input.len() / HOP * HOP];
     for (x, y) in input
         .as_chunks::<HOP>()
@@ -193,9 +196,51 @@ fn output_is_engine_one_hop_late() {
     let input = speech();
     let out = run_with(&[GATE_OFF, (DEPTH, 0.0)], &input);
     let mut bare = vec![0.0; HOP - 1];
-    bare.extend(engine(&input));
+    bare.extend(engine(&input, |_| ()));
     assert!(out[48000..].iter().any(|v| v.abs() > 0.01));
     assert!(out[48000..] == bare[48000..out.len()]);
+}
+
+/// The engine with the same setting is the oracle; the default output, that the
+/// setting changes something here.
+#[test]
+fn engine_controls_reach_their_setting() {
+    type Set = fn(&mut Denoiser<Net>);
+    let input = noisy_speech();
+    let default = engine(&input, |_| ());
+    let settings: [(c_ulong, f32, Set); 4] = [
+        (MIN_DB, 0.0, |e| e.min_db = 0.0),
+        (MAX_DB_ERB, 5.0, |e| e.max_db_erb = 5.0),
+        (MAX_DB_DF, 5.0, |e| e.max_db_df = 5.0),
+        (POST_FILTER, 0.5, |e| e.post_filter_beta = 0.5),
+    ];
+    for (port, value, set) in settings {
+        let bare = engine(&input, set);
+        assert!(bare != default, "port {port} changes nothing");
+        let controls = [NO_STARTUP_MUTE, GATE_OFF, (DEPTH, 0.0), (port, value)];
+        let out = run_with(&controls, &input);
+        assert!(
+            out[HOP - 1..] == bare[..out.len() - (HOP - 1)],
+            "port {port}"
+        );
+    }
+}
+
+/// A silence floor no speech reaches keeps the expander closed.
+#[test]
+fn silence_floor_ducks_speech_below_it() {
+    let input = speech();
+    let peak = |floor: f32| {
+        let mut controls = vec![NO_STARTUP_MUTE, GATE_OFF, (DEPTH, 40.0)];
+        controls.extend((ANCHORS..VOICE_GATE).map(|port| (port, floor)));
+        let out = run_with(&controls, &input);
+        out[96_000..].iter().fold(0.0f32, |a, v| a.max(v.abs()))
+    };
+    let (off, high) = (peak(-200.0), peak(0.0));
+    assert!(
+        high < 0.02 * off,
+        "peak {high} under the floor, {off} without"
+    );
 }
 
 #[test]

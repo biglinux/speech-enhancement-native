@@ -414,3 +414,36 @@ unsafe extern "C" fn instantiate<N: Network>(d: *const Descriptor, sr: c_ulong) 
         Ok(Instance::<N>::new())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Against a flat floor at -50 dB on the spectrum bars' scale, 8 dB above the
+    /// band levels: 3 dB of excess, or three bands in a row, open it, and bands
+    /// outside 200 to 4000 Hz count for a third.
+    #[test]
+    fn floor_opens_on_excess_or_run() {
+        let cases: [(&str, &[(usize, f32)], bool); 6] = [
+            ("nothing over", &[], false),
+            ("1 kHz by 2 dB", &[(9, -56.0)], false),
+            ("1 kHz by 4 dB", &[(9, -54.0)], true),
+            ("60 Hz by 4 dB", &[(0, -54.0)], false),
+            ("two bands by 1 dB", &[(9, -57.0), (10, -57.0)], false),
+            (
+                "three in a row",
+                &[(9, -57.0), (10, -57.0), (11, -57.0)],
+                true,
+            ),
+        ];
+        for (name, over, open) in cases {
+            let mut band_db = [-90.0; NB_ERB];
+            for &(band, level) in over {
+                band_db[band] = level;
+            }
+            assert_eq!(floor_open(&band_db, &[-50.0; NUM_ANCHORS]), open, "{name}");
+        }
+        let off = [ANCHOR_SENTINEL; NUM_ANCHORS];
+        assert!(floor_open(&[-90.0; NB_ERB], &off), "no curve");
+    }
+}
