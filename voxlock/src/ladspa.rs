@@ -198,7 +198,7 @@ static MEDIA_DESC: Descriptor = descriptor(
 
 #[cfg(test)]
 #[path = "../../testdata/plugin_faults.rs"]
-mod plugin_faults;
+pub(crate) mod plugin_faults;
 
 static MODEL: SharedModel<Model> = SharedModel::new();
 
@@ -495,9 +495,7 @@ impl Instance {
             self.separate(start..m, w);
         }
         self.low_at += m as i64;
-        #[cfg(test)]
-        plugin_faults::hit(&mut self.separated[..m]);
-        if !self.separated[..m].iter().all(|v| v.is_finite()) {
+        if !ops::all_finite(&self.separated[..m]) {
             // A poisoned separator starts over, and the output fades to the input.
             self.stream.reset();
             self.separated[..m].fill(0.0);

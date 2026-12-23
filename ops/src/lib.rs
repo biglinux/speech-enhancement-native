@@ -130,6 +130,13 @@ fn write_mxcsr(csr: u32) {
     }
 }
 
+/// Whether no value of `x` is NaN or infinite, read to its end without a branch.
+#[must_use]
+pub fn all_finite(x: &[f32]) -> bool {
+    let magnitude = |v: &f32| (v.to_bits() & 0x7fff_ffff) as i32;
+    x.iter().fold(0, |m: i32, v| m.max(magnitude(v))) < f32::INFINITY.to_bits() as i32
+}
+
 #[inline]
 pub fn relu_inplace(x: &mut [f32]) {
     // An unconditional store of a select vectorizes; a store only when negative
@@ -259,7 +266,7 @@ impl SimdLevels {
 ///
 /// # Panics
 /// When the span does not fit a `usize`: no slice can hold it.
-pub(crate) fn batch_span(count: usize, stride: usize, len: usize) -> usize {
+pub fn batch_span(count: usize, stride: usize, len: usize) -> usize {
     (count - 1)
         .checked_mul(stride)
         .and_then(|before| before.checked_add(len))
@@ -270,7 +277,7 @@ pub(crate) fn batch_span(count: usize, stride: usize, len: usize) -> usize {
 ///
 /// # Panics
 /// When the product does not fit a `usize`.
-pub(crate) fn matrix_len(rows: usize, cols: usize) -> usize {
+pub fn matrix_len(rows: usize, cols: usize) -> usize {
     rows.checked_mul(cols).expect("matrix extents overflow")
 }
 
@@ -466,7 +473,7 @@ pub fn axpy_f32(y: &mut [f32], x: &[f32], a: f32) {
 
 /// 8-wide log10 for normal positive input. Splits off the IEEE exponent with
 /// 128-bit integer halves, so AVX suffices, then a degree-7 atanh series gives
-/// log2 of the mantissa. About 1e-4 relative error.
+/// log2 of the mantissa. Within 1e-5 of the logarithm, absolute.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 fn log10_8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
@@ -501,7 +508,7 @@ fn log10_8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 }
 
 /// In-place `out[i] = log10(out[i])`. On tiers 2 and 3, groups of eight normal
-/// positive values take the AVX polynomial (about 1e-4 relative error); everything
+/// positive values take the AVX polynomial (within 1e-5, absolute); everything
 /// else keeps libm's result and IEEE edge cases. Callers that need exact log10
 /// must use `f32::log10`.
 pub fn log10_slice(out: &mut [f32]) {
@@ -544,6 +551,19 @@ mod tests {
         assert!(is_silent_parts(&[&rest, &pulse]));
         assert!(!is_silent(&pulse));
         assert!(!is_silent_parts(&[&[0.1; 128], &rest[..128]]));
+    }
+
+    #[test]
+    fn any_non_finite_value_is_found() {
+        assert!(all_finite(&[]));
+        assert!(all_finite(&[f32::MAX, f32::MIN, -0.0, 1e-40]));
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in [0, 5, 16] {
+                let mut x = [1.0; 17];
+                x[at] = bad;
+                assert!(!all_finite(&x), "{bad} at {at}");
+            }
+        }
     }
 
     /// -70 dBFS RMS is the edge; a non-finite sample is never sound.

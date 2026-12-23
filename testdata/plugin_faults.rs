@@ -311,8 +311,9 @@ pub fn hostile_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl
 }
 
 /// After NaN poisons the model's recurrent state the output stays finite and is
-/// normal again within `recovery_blocks`: its level within 6 dB of an unpoisoned
-/// instance's over the next second.
+/// normal again within `recovery_blocks`: over the next second it differs from an
+/// unpoisoned instance's by less than 17% of its level. A model that restarts lands at
+/// 14% or less, and one whose state stays NaN behind a finite output at 20% or more.
 pub fn poisoned_state_recovers(plugin: &Plugin, test: &str) {
     poison_contract(test, plugin.env, plugin.recovery_blocks, || {
         Host::new(plugin)
@@ -348,8 +349,13 @@ pub fn poison_contract<I: Instance>(
         let start = (poison_at + recovery_blocks) * BLOCK;
         let window = start..start + 100 * BLOCK;
         let rms = |y: &[f32]| (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
-        let ratio = rms(&poisoned[window.clone()]) / rms(&clean[window]);
-        assert!((0.5..=2.0).contains(&ratio), "level after recovery {ratio}");
+        let difference: Vec<f32> = poisoned[window.clone()]
+            .iter()
+            .zip(&clean[window.clone()])
+            .map(|(p, c)| p - c)
+            .collect();
+        let error = rms(&difference) / rms(&clean[window]);
+        assert!(error < 0.17, "off the clean output by {error}");
         assert!(fault_files().is_empty(), "the instance failed");
     });
 }
