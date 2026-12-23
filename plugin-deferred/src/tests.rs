@@ -126,7 +126,7 @@ fn wrapped() -> &'static Deferred {
 }
 
 /// The longest block a test plays.
-const MAX_TEST_BLOCK: usize = 2048;
+const MAX_TEST_BLOCK: usize = 2 * MAX_BLOCK;
 
 /// How a test hands the worker time between runs.
 #[derive(Clone, Copy)]
@@ -272,23 +272,25 @@ fn delayed_input_port_appended() {
 }
 
 /// A worker that keeps up: the output is the inner plugin's, the slack
-/// later, the delayed port the input as late, and `latency` says both.
+/// later, the delayed port the input as late, and `latency` says both, for
+/// blocks past [`MAX_BLOCK`] too.
 #[test]
 fn output_is_inner_one_slack_late() {
     let _turn = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let block = 256;
-    let slack = block + 2 * WORK_BLOCK;
-    let mut host = Host::new(2.0);
-    let input = ramp(48_000);
-    let (out, delayed) = host.play(&input, block, Pace::Drain);
-    for (k, &x) in input[..input.len() - slack].iter().enumerate() {
-        assert_eq!(out[k + slack], 2.0 * x, "frame {k}");
-        assert_eq!(delayed[k + slack], x, "frame {k}");
+    for block in [256, MAX_BLOCK, 2 * MAX_BLOCK] {
+        let slack = block + 2 * WORK_BLOCK;
+        let mut host = Host::new(2.0);
+        let input = ramp(48_000.max(8 * block));
+        let (out, delayed) = host.play(&input, block, Pace::Drain);
+        for (k, &x) in input[..input.len() - slack].iter().enumerate() {
+            assert_eq!(out[k + slack], 2.0 * x, "frame {k} of blocks of {block}");
+            assert_eq!(delayed[k + slack], x, "frame {k} of blocks of {block}");
+        }
+        assert!(out[..slack].iter().all(|&v| v == 0.0));
+        assert_eq!(host.latency, 7.0 + slack as f32);
     }
-    assert!(out[..slack].iter().all(|&v| v == 0.0));
-    assert_eq!(host.latency, 7.0 + slack as f32);
 }
 
 /// The delayed copy carries the input as the inner plugin hears it: what
@@ -486,7 +488,7 @@ fn behind_worker_batches_blocks() {
     assert!(rest.iter().all(|&v| v == 0.5), "a frame was lost or late");
 }
 
-/// Input overdue past [`MAX_DELAY`] is dropped down to half of it.
+/// Input overdue past [`MAX_DELAY`] beyond the slack is dropped down to half of it.
 #[test]
 fn overdue_input_goes_unprocessed() {
     let _turn = SERIAL
@@ -499,13 +501,15 @@ fn overdue_input_goes_unprocessed() {
     HELD.store(true, Ordering::Relaxed);
     host.play(&[0.5; WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
     wait_until(|| FRAMES_RUN.load(Ordering::Relaxed) > 0);
-    host.play(&[0.5; MAX_DELAY + WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
+    let slack = 3 * WORK_BLOCK;
+    let overdue = vec![0.5; slack + MAX_DELAY + WORK_BLOCK];
+    host.play(&overdue, WORK_BLOCK, Pace::AtOnce);
     HELD.store(false, Ordering::Relaxed);
     wait_until(|| shared.inbox.len() < WORK_BLOCK);
     // Joins the worker, so the last run has counted its frames.
     drop(host);
     let ran = FRAMES_RUN.load(Ordering::Relaxed);
-    assert_eq!(ran, WORK_BLOCK + MAX_DELAY / 2);
+    assert_eq!(ran, WORK_BLOCK + slack + MAX_DELAY / 2);
 }
 
 /// Output further behind than [`MAX_DELAY`] past the slack skips ahead at once,

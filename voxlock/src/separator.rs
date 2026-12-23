@@ -874,8 +874,8 @@ impl Drop for Handoff<'_> {
 
 impl Drop for Separator {
     fn drop(&mut self) {
-        // Ended while their threads live, so no grant reaches an id a thread
-        // takes after them.
+        // Ended while their threads live, so the broker asks nothing for an id that
+        // another thread takes after them.
         self.claims.clear();
         for w in self.workers.drain(..) {
             w.mailbox.stop.store(true, Ordering::Release);

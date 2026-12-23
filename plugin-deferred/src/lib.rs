@@ -328,6 +328,8 @@ struct Shared {
     control_out: Vec<AtomicU32>,
     /// The current host block.
     host_block: AtomicUsize,
+    /// `Instance::slack`, stored before the frames of the block that widened it.
+    slack: AtomicUsize,
 }
 
 struct Instance {
@@ -422,6 +424,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         out_generation: AtomicU32::new(u32::MAX),
         out_reset_at: AtomicUsize::new(0),
         host_block: AtomicUsize::new(0),
+        slack: AtomicUsize::new(0),
         audio_in_connected: w.audio_in.iter().map(|_| AtomicBool::new(true)).collect(),
         control_in: w
             .control_in
@@ -496,6 +499,9 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
         return;
     };
     let n = n as usize;
+    if n > 0 {
+        instance.widen(n);
+    }
     let mut start = 0;
     // A run of no frames says nothing of the host's block size.
     let mut queued = n > 0;
@@ -520,6 +526,22 @@ impl Instance {
         }
     }
 
+    /// The slack for a run of `n` frames. The outbox must hold a whole host block
+    /// of output before the worker can have seen its input, so a larger block
+    /// widens the slack at once.
+    fn widen(&mut self, n: usize) {
+        let slack = n + self.w.least + self.w.compute;
+        if !self.started {
+            self.slack = slack;
+            self.lead_in = slack;
+            self.started = true;
+        } else if slack > self.slack {
+            self.lead_in += slack - self.slack;
+            self.slack = slack;
+        }
+        self.shared.slack.store(self.slack, Ordering::Relaxed);
+    }
+
     /// Frames `start..start + n` of the host's buffers; whether the inbox
     /// took them.
     ///
@@ -529,17 +551,6 @@ impl Instance {
     unsafe fn block(&mut self, start: usize, n: usize) -> bool {
         let w = self.w;
         let s = &*self.shared;
-        // The outbox must hold a whole host block of output before the worker
-        // can have seen its input, so a larger block widens the slack at once.
-        let slack = n + w.least + w.compute;
-        if !self.started {
-            self.slack = slack;
-            self.lead_in = slack;
-            self.started = true;
-        } else if slack > self.slack {
-            self.lead_in += slack - self.slack;
-            self.slack = slack;
-        }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];
             let value = if p.is_null() {
@@ -726,14 +737,17 @@ fn work(s: &Shared, mut worker: Worker) {
         // Hopelessly behind: the oldest goes unprocessed, so the delay
         // stays bounded.
         let mut waiting = s.inbox.len() / channels_in;
-        if waiting > MAX_DELAY {
+        // Read after the frames, which the queue publishes with it.
+        let slack = s.slack.load(Ordering::Relaxed);
+        if waiting > slack + MAX_DELAY {
             // An `activate` since the loop's top: the new stream's frames may
             // be among the oldest here, and its reset decides what goes.
             if s.generation.load(Ordering::Acquire) != generation {
                 continue;
             }
-            s.inbox.skip((waiting - MAX_DELAY / 2) * channels_in);
-            waiting = MAX_DELAY / 2;
+            let kept = slack + MAX_DELAY / 2;
+            s.inbox.skip((waiting - kept) * channels_in);
+            waiting = kept;
         }
         if waiting < w.least {
             // A wake-up token left by an earlier `unpark` returns at once
