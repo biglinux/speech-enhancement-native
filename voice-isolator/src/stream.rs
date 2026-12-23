@@ -195,7 +195,8 @@ impl Stream {
     }
 
     /// Whether the GPU failed since the stream began: its frames pass dry until
-    /// [`Stream::reset`].
+    /// [`Stream::reset`], and after it too where the driver lost the GPU, until
+    /// every stream and the model on it are gone.
     #[must_use]
     pub fn failed(&self) -> bool {
         self.failed
@@ -271,8 +272,9 @@ impl Stream {
     }
 
     /// Ends the stream: computes the frames over its last samples, zeros past
-    /// them, and appends every remaining output sample to `out`.
-    pub fn flush(mut self, model: &Model, out: &mut Vec<f32>) {
+    /// them, and appends every remaining output sample to `out`. Only
+    /// [`Stream::reset`] and [`Stream::failed`] may follow.
+    pub fn flush(&mut self, model: &Model, out: &mut Vec<f32>) {
         let total = self.audio_base + self.audio.len();
         self.advance(model, total / HOP + 1);
         let last = self.computed - 1;

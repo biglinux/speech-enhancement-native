@@ -73,8 +73,9 @@ pub fn rotate_rows(w: &mut [f32], cols: usize) {
 /// `x` rotated as [`rotate`] does, through `turned`, then quantized into
 /// `out[..x.len()]` as asymmetric uint8, `q = clamp(round(t / scale) + zero, 0,
 /// peak)` over the rotated values `t` before their `1/√n`, rounding half to even;
-/// returns `(scale / √n, zero)`, the scale of the rotated `x`. A range that is
-/// not finite gives a NaN scale, so the product it scales is NaN too.
+/// returns `(scale / √n, zero)`, the scale of the rotated `x`. The scale is
+/// [`crate::quantize_u8`]'s, constant and narrow ranges included, but a range that is
+/// not finite gives a NaN one, so the product it scales is NaN too.
 ///
 /// # Panics
 /// If `x.len()` is not a length [`rotate`] takes, or `turned` or `out` is

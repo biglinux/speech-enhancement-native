@@ -363,6 +363,15 @@ mod tests {
         }
     }
 
+    #[test]
+    #[should_panic(expected = "(1..=MAX_FRAMES).contains(&capacity)")]
+    fn more_frames_than_a_call_takes_refused() {
+        if skipped() {
+            panic!("(1..=MAX_FRAMES).contains(&capacity)");
+        }
+        let _ = Stream::new(&synthetic_model(), 1, MAX_FRAMES + 1, 1);
+    }
+
     // A reset stream gives what a new one does.
     #[test]
     fn reset_starts_over() {

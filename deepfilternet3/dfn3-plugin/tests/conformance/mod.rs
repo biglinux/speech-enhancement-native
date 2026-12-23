@@ -244,6 +244,18 @@ fn silence_floor_ducks_speech_below_it() {
 }
 
 #[test]
+fn attenuation_limit_caps_the_ducking() {
+    let input = speech();
+    let ducked = |depth: f32| {
+        let mut controls = vec![NO_STARTUP_MUTE, GATE_OFF, (ATTEN, 6.0), (DEPTH, depth)];
+        controls.extend((ANCHORS..VOICE_GATE).map(|port| (port, 0.0)));
+        run_with(&controls, &input)
+    };
+    assert!(ducked(40.0) == ducked(6.0));
+    assert!(ducked(6.0) != ducked(0.0), "nothing was ducked");
+}
+
+#[test]
 fn block_size_leaves_output_unchanged() {
     let input = noisy_speech();
     for gate in [GATE_OFF, GATE_ON] {

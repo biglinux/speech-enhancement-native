@@ -165,7 +165,7 @@ impl AttentionPast {
     /// written.
     ///
     /// # Panics
-    /// If `self` or `s` was made for fewer frames.
+    /// If `frames` is 0, or `self` or `s` was made for fewer.
     ///
     /// # Safety
     /// The CPU must support AVX2 and FMA.

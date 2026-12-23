@@ -175,7 +175,8 @@ the same recording, without the gate, its residual is a constant floor near
 
 ## PipeWire example
 
-A virtual microphone with DeepFilterNet3 on a worker thread (README), in
+A virtual microphone with DeepFilterNet3 on a
+[worker thread](deferred-plugins.md), in
 `~/.config/pipewire/pipewire.conf.d/99-deepfilternet.conf`:
 
 ```ini

@@ -1,9 +1,10 @@
 //! LADSPA 1.1 plugins: 48 kHz mono in, the enrolled speaker out. The ABI uses int
-//! for bitfields and unsigned long for indices. run() allocates nothing, takes no
-//! lock, touches no file and prints nothing. It does wait for the separator's
-//! worker thread, which shares each batch of frames with it: spinning for 50 µs,
-//! then asleep a millisecond at most at a time, until the worker has finished the
-//! tasks it took (`separator.rs`).
+//! for bitfields and unsigned long for indices. On a host's audio thread run()
+//! allocates nothing, takes no lock, touches no file and prints nothing; on the
+//! deferred labels' worker it may ask for real-time priority. It does wait
+//! for the separator's worker thread, which shares each batch of frames with it:
+//! spinning for 50 µs, then asleep a millisecond at most at a time, until the worker
+//! has finished the tasks it took (`separator.rs`).
 //!
 //! The model is `VOXLOCK_NATIVE_MODEL`, else `/usr/share/voxlock-native/model.safetensors`.
 //! The voice is `VOXLOCK_NATIVE_VOICE`, else `$XDG_DATA_HOME/voxlock-native/voice.f32`:

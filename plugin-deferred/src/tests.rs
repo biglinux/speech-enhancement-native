@@ -510,6 +510,29 @@ fn overdue_input_goes_unprocessed() {
     assert_eq!(ran, WORK_BLOCK + MAX_DELAY / 2);
 }
 
+/// A host block past [`MAX_DELAY`] is no delay of the worker's: it runs whole.
+#[test]
+fn block_past_the_limit_runs_whole() {
+    const BLOCK: usize = 12_000;
+    const { assert!(BLOCK > MAX_DELAY) };
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(1.0);
+    // SAFETY: a live instance.
+    let shared = unsafe { &*host.h.cast::<Instance>() }.shared.clone();
+    FRAMES_RUN.store(0, Ordering::Relaxed);
+    HELD.store(true, Ordering::Relaxed);
+    host.play(&[0.5; WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
+    wait_until(|| FRAMES_RUN.load(Ordering::Relaxed) > 0);
+    host.play(&[0.5; BLOCK], BLOCK, Pace::AtOnce);
+    HELD.store(false, Ordering::Relaxed);
+    wait_until(|| shared.inbox.len() < WORK_BLOCK);
+    // Joins the worker, so the last run has counted its frames.
+    drop(host);
+    assert_eq!(FRAMES_RUN.load(Ordering::Relaxed), WORK_BLOCK + BLOCK);
+}
+
 /// Output further behind than [`MAX_DELAY`] past the slack skips ahead at once,
 /// through sound.
 #[test]

@@ -370,8 +370,8 @@ read at the first run.
 | 12 `Original kept with the voice (dB, -40 none)` | control in | -40 (default): none; up to -9, the level at which the input joins the output while the enrolled voice is present ([above](#keeping-some-of-the-original)), read at every run |
 
 `voxlock_native_deferred` and `voxlock_native_raw_deferred` run the capture
-plugins on a worker thread (README) and end with one audio output per audio
-input, `Input (delayed)` and `Raw (delayed)`: that input delayed by the
+plugins on a [worker thread](deferred-plugins.md) and end with one audio output
+per audio input, `Input (delayed)` and `Raw (delayed)`: that input delayed by the
 worker's queue as `Output` is, without VoxLock's own latency. Their `latency`
 adds the worker's starting delay, one host block and 50 ms: the worker runs
 the separator on 40 ms at a time, where it costs a fifth less per second than

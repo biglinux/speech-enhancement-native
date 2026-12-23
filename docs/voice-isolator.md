@@ -260,7 +260,9 @@ ways.
 
 There is no fallback to the CPU. Without such a GPU `load_vulkan` returns an
 error; if the GPU fails later, or does not answer within 2 s, the input passes
-as it is until `Stream::reset`, and `Stream::failed` tells.
+as it is until `Stream::reset`, and `Stream::failed` tells. Where the driver lost
+the GPU it keeps passing until every stream and the model on that GPU are gone.
+`voice-isolator-enhance` stops there with status 1.
 
 `glslc` (the `shaderc` package) compiles the shaders of
 `voice-isolator/shaders` as the crate builds. `voice-isolator-enhance --vulkan`
@@ -270,11 +272,11 @@ the GPU or says why there is none, without a model.
 ## Plugin
 
 `libvoice_isolator.so` holds the LADSPA plugin `voice_isolator_native` for 48
-kHz mono and `voice_isolator_native_deferred`, which runs it on a worker thread
-(README) at least 40 ms at a time and up to 80 ms when behind. Use the deferred
-label for live audio: a call of one frame keeps four P-cores busy for about
-7 ms of its 10, which a host's audio thread does not have. The output is silent
-for the latency, then the stream's output that late.
+kHz mono and `voice_isolator_native_deferred`, which runs it on a
+[worker thread](deferred-plugins.md) at least 40 ms at a time and up to 80 ms
+when behind. Use the deferred label for live audio: a call of one frame keeps
+four P-cores busy for about 7 ms of its 10, which a host's audio thread does not
+have. The output is silent for the latency, then the stream's output that late.
 
 `voice_isolator_native_deferred_20ms` is the same plugin at least 20 ms at a
 time, for 40 ms less delay. On the i5-13400 with four threads, 20 ms

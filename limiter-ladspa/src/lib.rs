@@ -402,6 +402,18 @@ mod tests {
     }
 
     #[test]
+    fn controls_stop_at_their_range() {
+        for (past, limit) in [
+            ([100.0, 0.05], [CEILING_DB.1, 0.05]),
+            ([-100.0, 0.05], [CEILING_DB.0, 0.05]),
+            ([-12.0, 100.0], [-12.0, RELEASE_S.1]),
+            ([-12.0, -1.0], [-12.0, RELEASE_S.0]),
+        ] {
+            assert_eq!(two_blocks(past), two_blocks(limit), "{past:?}");
+        }
+    }
+
+    #[test]
     fn output_never_exceeds_the_ceiling() {
         let mut lim = Limiter::new(48_000.0, -1.0, 0.2);
         let ceil = db_to_lin(-1.0);

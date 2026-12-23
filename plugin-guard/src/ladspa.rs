@@ -62,7 +62,7 @@ impl Hint {
         }
     }
 
-    /// Off at 0 and on above it, with `default`, a `HINT_DEFAULT_*` or 0 for none.
+    /// Off below 0.5 and on from there, with `default`, a `HINT_DEFAULT_*` or 0 for none.
     #[must_use]
     pub const fn toggled(default: c_int) -> Self {
         Self {
@@ -262,24 +262,31 @@ pub unsafe extern "C" fn cleanup<P: Plugin>(h: Handle) {
 mod tests {
     use super::*;
 
-    struct Copies([*mut f32; 2]);
+    /// Panics on a first sample of [`PANIC`] or more.
+    struct Copies([*mut f32; 3]);
+
+    const FAULT: usize = 2;
+    const PANIC: f32 = 2.0;
 
     impl Plugin for Copies {
-        const FAILED: &'static [(usize, f32)] = &[];
+        const FAILED: &'static [(usize, f32)] = &[(FAULT, 1.0)];
         fn ports(&mut self) -> &mut [*mut f32] {
             &mut self.0
         }
         fn reset(&mut self) {}
         unsafe fn run(&mut self, n: usize) {
-            // SAFETY: the caller's contract.
-            unsafe { pass_through(self.0[INPUT], self.0[OUTPUT], n) };
+            // SAFETY: the caller's contract; the tests connect 4 samples.
+            unsafe {
+                assert!(*self.0[INPUT] < PANIC, "copies panics in run");
+                pass_through(self.0[INPUT], self.0[OUTPUT], n);
+            }
         }
     }
 
     #[test]
     fn lost_input_plays_silence() {
         let (mut input, mut output) = ([0.5f32; 4], [0.0f32; 4]);
-        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 2])));
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 3])));
         let mut play = |input: *mut f32| {
             // SAFETY: a live handle, and each buffer null or of 4 samples.
             unsafe {
@@ -293,6 +300,24 @@ mod tests {
         assert_eq!(play(std::ptr::null_mut()), [0.0; 4]);
         // SAFETY: the handle is used no more.
         unsafe { cleanup::<Copies>(h) };
+    }
+
+    #[test]
+    fn panic_sets_the_fault_port() {
+        let (mut input, mut output) = ([PANIC; 4], [0.0f32; 4]);
+        let mut fault = 0.0f32;
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 3])));
+        // SAFETY: a live handle until its cleanup, and the buffers hold 4 samples.
+        unsafe {
+            // No fault file: BigSound watches the folder of the session's.
+            crate::instance::<Copies>(h).unwrap().runtime_dir = None;
+            connect_port::<Copies>(h, INPUT as c_ulong, input.as_mut_ptr());
+            connect_port::<Copies>(h, OUTPUT as c_ulong, output.as_mut_ptr());
+            connect_port::<Copies>(h, FAULT as c_ulong, &raw mut fault);
+            run::<Copies>(h, 4);
+            cleanup::<Copies>(h);
+        }
+        assert_eq!((fault, output), (1.0, input));
     }
 
     /// The values are `ladspa.h`'s, by the numbers of its `LADSPA_HINT_DEFAULT_*`.

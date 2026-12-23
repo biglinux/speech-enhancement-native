@@ -49,6 +49,7 @@ fn isolate(options: Options) -> Result<(), String> {
         .transpose()?;
     let call = voxlock::read_f32le(std::io::stdin().lock(), usize::MAX)
         .map_err(|e| format!("stdin: {e}"))?;
+    voxlock::check_samples("the call", &call)?;
     let sample = match &voice {
         Some(voice) => voice,
         None if call.len() < voxlock::VOICE_LEN => {

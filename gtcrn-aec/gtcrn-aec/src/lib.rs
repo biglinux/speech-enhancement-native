@@ -216,9 +216,9 @@ impl Streamer {
             0
         };
         // The overlap-add still takes the resting hop's window, so the hops
-        // around it are scaled as before. A fault in the adaptive filter or
-        // the level runs the network, so the output check below sees it.
-        let sound = self.pow.is_finite() && yh.iter().all(|v| v.is_finite());
+        // around it are scaled as before. A fault in the adaptive filter runs
+        // the network, so the output check below sees it.
+        let sound = yh.iter().all(|v| v.is_finite());
         let ft = if self.resting() && sound {
             [0.0; 512]
         } else {
@@ -246,9 +246,13 @@ impl Streamer {
         self.acc[H..].fill(0.0);
         self.wenv.copy_within(H.., 0);
         self.wenv[H..].fill(0.0);
-        // Every stage feeds the overlap-add, so checking its output and
-        // carried tail catches a non-finite value anywhere in this hop.
-        if out.iter().chain(&self.acc).any(|v| !v.is_finite()) {
+        // Every stage feeds the overlap-add, so its output and carried tail show
+        // a non-finite value, but for the level, which the gain's clamp hides, and
+        // what the adaptive filter hides behind its gates and its delay's choice.
+        if out.iter().chain(&self.acc).any(|v| !v.is_finite())
+            || !self.pow.is_finite()
+            || !self.daf.hidden_state_is_finite()
+        {
             self.reset();
             return [0.0; H];
         }
@@ -662,6 +666,16 @@ mod tests {
         let erle = erle_db(&mic, &out);
         eprintln!("run_aec_cancels_echo ERLE = {erle:.1} dB");
         assert!(erle > 10.0, "echo not cancelled, ERLE {erle:.1} dB");
+    }
+
+    #[test]
+    fn infinite_level_resets_the_streamer() {
+        let m = test_model::model();
+        let mut s = Streamer::new(&m).unwrap();
+        s.process_hop(&m, &[0.1; Streamer::HOP], &[0.0; Streamer::HOP]);
+        s.pow = f32::INFINITY;
+        s.process_hop(&m, &[0.1; Streamer::HOP], &[0.0; Streamer::HOP]);
+        assert!(s.pow.is_finite());
     }
 
     #[test]

@@ -357,6 +357,8 @@ impl Suppressor {
             .iter()
             .chain(&self.var)
             .chain(&self.mean)
+            .chain(&self.loudest)
+            .chain(&self.log_coupling)
             .all(|v| v.is_finite())
         {
             self.reset();
@@ -610,6 +612,19 @@ mod tests {
             (onset - next).abs() < 2.0,
             "onset {onset:.1} dB, next frame {next:.1} dB"
         );
+    }
+
+    #[test]
+    fn broken_band_state_resets_the_suppressor() {
+        for (loudest, coupling) in [(f32::INFINITY, START), (0.0, f32::NAN)] {
+            let mut s = Suppressor::new();
+            let _ = run(&mut s, echo, 600, LAG);
+            s.loudest[5] = loudest;
+            s.log_coupling[5] = coupling;
+            let _ = run(&mut s, echo, 1, LAG);
+            assert!(s.loudest[5].is_finite(), "loudest {loudest}");
+            assert!(s.log_coupling[5].is_finite(), "coupling {coupling}");
+        }
     }
 
     /// After a reset the suppressor is the one just built: it answers the same

@@ -1,5 +1,6 @@
-//! A kernel refuses a buffer one value short of what its dimensions need: past that
-//! check the SIMD paths read and write without bounds.
+//! A kernel refuses a buffer one value short of what its dimensions need, and a
+//! dimension its SIMD paths do not take: past those checks they read and write
+//! without bounds.
 #![expect(
     clippy::disallowed_methods,
     reason = "the test asks whether each call panics"
@@ -21,6 +22,47 @@ fn refuses_short(kernel: &str, exact: &[usize], call: impl Fn(&[usize])) {
 
 fn f(len: usize) -> Vec<f32> {
     vec![0.5; len]
+}
+
+/// `call` panics with `message`, its own check's: past that check a kernel can
+/// write out of bounds and still panic on a later slice.
+fn refuses_with(message: &str, call: impl FnOnce()) {
+    let panic = catch_unwind(AssertUnwindSafe(call)).expect_err(message);
+    let text = panic
+        .downcast_ref::<&str>()
+        .map(ToString::to_string)
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .expect("the panic carries a message");
+    assert!(text.contains(message), "{text}, not {message}");
+}
+
+#[test]
+fn integer_products_refuse_other_dimensions() {
+    // The buffers hold the next dimensions the kernels take, so only the check
+    // of the dimensions refuses.
+    let (w, sums, s) = (vec![1i8; 1024], vec![0i32; 32], f(32));
+    for (rows, cols) in [(12, 8), (0, 8), (8, 7), (8, 0)] {
+        refuses_with("is_multiple_of(8)", || {
+            ops::matvec_w8a16(&mut f(32), &w, &s, &[1; 32], 0.5, rows, cols);
+        });
+        refuses_with("is_multiple_of(8)", || {
+            let (y, q) = (&mut f(64), &[1; 64]);
+            ops::matmul_w8a16(y, 32, &w, &s, q, 32, &[0.5; 2], rows, cols);
+        });
+    }
+    for (rows, cols) in [(12, 8), (0, 8), (8, 6), (8, 0)] {
+        refuses_with("is_multiple_of(8)", || {
+            let (y, q, x) = (&mut f(64), &[1; 64], &[0.5; 2]);
+            ops::matmul_w8a8(y, 32, &w, &sums, &s, q, 32, x, x, rows, cols, 127);
+        });
+    }
+}
+
+#[test]
+fn rotation_refuses_other_lengths() {
+    for len in [0, 4, 12, 63, 8192] {
+        refuses_with("rotate:", || ops::rotation::rotate(&mut f(len)));
+    }
 }
 
 #[test]
@@ -50,13 +92,12 @@ fn integer_products_refuse_short_buffers() {
 #[test]
 fn quantizers_refuse_short_buffers() {
     let x = f(64);
-    refuses_short("quantize_i16", &[64], |l| {
-        ops::quantize_i16(&x, &mut vec![0; l[0]]);
+    refuses_with("quantize_i16: output too short", || {
+        ops::quantize_i16(&x, &mut [0; 63]);
     });
-    refuses_short("quantize_u8", &[64], |l| {
-        ops::quantize_u8(&x, &mut vec![0; l[0]], 255);
+    refuses_with("quantize_u8: output too short", || {
+        ops::quantize_u8(&x, &mut [0; 63], 255);
     });
-    refuses_short("rotate", &[64], |l| ops::rotation::rotate(&mut f(l[0])));
     refuses_short("quantize_rotated", &[64, 64], |l| {
         ops::rotation::quantize_rotated(&x, &mut f(l[0]), &mut vec![0; l[1]], 255);
     });

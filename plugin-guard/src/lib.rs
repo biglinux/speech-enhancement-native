@@ -354,7 +354,7 @@ mod tests {
                 activate(handle);
             }
             run(handle, 3);
-            assert!(guarded(handle).failed, "{entry}: instance not failed");
+            assert!(guarded(handle).healthy().is_none(), "{entry}: not failed");
             assert_eq!(
                 fs::read(&file).unwrap(),
                 b"probe_label",
