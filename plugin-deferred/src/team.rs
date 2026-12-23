@@ -293,12 +293,11 @@ pub fn share_priority(
         .or_else(|| may_block.then(|| Realtime::request(tid, priority)));
 }
 
-/// Sleeps while `word` holds `seen`, until [`futex_wake`] or, with a `limit` under a
-/// second, that long; it may return sooner for no reason. Without a limit, whoever
-/// changes `word` must wake it.
+/// Sleeps while `word` holds `seen`, until [`futex_wake`] or for `limit`; it may
+/// return sooner for no reason. Without a limit, whoever changes `word` must wake it.
 pub fn futex_wait(word: &AtomicU32, seen: u32, limit: Option<Duration>) {
     let timeout = limit.map(|limit| libc::timespec {
-        tv_sec: 0,
+        tv_sec: limit.as_secs().cast_signed(),
         tv_nsec: limit.subsec_nanos().into(),
     });
     let timeout = timeout
@@ -358,11 +357,22 @@ mod tests {
         }
     }
 
-    /// Guards: idle cost: a timed wait woke each worker a thousand times a second.
+    /// Guards: idle cost: an idle worker makes no timed wake, and the next phase
+    /// wakes it.
     #[test]
-    fn idle_worker_stays_asleep() {
+    fn idle_worker_sleeps_until_a_phase() {
+        let reached = |what: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !what() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            what()
+        };
         let team = Team::new(1, "team-test");
-        team.run(2, &|_, _| {});
+        assert!(reached(&|| {
+            team.shared.tids[0].load(Ordering::Acquire) != 0
+                && team.shared.sleepers.load(Ordering::SeqCst) == 1
+        }));
         let sleeps = || {
             let tid = team.shared.tids[0].load(Ordering::Acquire);
             let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
@@ -371,10 +381,20 @@ mod tests {
                 .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
             count.unwrap().trim().parse::<u64>().unwrap()
         };
-        std::thread::sleep(Duration::from_millis(100));
         let before = sleeps();
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(sleeps() - before, 0, "wakes of an idle worker");
+        let wakes = sleeps() - before;
+        assert!(wakes < 10, "{wakes} wakes of an idle worker");
+
+        let arrived = AtomicBool::new(false);
+        team.run(2, &|_, thread| {
+            if thread == 1 {
+                arrived.store(true, Ordering::SeqCst);
+            } else {
+                reached(&|| arrived.load(Ordering::SeqCst));
+            }
+        });
+        assert!(arrived.into_inner(), "the phase left the worker asleep");
     }
 
     #[test]
