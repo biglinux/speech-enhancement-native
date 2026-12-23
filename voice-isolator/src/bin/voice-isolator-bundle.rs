@@ -3,22 +3,24 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: voice-isolator-bundle CHECKPOINT OUT
+const USAGE: &str = "\
+usage: voice-isolator-bundle CHECKPOINT OUT
 
   CHECKPOINT  denoiser_realtime.safetensors of inworld/voice-isolator
   OUT         the bundle to write, a model file for --model and the plugin";
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [checkpoint, out] = args.as_slice() else {
-        eprintln!("{USAGE}");
-        return ExitCode::FAILURE;
-    };
-    match voice_isolator::write_bundle(Path::new(checkpoint), Path::new(out)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("voice-isolator-bundle: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    ops::args::run(
+        "voice-isolator-bundle",
+        USAGE,
+        |args| {
+            let args: Vec<_> = args.collect();
+            match args.as_slice() {
+                [help] if help == "-h" || help == "--help" => Ok(None),
+                [checkpoint, out] => Ok(Some((checkpoint.clone(), out.clone()))),
+                _ => Err("takes CHECKPOINT and OUT".into()),
+            }
+        },
+        |(checkpoint, out)| voice_isolator::write_bundle(Path::new(&checkpoint), Path::new(&out)),
+    )
 }

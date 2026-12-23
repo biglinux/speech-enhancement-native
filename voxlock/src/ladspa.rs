@@ -669,7 +669,7 @@ impl Drop for Instance {
 }
 
 /// The model file, given the value of `VOXLOCK_NATIVE_MODEL`.
-fn model_path(model: Option<OsString>) -> PathBuf {
+pub(crate) fn model_path(model: Option<OsString>) -> PathBuf {
     model.map_or_else(
         || "/usr/share/voxlock-native/model.safetensors".into(),
         PathBuf::from,

@@ -3,22 +3,24 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: voxlock-bundle CHECKPOINT OUT
+const USAGE: &str = "\
+usage: voxlock-bundle CHECKPOINT OUT
 
   CHECKPOINT  model.safetensors of arbazsiddiqui/voxlock
   OUT         the bundle to write, a model file for --model and the plugin";
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [checkpoint, out] = args.as_slice() else {
-        eprintln!("{USAGE}");
-        return ExitCode::FAILURE;
-    };
-    match voxlock::write_bundle(Path::new(checkpoint), Path::new(out)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("voxlock-bundle: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    ops::args::run(
+        "voxlock-bundle",
+        USAGE,
+        |args| {
+            let args: Vec<_> = args.collect();
+            match args.as_slice() {
+                [help] if help == "-h" || help == "--help" => Ok(None),
+                [checkpoint, out] => Ok(Some((checkpoint.clone(), out.clone()))),
+                _ => Err("takes CHECKPOINT and OUT".into()),
+            }
+        },
+        |(checkpoint, out)| voxlock::write_bundle(Path::new(&checkpoint), Path::new(&out)),
+    )
 }

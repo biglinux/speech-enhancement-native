@@ -144,7 +144,11 @@ pub(crate) fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
     written
 }
 
-pub(crate) fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
+/// A voice file's samples, at most 30 s.
+///
+/// # Errors
+/// If the file cannot be read, holds more, or ends inside a sample.
+pub fn read_voice(path: &Path) -> Result<Vec<f32>, String> {
     std::fs::File::open(path)
         .map_err(|e| e.to_string())
         .and_then(|file| crate::read_f32le(file, VOICE_LIMIT))

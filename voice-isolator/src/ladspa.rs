@@ -9,13 +9,13 @@
 use crate::{LOOKAHEADS, Model, Stream};
 use ops::DenormalGuard;
 use plugin_guard::ladspa::{
-    self, Descriptor, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MIDDLE, HINT_INTEGER, Handle, Hint,
-    PORT_AUDIO, PORT_CONTROL, PORT_INPUT, PORT_OUTPUT, PortNames, control, report,
+    self, Descriptor, HINT_DEFAULT_0, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MIDDLE, HINT_INTEGER,
+    Handle, Hint, PORT_AUDIO, PORT_CONTROL, PORT_INPUT, PORT_OUTPUT, PortNames, control, report,
 };
 use plugin_guard::{SharedModel, input_sample};
 use std::collections::VecDeque;
-use std::ffi::{CStr, OsStr, OsString, c_int, c_ulong};
-use std::path::{Path, PathBuf};
+use std::ffi::{CStr, OsStr, c_int, c_ulong};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 // Port indices are public contract: hosts address controls by index, so new
@@ -62,7 +62,7 @@ static HINTS: [Hint; PORT_COUNT] = [
     Hint::toggled(0),
     // 20 ms, the look-ahead the model card recommends.
     Hint::bounded(HINT_INTEGER | HINT_DEFAULT_MIDDLE, 0.0, 2.0),
-    Hint::toggled(0),
+    Hint::toggled(HINT_DEFAULT_0),
 ];
 
 type Instantiate = unsafe extern "C" fn(*const Descriptor, c_ulong) -> Handle;
@@ -179,7 +179,7 @@ impl ladspa::Plugin for Instance {
         self.stream
             .set_attenuation_db(self.control(ATTENUATION_PORT).unwrap_or(100.0));
         self.stream
-            .set_pauses(self.control(PAUSE_PORT).is_some_and(|v| v > 0.0));
+            .set_pauses(self.control(PAUSE_PORT).is_some_and(|v| v >= 0.5));
         let latency = self.stream.latency();
         for start in (0..n).step_by(SLICE) {
             let len = SLICE.min(n - start);
@@ -214,14 +214,6 @@ impl ladspa::Plugin for Instance {
     }
 }
 
-/// The model file, given the value of `VOICE_ISOLATOR_NATIVE_MODEL`.
-fn model_path(model: Option<OsString>) -> PathBuf {
-    model.map_or_else(
-        || "/usr/share/voice-isolator-native/model.safetensors".into(),
-        PathBuf::from,
-    )
-}
-
 /// The value of `VOICE_ISOLATOR_NATIVE_THREADS`, 1 to 32; unset, one per core
 /// of the fastest kind, at most 4.
 fn threads(value: Option<&OsStr>) -> Result<usize, String> {
@@ -244,9 +236,8 @@ fn open(
     if rate != crate::SAMPLE_RATE as c_ulong {
         return Err(format!("it runs at 48000 Hz, not {rate}"));
     }
-    let path = model_path(std::env::var_os("VOICE_ISOLATOR_NATIVE_MODEL"));
     let threads = threads(std::env::var_os("VOICE_ISOLATOR_NATIVE_THREADS").as_deref())?;
-    let model = shared.get(path, |path| load(path).map(Arc::new))?;
+    let model = shared.get(crate::default_model(), |path| load(path).map(Arc::new))?;
     Instance::new(model, threads)
 }
 
@@ -279,7 +270,7 @@ unsafe fn before_run(h: Handle, _overdue: usize) {
 /// LADSPA host entry point: the plugin on the host's thread, then as
 /// `plugin_deferred` runs it, on a worker thread behind elastic queues, its
 /// input's delayed copy appended. The deferred plugin computes 40 ms at a time;
-/// the next one 20 ms, for 40 ms less delay at a sixth more CPU time; the last
+/// the next one 20 ms, for 40 ms less delay at a fifth more CPU time; the last
 /// one 40 ms, on a GPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {

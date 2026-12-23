@@ -2,46 +2,44 @@
 //! raw f32 little-endian 16 kHz mono on stdin, a voice sample of each speaker.
 //!
 //! ffmpeg -i meeting.m4a -ar 16000 -ac 1 -f f32le - |
-//!     voxlock-diarize --model model.safetensors --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
-use std::io::Read;
+//!     voxlock-diarize --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-usage: voxlock-diarize --model FILE --voice NAME=FILE... --out DIR [--threads N] < f32le
+usage: voxlock-diarize --voice NAME=FILE... --out DIR [--model FILE] [--threads N] < f32le
 
-  --model FILE       model.safetensors of arbazsiddiqui/voxlock, or its bundle
-  --voice NAME=FILE  at least 3 s of the speaker alone, raw f32le 16 kHz mono;
+  --voice NAME=FILE  3 to 30 s of the speaker alone, raw f32le 16 kHz mono;
                      once per speaker
   --out DIR          gets NAME.f32 per speaker, the recording's length, and
                      turns.tsv: NAME, start and end in seconds of each turn
+  --model FILE       model.safetensors of arbazsiddiqui/voxlock, or its bundle
+                     (default: $VOXLOCK_NATIVE_MODEL, else the installed bundle)
   --threads N        1 to 32 (default: one per core of the fastest kind, at most 8)";
 
-fn read_f32(r: impl Read, what: &str) -> Result<Vec<f32>, String> {
-    voxlock::read_f32le(r, usize::MAX).map_err(|e| format!("{what}: {e}"))
+struct Options {
+    model: PathBuf,
+    /// Each speaker's name and voice file.
+    voices: Vec<(String, PathBuf)>,
+    out: PathBuf,
+    threads: usize,
 }
 
-fn run() -> Result<(), String> {
-    let (mut model, mut out) = (None, None);
+fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Options>, String> {
+    let (mut model, mut out, mut threads) = (None, None, None);
     let mut voices: Vec<(String, PathBuf)> = Vec::new();
-    let mut threads = voxlock::default_threads();
-    let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("-h" | "--help") => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            Some("--model") => model = args.next().map(PathBuf::from),
-            Some("--out") => out = args.next().map(PathBuf::from),
+            Some("-h" | "--help") => return Ok(None),
+            Some("--model") => model = Some(ops::args::value(args, "--model")?.into()),
+            Some("--out") => out = Some(ops::args::value(args, "--out")?.into()),
             Some("--voice") => {
-                let v = args
-                    .next()
-                    .ok_or_else(|| format!("--voice needs NAME=FILE\n{USAGE}"))?;
+                let v = ops::args::value(args, "--voice")?;
                 let v = v.to_str().ok_or("--voice is not valid UTF-8")?;
                 let (name, file) = v
                     .split_once('=')
-                    .ok_or_else(|| format!("--voice takes NAME=FILE, got {v:?}"))?;
+                    .ok_or_else(|| format!("--voice takes NAME=FILE, not {v:?}"))?;
                 let valid = !name.is_empty()
                     && name
                         .chars()
@@ -52,30 +50,36 @@ fn run() -> Result<(), String> {
                 }
                 voices.push((name.to_owned(), PathBuf::from(file)));
             }
-            Some("--threads") => {
-                threads = args
-                    .next()
-                    .and_then(|v| v.to_str()?.parse().ok())
-                    .filter(|n| (1..=32).contains(n))
-                    .ok_or_else(|| format!("--threads takes 1 to 32\n{USAGE}"))?;
-            }
-            _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
+            Some("--threads") => threads = Some(ops::args::number(args, "--threads", 1..=32)?),
+            _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
-    let model = model.ok_or_else(|| format!("--model is required\n{USAGE}"))?;
-    let out = out.ok_or_else(|| format!("--out is required\n{USAGE}"))?;
+    let out = out.ok_or("--out is required")?;
     if voices.is_empty() {
-        return Err(format!("at least one --voice is required\n{USAGE}"));
+        return Err("at least one --voice is required".into());
     }
+    Ok(Some(Options {
+        model: model.unwrap_or_else(voxlock::default_model),
+        voices,
+        out,
+        threads: threads.unwrap_or_else(voxlock::default_threads),
+    }))
+}
+
+fn diarize(options: Options) -> Result<(), String> {
+    let Options {
+        model,
+        voices,
+        out,
+        threads,
+    } = options;
     let samples = voices
         .iter()
-        .map(|(_, f)| {
-            std::fs::File::open(f)
-                .map_err(|e| format!("{}: {e}", f.display()))
-                .and_then(|r| read_f32(r, &f.display().to_string()))
-        })
+        .map(|(_, file)| voxlock::read_voice(file))
         .collect::<Result<Vec<_>, _>>()?;
-    let audio = read_f32(std::io::stdin().lock(), "stdin")?;
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let audio = voxlock::read_f32le(std::io::stdin().lock(), usize::MAX)
+        .map_err(|e| format!("stdin: {e}"))?;
     if !audio.iter().all(|v| v.is_finite()) {
         return Err("the recording holds a non-finite sample".into());
     }
@@ -87,7 +91,6 @@ fn run() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     let refs: Vec<&[f32]> = samples.iter().map(Vec::as_slice).collect();
     let d = voxlock::diarize::diarize(&model, &enrolled, &refs, &audio, threads)?;
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let write = |path: &Path, bytes: &[u8]| {
         std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     };
@@ -118,11 +121,5 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("voxlock-diarize: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    ops::args::run("voxlock-diarize", USAGE, parse, diarize)
 }

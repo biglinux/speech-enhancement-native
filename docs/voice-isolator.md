@@ -155,13 +155,18 @@ most 8, and `--lookahead` 0, 20 or 40 ms:
 
 ```sh
 ffmpeg -i in.m4a -ar 48000 -ac 1 -f f32le - |
-    voice-isolator-enhance --model model.safetensors | ffmpeg -f f32le -ar 48000 -i - out.flac
+    voice-isolator-enhance | ffmpeg -f f32le -ar 48000 -i - out.flac
 ```
 
+It loads the model the [plugin](#plugin) does unless `--model` names the release
+checkpoint or a bundle. Both commands end with status 0 when done, 1 when the work
+failed and 2 for a usage error, the reason on stderr.
+
 `voice-isolator-bundle CHECKPOINT OUT` writes the engine's model file, 61 MB
-against the checkpoint's 233 MB: the matrices as the int8 rows the engine
-quantizes them to, the backbone's rotated (`.qr`), the rest and the metadata
-unchanged. The engine refuses a bundle of unrotated backbone rows by name.
+against the checkpoint's 233 MB, and refuses another model's checkpoint: the
+matrices as the int8 rows the engine quantizes them to, the backbone's rotated
+(`.qr`), the rest and the metadata unchanged. The engine refuses a bundle of
+unrotated backbone rows by name.
 
 ## On a GPU
 
@@ -291,7 +296,7 @@ ones.
 | 3 `latency` | control out | 2047 + 480 × look-ahead frames: 3007 samples (62.6 ms) at 20 ms |
 | 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate` |
 | 5 `Look-ahead (0 none, 1 20 ms, 2 40 ms)` | control in | 1 by default. A change starts the stream again at the new latency |
-| 6 `Pause in silence` | control in | 0 by default. On, the network [rests while nobody speaks](#pause-in-silence); read every run |
+| 6 `Pause in silence` | control in | 0 by default. On, from 0.5, the network [rests while nobody speaks](#pause-in-silence); read every run |
 
 ### Pause in silence
 

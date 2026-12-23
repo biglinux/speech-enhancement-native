@@ -148,15 +148,27 @@ sets its threads, by default one per core of the fastest kind, at most 8:
 
 ```sh
 ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
-    voxlock-isolate --model model.safetensors | ffmpeg -f f32le -ar 16000 -i - out.flac
+    voxlock-isolate | ffmpeg -f f32le -ar 16000 -i - out.flac
 ```
 
+Without `--voice`, a file as the [plugin](#plugin) takes, it enrolls the loudest
+3 s in the first 15 s of the call. This command and `voxlock-diarize` load the
+model the plugin does unless `--model` names a release checkpoint or a bundle, and
+every command ends with one of these statuses, the reason on stderr:
+
+| Status | Meaning |
+|---|---|
+| 0 | done, or `--help` printed |
+| 1 | the work failed: a file, the model, the audio or the output |
+| 2 | usage error: nothing was read or written |
+
 `voxlock-bundle CHECKPOINT OUT` writes the engine's own model file, 42 MB
-against the checkpoint's 109 MB (36 MB with xz): the matrices of the separator
-and of the speaker encoder's embedding head as the int8 rows the engine
-quantizes them to, rotated where the layer is, the rest in f32 as the engine reads it. Either file loads to
-the same output and the same embeddings, bit for bit, with activations of 8 bits
-and of 7.
+against the checkpoint's 109 MB (37.5 MB with `xz -6`), and refuses a file that
+is not a VoxLock checkpoint: the matrices of the separator and of the speaker
+encoder's embedding head as the int8 rows the engine quantizes them to, rotated
+where the layer is, the rest in f32 as the engine reads it. Either file loads
+to the same output and the same embeddings, bit for bit, with activations of 8
+bits and of 7.
 
 The frames of one call share each weight load: every layer except the time
 LSTM's recurrence takes all bands of all frames as one batch
@@ -345,7 +357,7 @@ read at the first run.
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `latency` | control out | 1725 samples (35.9 ms): 511 at 16 kHz for the overlap-add and the hop, and 96 for each resampler |
 | 3 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`. A non-finite separator output instead restarts the separator and fades to the input |
-| 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through |
+| 4 `Isolating` | control out | 1 once a voice is enrolled, also in the pauses the speech gate passes through; 0 before that and while a worker that fell behind passes the input |
 | 5 `Speech gate` | control in | 1 (default): the separator rests while no one speaks; 0: it also works on the pauses, where alone it lowers the noise |
 | 6 `Raw` | audio in | `voxlock_native_raw` only, as are the ports below: the microphone before the denoiser, for the voice gate; may stay unconnected |
 | 7 `Raw lead (samples)` | control in | how far `Input` lags `Raw`: the denoiser's delay without its gate |
@@ -389,7 +401,9 @@ loudest 3 s may be another's than the first speaker's, or hold more than one
 voice. The next stream starts with that voice; deleting the file makes the
 plugin learn the voice again. `voxlock_native_media` reads and writes no voice
 file: it learns a voice from the audio in the same way and keeps it for the
-instances the process makes later, as mpv does on each seek. Over a noisy call
+instances the process makes later, as mpv does on each seek. The next file of a
+playlist is one of those: it is separated for the voice of the file before until the
+process ends. Over a noisy call
 it learned the voice after 30–35 s; until then the audio passes through.
 
 ```text
@@ -516,7 +530,7 @@ given, and writes a track per speaker:
 
 ```sh
 ffmpeg -i meeting.m4a -ar 16000 -ac 1 -f f32le - |
-    voxlock-diarize --model model.safetensors --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
+    voxlock-diarize --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
 ```
 
 It runs [pyannote's segmentation](pyannote-segmentation.md) over 10 s windows
@@ -573,13 +587,14 @@ fidelity.py --snapshot ~/.cache/huggingface/hub/models--arbazsiddiqui--voxlock/s
     --choice 'published:onnx=int8'
 ```
 
-A choice is `name:key=value,...`: `weights` (`f32`, `w8`), `activations` (`f32`,
-`a16`, `a8`), `exp` (`exact`, `poly`), `kv` (`f32`, `f16`, `i16`); `a8=`, `a16=`
-and `f32=` set the activations of the layers matching `+`-joined patterns
-(`block*.band_comm.ih`), `float_weights=` keeps those layers in f32.
+A choice is `name:key=value,...`: `weights` (`f32`, `w8`), `activations`
+(`f32`, `a16`, `a8`), `exp` (`exact`, `poly`), `kv` (`f32`, `f16`, `i16`);
+`a8=`, `a16=` and `f32=` set the activations of the layers matching `+`-joined
+patterns (`block*.band_comm.ih`), `float_weights=` keeps those layers in f32.
 `name:onnx=int8` scores a published ONNX file and `name:bin=PATH` the
 `voxlock-isolate` binary; `--against NAME` scores every choice against that one
-instead of ORT f32. `--write` saves each output next to its recording for the
-WER run. The reference sums
-dequantized values in f32, so it matches the engine to within rounding, not bit
-for bit.
+instead of ORT f32. `--limit N` scores the first N recordings of each glob, and
+`--log FILE` appends each recording's scores to FILE, one JSON line each.
+`--write` saves each output next to its recording for the WER run. The
+reference sums dequantized values in f32, so it matches the engine to within
+rounding, not bit for bit.

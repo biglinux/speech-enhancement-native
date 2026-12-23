@@ -2,8 +2,8 @@
 //! speaker from a 16 kHz mixture and removes everyone and everything else.
 //!
 //! [`Model::load`] reads the release checkpoint (`model.safetensors` of
-//! `arbazsiddiqui/voxlock`) and quantizes its separator to W8A16 (see
-//! `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
+//! `arbazsiddiqui/voxlock`) and quantizes its separator to int8 weights with 8-bit
+//! or int16 activations by layer (see `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
 //! [`Separator`] runs the network a few frames at a time, on a worker thread too
 //! that `placement` keeps off the caller's core, and [`isolate`] a whole
 //! call. The cdylib is also the LADSPA plugin, which streams 48 kHz audio
@@ -29,12 +29,13 @@ mod voice_source;
 use ops::safetensors::Tensors;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use bundle::write_bundle;
 pub use enroll::{EMBEDDING, MIN_EMBED, Voice};
 pub use separator::{MAX_FRAMES, Separator};
+pub use voice_source::read_voice;
 
 pub const SAMPLE_RATE: usize = 16000;
 /// The voice sample the network takes: 3 s.
@@ -252,6 +253,13 @@ fn reflect_pad(x: &[f32]) -> Vec<f32> {
     out.extend_from_slice(x);
     out.extend((n - 1 - PAD..n - 1).rev().map(|i| x[i]));
     out
+}
+
+/// The model file the plugin runs, and the commands unless told another:
+/// `$VOXLOCK_NATIVE_MODEL`, else the installed one.
+#[must_use]
+pub fn default_model() -> PathBuf {
+    ladspa::model_path(std::env::var_os("VOXLOCK_NATIVE_MODEL"))
 }
 
 /// Threads a whole recording takes by default: one per core of the fastest kind,

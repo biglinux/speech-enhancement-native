@@ -2,16 +2,18 @@
 //! the voice, same length, on stdout, streamed as it is read.
 //!
 //! ffmpeg -i in.m4a -ar 48000 -ac 1 -f f32le - |
-//!     voice-isolator-enhance --model model.safetensors | ffmpeg -f f32le -ar 48000 -i - out.flac
+//!     voice-isolator-enhance | ffmpeg -f f32le -ar 48000 -i - out.flac
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-usage: voice-isolator-enhance --model FILE [--lookahead MS] [--threads N] [--pause] [--vulkan] < f32le > f32le
+usage: voice-isolator-enhance [--model FILE] [--lookahead MS] [--threads N] [--pause] [--vulkan] < f32le > f32le
        voice-isolator-enhance --vulkan-device
 
   --model FILE    denoiser_realtime.safetensors of inworld/voice-isolator, or its bundle
+                  (default: $VOICE_ISOLATOR_NATIVE_MODEL, else the installed bundle)
   --lookahead MS  0, 20 or 40 (default: 20)
   --threads N     1 to 32 (default: one per core of the fastest kind, at most 8)
   --pause         rest the network while a voice detector hears no speech
@@ -21,52 +23,73 @@ usage: voice-isolator-enhance --model FILE [--lookahead MS] [--threads N] [--pau
 /// Samples read at once: one second.
 const CHUNK: usize = voice_isolator::SAMPLE_RATE;
 
-fn run() -> Result<(), String> {
-    let mut model = None;
-    let mut vulkan = false;
-    let mut lookahead = 1;
-    let mut pauses = false;
-    let mut threads = ops::cpus::by_speed().1.clamp(1, 8);
-    let mut args = std::env::args_os().skip(1);
+enum Work {
+    NameDevice,
+    Enhance(Options),
+}
+
+struct Options {
+    model: PathBuf,
+    /// An index into [`voice_isolator::LOOKAHEADS`].
+    lookahead: usize,
+    threads: usize,
+    pauses: bool,
+    vulkan: bool,
+}
+
+fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Work>, String> {
+    let (mut model, mut threads) = (None, None);
+    let (mut lookahead, mut pauses, mut vulkan) = (1, false, false);
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("-h" | "--help") => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            Some("--vulkan-device") => {
-                println!("{}", voice_isolator::vulkan_device()?);
-                return Ok(());
-            }
+            Some("-h" | "--help") => return Ok(None),
+            Some("--vulkan-device") => return Ok(Some(Work::NameDevice)),
             Some("--vulkan") => vulkan = true,
-            Some("--model") => model = args.next().map(PathBuf::from),
+            Some("--model") => model = Some(ops::args::value(args, "--model")?.into()),
             Some("--lookahead") => {
-                let ms = args.next().and_then(|v| v.to_str()?.parse::<usize>().ok());
+                let ms = ops::args::value(args, "--lookahead")?;
                 lookahead = voice_isolator::LOOKAHEADS
                     .iter()
-                    .position(|&frames| Some(frames * 10) == ms)
-                    .ok_or_else(|| format!("--lookahead takes 0, 20 or 40\n{USAGE}"))?;
+                    .position(|&frames| ms == (frames * 10).to_string().as_str())
+                    .ok_or_else(|| format!("--lookahead must be 0, 20 or 40, not {ms:?}"))?;
             }
-            Some("--threads") => {
-                threads = args
-                    .next()
-                    .and_then(|v| v.to_str()?.parse().ok())
-                    .filter(|n| (1..=32).contains(n))
-                    .ok_or_else(|| format!("--threads takes 1 to 32\n{USAGE}"))?;
-            }
+            Some("--threads") => threads = Some(ops::args::number(args, "--threads", 1..=32)?),
             Some("--pause") => pauses = true,
-            _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
+            _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
-    let model = model.ok_or_else(|| format!("--model is required\n{USAGE}"))?;
-    let model = if vulkan {
-        voice_isolator::Model::load_vulkan(&model)?
+    Ok(Some(Work::Enhance(Options {
+        model: model.unwrap_or_else(voice_isolator::default_model),
+        lookahead,
+        threads: threads.unwrap_or_else(|| ops::cpus::by_speed().1.clamp(1, 8)),
+        pauses,
+        vulkan,
+    })))
+}
+
+fn run(work: Work) -> Result<(), String> {
+    match work {
+        Work::NameDevice => {
+            println!("{}", voice_isolator::vulkan_device()?);
+            Ok(())
+        }
+        Work::Enhance(options) => enhance(&options),
+    }
+}
+
+fn enhance(options: &Options) -> Result<(), String> {
+    let model = if options.vulkan {
+        voice_isolator::Model::load_vulkan(&options.model)?
     } else {
-        voice_isolator::Model::load(&model)?
+        voice_isolator::Model::load(&options.model)?
     };
-    let mut stream =
-        voice_isolator::Stream::new(&model, lookahead, voice_isolator::MAX_FRAMES, threads)?;
-    stream.set_pauses(pauses);
+    let mut stream = voice_isolator::Stream::new(
+        &model,
+        options.lookahead,
+        voice_isolator::MAX_FRAMES,
+        options.threads,
+    )?;
+    stream.set_pauses(options.pauses);
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     let mut bytes = vec![0u8; 4 * CHUNK];
@@ -114,11 +137,5 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("voice-isolator-enhance: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    ops::args::run("voice-isolator-enhance", USAGE, parse, run)
 }

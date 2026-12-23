@@ -41,7 +41,6 @@
 //! real-time priority.
 
 use plugin_guard::ladspa::{Descriptor, Hint, PORT_AUDIO, PORT_INPUT, PORT_OUTPUT};
-use plugin_guard::refuse;
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -396,11 +395,11 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     let (Some(inner_instantiate), Some(_), Some(_)) =
         (w.inner.instantiate, w.inner.connect_port, w.inner.run)
     else {
-        refuse(w.label, "the plugin lacks an entry point");
+        plugin_guard::log(w.label, "the plugin lacks an entry point");
         return std::ptr::null_mut();
     };
     if w.audio_in.is_empty() {
-        refuse(w.label, "the plugin has no audio input");
+        plugin_guard::log(w.label, "the plugin has no audio input");
         return std::ptr::null_mut();
     }
     // SAFETY: the inner descriptor's own entry point, with its descriptor.
@@ -454,7 +453,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     let thread = match thread {
         Ok(thread) => thread,
         Err(error) => {
-            refuse(w.label, &format!("cannot start its worker: {error}"));
+            plugin_guard::log(w.label, &format!("cannot start its worker: {error}"));
             if let Some(inner_cleanup) = w.inner.cleanup {
                 // SAFETY: the worker never started, so the instance is unused.
                 unsafe { inner_cleanup(handle) };

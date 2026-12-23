@@ -110,7 +110,7 @@ pub fn instantiate<P>(
         let plugin = match new() {
             Ok(plugin) => plugin,
             Err(reason) => {
-                refuse(label, &reason);
+                log(label, &reason);
                 return std::ptr::null_mut();
             }
         };
@@ -125,11 +125,12 @@ pub fn instantiate<P>(
     })
 }
 
-/// Says on stderr, in one line, why `label` gives no instance. The reason may quote
-/// a path or a file from outside, whose control characters must neither reach a
-/// terminal nor start a line of their own.
-pub fn refuse(label: &CStr, reason: &str) {
-    let line: String = reason
+/// Writes `message` of the plugin `label` to stderr, the host's log, in one line. It
+/// may quote a path or a file from outside, whose control characters must neither
+/// reach a terminal nor start a line of their own. A stderr that takes no more loses
+/// the message: `eprintln!` would panic there.
+pub fn log(label: &CStr, message: &str) {
+    let line: String = message
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect();

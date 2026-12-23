@@ -47,6 +47,17 @@ check() {
     cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libspa-0.2) \
         gtcrn-aec/tools/spa-aec-abi-check.c -ldl -o "${srcdir}/spa-aec-abi-check"
     "${srcdir}/spa-aec-abi-check" target/release/libspa_aec_gtcrn.so
+    # Each model file must give its checkpoint's output, bit for bit.
+    perl -0777 -ne 'print pack "f<*", map { $_ / 32768 } unpack "s<*"' \
+        testdata/speech.pcm testdata/continuous-speech.pcm > "${srcdir}/speech.f32"
+    local tool model
+    for tool in voxlock-isolate voice-isolator-enhance; do
+        for model in checkpoint model; do
+            "target/release/${tool}" --model "${srcdir}/${tool%-*}-${model}.safetensors" \
+                < "${srcdir}/speech.f32" > "${srcdir}/${tool}-${model}.f32"
+        done
+        cmp "${srcdir}/${tool}-checkpoint.f32" "${srcdir}/${tool}-model.f32"
+    done
 }
 
 _licenses() {

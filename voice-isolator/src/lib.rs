@@ -22,7 +22,7 @@ mod vulkan;
 mod weights;
 
 use ops::safetensors::Tensors;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use stream::{MAX_FRAMES, Stream};
@@ -175,6 +175,16 @@ pub fn vulkan_device() -> Result<String, String> {
     vulkan::device_name()
 }
 
+/// The model file the plugin runs, and the commands unless told another:
+/// `$VOICE_ISOLATOR_NATIVE_MODEL`, else the installed one.
+#[must_use]
+pub fn default_model() -> PathBuf {
+    std::env::var_os("VOICE_ISOLATOR_NATIVE_MODEL").map_or_else(
+        || "/usr/share/voice-isolator-native/model.safetensors".into(),
+        PathBuf::from,
+    )
+}
+
 fn check_cpu() -> Result<(), String> {
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         Ok(())
@@ -196,8 +206,13 @@ fn open(path: &Path) -> Result<Tensors, String> {
 /// file gives the same output, and the rest as it is.
 ///
 /// # Errors
-/// If the checkpoint cannot be read or writing `out` fails.
+/// If the checkpoint cannot be read or is not one the engine loads, or writing
+/// `out` fails.
 pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
+    let t = Tensors::read(checkpoint)?;
+    check_config(&t)
+        .and_then(|()| weights::Weights::load(&t, true))
+        .map_err(|e| format!("{}: {e}", checkpoint.display()))?;
     ops::safetensors::write_bundle(checkpoint, out, weights::stored)
 }
 
