@@ -201,6 +201,14 @@ impl Stream {
         self.failed
     }
 
+    /// Makes the GPU's next call fail.
+    #[cfg(test)]
+    pub fn lose_gpu(&mut self) {
+        if let Engine::Gpu(gpu) = &mut self.network {
+            gpu.lost = true;
+        }
+    }
+
     /// Keeps the background the network removes `db` below its level, 0 to
     /// 100: the output is the voice and that much of the rest of the input. 100,
     /// the default, keeps the voice alone; 0 passes the input as it is.

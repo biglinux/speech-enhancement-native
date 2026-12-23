@@ -382,6 +382,23 @@ mod tests {
         latency
     }
 
+    #[test]
+    fn refusals_name_their_cause() {
+        let unread = |_: &Path| -> Result<Model, String> { Err("the model was read".into()) };
+        let refusal = open(44_100, &CPU_MODEL, unread).err();
+        assert!(refusal.is_some_and(|e| e.contains("44100")));
+        for (value, count) in [("1", 1), ("32", 32)] {
+            assert_eq!(threads(Some(OsStr::new(value))), Ok(count));
+        }
+        for value in ["", "0", "33", "-1", "two"] {
+            let refusal = threads(Some(OsStr::new(value))).unwrap_err();
+            assert!(
+                refusal.contains("VOICE_ISOLATOR_NATIVE_THREADS"),
+                "{value:?}"
+            );
+        }
+    }
+
     // The output is the stream's, as late as the port says, at each look-ahead.
     #[test]
     fn output_is_the_stream_late_by_latency() {

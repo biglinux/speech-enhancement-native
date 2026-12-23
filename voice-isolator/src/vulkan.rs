@@ -572,8 +572,7 @@ struct Parts {
 impl Parts {
     fn plan(capacity: usize) -> (Self, usize) {
         let mut rooms = Rooms::default();
-        // A product reads eight tokens at a time, and writes those there are.
-        let tokens = (capacity * BANDS).next_multiple_of(8);
+        let tokens = capacity * BANDS;
         let mut halves = |width: usize| rooms.take(tokens * width * HALF);
         let parts = Self {
             normed: halves(WIDTH),
@@ -608,6 +607,9 @@ pub struct Gpu {
     work: Work,
     encoded: Vec<f32>,
     normed: Vec<f32>,
+    /// Makes the next call fail as a lost device does.
+    #[cfg(test)]
+    pub lost: bool,
     /// The band tokens, `[token][WIDTH]`.
     tokens: Vec<f32>,
 }
@@ -665,6 +667,8 @@ impl Gpu {
             lookahead,
             work: Work::new(1, 2 * MAX_BAND, WIDTH),
             encoded: vec![0.0; 2 * MAX_BAND],
+            #[cfg(test)]
+            lost: false,
             normed: vec![0.0; 2 * MAX_BAND],
             tokens: vec![0.0; tokens * WIDTH],
         })
@@ -699,6 +703,10 @@ impl Gpu {
     ) -> Result<(), String> {
         let frames = spectra.len() / BINS;
         assert!((1..=self.capacity).contains(&frames) && raw.len() >= frames * BINS * 4);
+        #[cfg(test)]
+        if std::mem::take(&mut self.lost) {
+            return Err("injected fault".into());
+        }
         self.commands.idle()?;
         let p = self.position;
         let window = self.backbone.window;
