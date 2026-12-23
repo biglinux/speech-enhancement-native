@@ -114,10 +114,12 @@ project is not affiliated with or endorsed by the upstream authors.
    datasets used to train the model are credited in the upstream NOTICE.
 
 9. Speaker presence detector
-   Trained for this repository on LibriSpeech, by Vassil Panayotov, Guoguo
-   Chen, Daniel Povey and Sanjeev Khudanpur, https://www.openslr.org/12,
-   License: CC BY 4.0, over the activations of VoxLock's separator (6).
+   Part of this repository's VoxLock engine, under the repository's license
+   (MIT OR Apache-2.0).
    File: voxlock/model/presence.bin
+   Trained on LibriSpeech, by Vassil Panayotov, Guoguo Chen, Daniel Povey and
+   Sanjeev Khudanpur, https://www.openslr.org/12, License: CC BY 4.0, over the
+   activations of VoxLock's separator (6).
    How it was made: docs/voxlock.md, Resting without the speaker.
 
 Rust dependencies keep their own licenses; `cargo deny check licenses` lists
