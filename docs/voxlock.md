@@ -627,7 +627,9 @@ PRESENCE_SOUNDS=$PWD/sounds cargo test --release -p voxlock --lib -- \
 - A new training gives another file. The figures `train_presence.py` prints for the
   `test` voices, which it neither learns from nor chooses by, compare the two: the
   shipped one misses 2.8% of the person's speech there and takes 17.1% of the other's
-  alone for it, the 320 ms it holds the person for included.
+  alone for it, the 320 ms it holds the person for included. Seeds 0 to 2 miss 2.8 to
+  3.7% and take 15.2 to 17.7%, and over the AMI meetings below each misses more than
+  the shipped one: compare several seeds, on both.
 
 The measurements over AMI take the headset recordings of ES2004a, IS1009a, TS3003a
 and EN2002a and the manual annotations of the
