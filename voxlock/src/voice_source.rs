@@ -36,6 +36,7 @@ pub(crate) struct Enrollment {
 
 impl Enrollment {
     pub(crate) fn worker(&self, model: &Model) {
+        let mut told = false;
         loop {
             while self.state.load(Ordering::Acquire) != FULL {
                 if self.stop.load(Ordering::Acquire) {
@@ -49,7 +50,7 @@ impl Enrollment {
                 .map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
                 .collect();
             let sample = crate::loud_sample(&speech, 30);
-            match no_unwind(Err(String::new()), || model.enroll(sample)) {
+            match no_unwind(Err("it panicked".into()), || model.enroll(sample)) {
                 Ok(voice) => {
                     let _ = self.voice.set(voice);
                     self.state.store(DONE, Ordering::Release);
@@ -58,7 +59,10 @@ impl Enrollment {
                         // A failed save leaves the next stream the voice another
                         // instance saved, or none to enroll again.
                         Keep::File(path) => {
-                            let _ = save_voice(path, sample);
+                            if let Err(e) = save_voice(path, sample) {
+                                let path = path.display();
+                                log(&format!("cannot save the voice to {path}: {e}"));
+                            }
                         }
                         Keep::Process => {
                             *LEARNED.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -67,11 +71,20 @@ impl Enrollment {
                     }
                     return;
                 }
-                // Hear more speech and try again.
-                Err(_) => self.state.store(COLLECTING, Ordering::Release),
+                Err(e) => {
+                    if !told {
+                        log(&format!("cannot enroll the voice, trying on: {e}"));
+                        told = true;
+                    }
+                    self.state.store(COLLECTING, Ordering::Release);
+                }
             }
         }
     }
+}
+
+fn log(message: &str) {
+    plugin_guard::log(c"voxlock_native", message);
 }
 
 /// Where a voice the plugin enrolls from what it hears is kept.
@@ -138,7 +151,12 @@ pub(crate) fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(&bytes))
+        .and_then(|mut f| {
+            f.write_all(&bytes)?;
+            // A link can reach the disk before the bytes: after a power cut the voice
+            // would be an empty file, which every later stream refuses.
+            f.sync_data()
+        })
         .and_then(|()| std::fs::hard_link(&tmp, path));
     let _ = std::fs::remove_file(&tmp);
     written
