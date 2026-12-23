@@ -45,3 +45,19 @@ fn options_decide_the_status() {
     }
     assert_eq!(enhance(&[OsStr::from_bytes(b"\xff")]).0, 2, "not UTF-8");
 }
+
+/// Guards: recovery: a system out of threads, or of address space for their stacks,
+/// gets a reason and status 1, not a panic.
+#[test]
+fn unstartable_thread_is_an_error() {
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");
+    let out = Command::new(env!("CARGO_BIN_EXE_dpdfnet-enhance"))
+        .env("DPDFNET_NATIVE_MODEL", model)
+        .env("RUST_MIN_STACK", (1_u64 << 50).to_string())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the command runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("starting a thread"), "{stderr}");
+}

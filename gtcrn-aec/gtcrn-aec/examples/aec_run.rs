@@ -6,12 +6,11 @@ use std::process::ExitCode;
 
 fn read_f32(path: &str) -> Result<Vec<f32>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect())
+    let (samples, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(format!("{path} ends inside a sample"));
+    }
+    Ok(samples.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
 fn run(model: &str, mic: &str, reference: &str, out: &str) -> Result<(), String> {

@@ -127,8 +127,8 @@ pub struct Pacing {
     /// 200 ms, as nothing makes a run block.
     pub most_blocks: usize,
     /// Called on the worker before each inner run with the inner instance and
-    /// the frames of input overdue: waiting past the least run and the current
-    /// host block.
+    /// the frames of input overdue: waiting past the least run and the largest
+    /// host block yet, which the delay covers.
     pub before_run: Option<unsafe fn(*mut c_void, usize)>,
 }
 
@@ -326,8 +326,6 @@ struct Shared {
     /// The host's input controls, NaN while unconnected.
     control_in: Vec<AtomicU32>,
     control_out: Vec<AtomicU32>,
-    /// The current host block.
-    host_block: AtomicUsize,
     /// Frames of delay the host's side starts with and keeps, stored before the
     /// frames of the block that widened it.
     slack: AtomicUsize,
@@ -423,7 +421,6 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         reset_at: AtomicUsize::new(0),
         out_generation: AtomicU32::new(u32::MAX),
         out_reset_at: AtomicUsize::new(0),
-        host_block: AtomicUsize::new(0),
         slack: AtomicUsize::new(0),
         audio_in_connected: w.audio_in.iter().map(|_| AtomicBool::new(true)).collect(),
         control_in: w
@@ -502,19 +499,11 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
         instance.widen(n);
     }
     let mut start = 0;
-    // A run of no frames says nothing of the host's block size.
-    let mut queued = n > 0;
     while start < n {
         let len = MAX_BLOCK.min(n - start);
         // SAFETY: the host connects audio buffers of at least `n` samples.
-        queued &= unsafe { instance.block(start, len) };
+        unsafe { instance.block(start, len) };
         start += len;
-    }
-    // The whole run's size, once all of it is queued, so a worker that sees
-    // a new size sees its frames too.
-    let s = &*instance.shared;
-    if queued && n != s.host_block.load(Ordering::Relaxed) {
-        s.host_block.store(n, Ordering::Release);
     }
 }
 
@@ -542,13 +531,12 @@ impl Instance {
         self.shared.slack.store(slack, Ordering::Relaxed);
     }
 
-    /// Frames `start..start + n` of the host's buffers; whether the inbox
-    /// took them.
+    /// Frames `start..start + n` of the host's buffers.
     ///
     /// # Safety
     /// The host's connected audio buffers hold `start + n` samples, its
     /// control ports one each.
-    unsafe fn block(&mut self, start: usize, n: usize) -> bool {
+    unsafe fn block(&mut self, start: usize, n: usize) {
         let w = self.w;
         let s = &*self.shared;
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
@@ -577,7 +565,7 @@ impl Instance {
             }
         }
         // A full inbox means a worker seconds behind: what does not fit is lost.
-        let queued = s.inbox.push(&self.frames_in[..n * channels_in]);
+        s.inbox.push(&self.frames_in[..n * channels_in]);
         if s.inbox.len() >= w.least * channels_in {
             self.wake();
         }
@@ -641,7 +629,7 @@ impl Instance {
         }
 
         if !self.synced {
-            return queued;
+            return;
         }
         let behind = s.inbox.len() / channels_in + s.outbox.len() / channels_out + self.lead_in;
         // Behind by more than the slack and the hop in the worker's hands.
@@ -655,7 +643,6 @@ impl Instance {
                 s.outbox.skip(k * channels_out);
             }
         }
-        queued
     }
 }
 
@@ -778,12 +765,10 @@ fn work(s: &Shared, mut worker: Worker) {
             busy_since = Instant::now();
         }
         rested = false;
-        // Read after the rest, which a host block may have arrived in. The
-        // block size first: a new one never comes without its frames, and an
-        // old one is off by the change in size, for this run alone.
-        let host_block = s.host_block.load(Ordering::Acquire);
+        // Counted after the rest, which a host block may have arrived in, and
+        // before the slack, as above.
         let queued = s.inbox.len() / channels_in;
-        let overdue = queued.saturating_sub(w.least + host_block);
+        let overdue = (queued + w.compute).saturating_sub(s.slack.load(Ordering::Relaxed));
         let frames_in = &mut frames_in[..n * channels_in];
         let frames_out = &mut frames_out[..n * channels_out];
         s.inbox.peek(frames_in);

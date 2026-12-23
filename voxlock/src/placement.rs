@@ -95,3 +95,54 @@ fn siblings(cpu: usize) -> Vec<usize> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernel's own core list is the oracle. On a machine without SMT, only the
+    /// caller's CPU is left out.
+    #[test]
+    fn worker_avoids_callers_core() {
+        let cores: Vec<String> = (0..libc::CPU_SETSIZE)
+            .map(|cpu| {
+                let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list");
+                std::fs::read_to_string(path).unwrap_or_else(|_| cpu.to_string())
+            })
+            .collect();
+        // SAFETY: zero is an empty `cpu_set_t`, which the call fills.
+        let allowed: Vec<usize> = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::sched_getaffinity(0, size_of_val(&set), &mut set);
+            (0..cores.len())
+                .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+                .collect()
+        };
+        let placement = Placement::new();
+        for &caller in &allowed {
+            for &cpu in &allowed {
+                // SAFETY: `cpu` is below the set's bits.
+                let may =
+                    placement.away[caller].is_some_and(|set| unsafe { libc::CPU_ISSET(cpu, &set) });
+                assert_eq!(may, cores[cpu] != cores[caller], "{cpu} from {caller}");
+            }
+        }
+    }
+
+    /// The kernel refuses a set without a CPU the thread may use, as one a cpuset
+    /// has taken away since.
+    #[test]
+    fn refused_move_reported() {
+        // SAFETY: zero is an empty `cpu_set_t`.
+        let empty: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let mut placement = Placement {
+            away: vec![Some(empty); libc::CPU_SETSIZE as usize],
+            last: None,
+        };
+        let worker = std::thread::spawn(std::thread::park);
+        let placed = [placement.place(&worker), placement.place(&worker)];
+        worker.thread().unpark();
+        worker.join().unwrap();
+        assert_eq!(placed, [false, false]);
+    }
+}

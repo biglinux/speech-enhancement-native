@@ -49,11 +49,12 @@ type Sink = SyncSender<Result<Output>>;
 
 /// Reads interleaved f32 little-endian 48 kHz frames until end of input and
 /// writes the enhanced frames, same length and channel count, without the
-/// plugin's latency. Each channel gets `threads / channels` stage threads.
+/// plugin's latency. Each channel gets `threads / channels` stage threads. After a
+/// failed write it returns once `input` gives more or ends.
 ///
 /// # Errors
 /// If `channels` or `threads` is 0, `speech_only` is outside 1 to 5, or reading,
-/// processing or writing fails.
+/// processing or writing fails, or a thread cannot start.
 pub fn enhance(
     bundle: &Arc<Bundle>,
     input: impl Read + Send,
@@ -101,11 +102,11 @@ pub fn enhance(
         // Unbounded: the stages bound how far the reader runs ahead.
         let (raw_tx, raw_rx) = mpsc::channel();
         let raw_tx = speech_only.is_some().then_some(raw_tx);
-        scope.spawn(move || {
+        spawn(scope, move || {
             if let Err(e) = read(input, &feeds, raw_tx.as_ref()) {
                 let _ = errors.send(Err(e));
             }
-        });
+        })?;
         let speech = speech_only.map(|level| Speech {
             filters: (0..channels)
                 .map(|_| SpeechOnly::with_sensitivity(level))
@@ -136,17 +137,17 @@ fn start_channel<'scope>(
     let (first_tx, mut rx) = mpsc::sync_channel(1);
     let errors = out.clone();
     let frames = stages.len() + 3;
-    scope.spawn(move || {
+    spawn(scope, move || {
         let result = source(feed, analysis, dry_mix, frames, &free_rx, &first_tx);
         report(result, &errors);
-    });
+    })?;
     for (i, mut stages) in stages.into_iter().enumerate() {
         let (tx, next_rx) = mpsc::sync_channel(1);
         let input = std::mem::replace(&mut rx, next_rx);
         let cpu = pins.get(i).copied().flatten();
-        scope.spawn(move || {
+        spawn(scope, move || {
             if let Some(cpu) = cpu {
-                ops::cpus::pin(cpu);
+                ops::cpus::pin(&[cpu]);
             }
             let _denormals = DenormalGuard::new();
             while let Ok(hop) = input.recv() {
@@ -163,13 +164,23 @@ fn start_channel<'scope>(
                     return;
                 }
             }
-        });
+        })?;
     }
     let out = out.clone();
-    scope.spawn(move || {
+    spawn(scope, move || {
         let result = sink(channel, &rx, synthesis, &free_tx, &out);
         report(result, &out);
-    });
+    })
+}
+
+/// [`Scope::spawn`], but a thread that cannot start is an error, not a panic.
+fn spawn<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    body: impl FnOnce() + Send + 'scope,
+) -> Result<()> {
+    thread::Builder::new()
+        .spawn_scoped(scope, body)
+        .map_err(|e| format!("starting a thread: {e}"))?;
     Ok(())
 }
 

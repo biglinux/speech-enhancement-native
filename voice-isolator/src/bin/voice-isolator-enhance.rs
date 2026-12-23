@@ -44,10 +44,12 @@ struct Options {
 fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Work>, String> {
     let (mut model, mut threads) = (None, None);
     let (mut lookahead, mut pauses, mut vulkan) = (1, false, false);
+    let (mut options, mut name_device) = (0, false);
     while let Some(arg) = args.next() {
+        options += 1;
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(None),
-            Some("--vulkan-device") => return Ok(Some(Work::NameDevice)),
+            Some("--vulkan-device") => name_device = true,
             Some("--vulkan") => vulkan = true,
             Some("--model") => model = Some(ops::args::value(args, "--model")?.into()),
             Some("--lookahead") => {
@@ -61,6 +63,16 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Work>, Stri
             Some("--pause") => pauses = true,
             _ => return Err(format!("unknown argument {arg:?}")),
         }
+    }
+    if name_device {
+        return if options == 1 {
+            Ok(Some(Work::NameDevice))
+        } else {
+            Err("--vulkan-device takes no other argument".into())
+        };
+    }
+    if vulkan && threads.is_some() {
+        return Err("--threads does not apply to --vulkan".into());
     }
     Ok(Some(Work::Enhance(Options {
         model: model.unwrap_or_else(voice_isolator::default_model),

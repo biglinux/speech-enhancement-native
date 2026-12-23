@@ -328,6 +328,8 @@ mod tests {
         let handle = instantiate::<Probe>(c"probe_label", || panic!("probe panics in new"));
         assert!(handle.is_null());
         assert!(instantiate::<Probe>(c"probe_label", || Err("refused".into())).is_null());
+        // SAFETY: the null handle a host was given.
+        unsafe { cleanup::<Probe>(handle) };
     }
 
     #[test]

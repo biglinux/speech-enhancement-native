@@ -631,11 +631,11 @@ impl Commands {
         }
         // SAFETY: the export gave this descriptor to the caller.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let done = wait(&fd, TIMEOUT_MS);
-        if done.is_err() {
+        if let Err(e) = wait(&fd, TIMEOUT_MS) {
             self.late = Some(fd);
+            return Err(e);
         }
-        done
+        succeeded(&fd)
     }
 }
 
@@ -661,6 +661,34 @@ fn wait(fence: &OwnedFd, timeout: i32) -> Result<(), String> {
     }
 }
 
+/// Whether the work behind a signaled `fence` ran: a GPU reset signals it too, and
+/// `poll` does not tell the two apart.
+fn succeeded(fence: &OwnedFd) -> Result<(), String> {
+    /// `struct sync_file_info` of `linux/sync_file.h`.
+    #[repr(C)]
+    struct Info {
+        name: [u8; 32],
+        status: i32,
+        flags: u32,
+        num_fences: u32,
+        pad: u32,
+        fences: u64,
+    }
+    // SAFETY: a plain value; all zeroes asks for the status alone.
+    let mut info: Info = unsafe { std::mem::zeroed() };
+    let request = libc::_IOWR::<Info>(u32::from(b'>'), 4);
+    // SAFETY: SYNC_IOC_FILE_INFO reads and writes one live `Info`.
+    if unsafe { libc::ioctl(fence.as_raw_fd(), request, &raw mut info) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("Vulkan: reading a fence: {e}"));
+    }
+    if info.status < 0 {
+        let e = std::io::Error::from_raw_os_error(-info.status);
+        return Err(format!("Vulkan: the GPU gave up the work: {e}"));
+    }
+    Ok(())
+}
+
 impl Drop for Commands {
     fn drop(&mut self) {
         // Without a limit: the work still uses the handles and the buffers. A lost
@@ -675,5 +703,60 @@ impl Drop for Commands {
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device() -> Option<Arc<Device>> {
+        Device::open()
+            .inspect_err(|e| eprintln!("skipped a GPU test: {e}"))
+            .ok()
+            .map(Arc::new)
+    }
+
+    /// Guards: memory: what a safe call would do past a buffer's end, or with
+    /// commands never recorded.
+    #[test]
+    fn out_of_bounds_refused() {
+        let Some(device) = device() else { return };
+        let mut upload = Buffer::new(&device, 16, Place::Upload).unwrap();
+        let mut inside = Buffer::new(&device, 16, Place::Device).unwrap();
+        let mut commands = Commands::new(&device, 1).unwrap();
+        let refused = |what: &str, call: &mut dyn FnMut()| {
+            let panicked = plugin_guard::no_unwind(true, || {
+                call();
+                false
+            });
+            assert!(panicked, "{what}");
+        };
+        refused("write past the end", &mut || upload.write(12, &[0u32; 2]));
+        refused("write unmapped", &mut || inside.write(0, &[0u32]));
+        refused("read past the end", &mut || _ = upload.halves(9));
+        refused("read unmapped", &mut || _ = inside.halves(1));
+        refused("copy from past the end", &mut || {
+            commands.copy(&upload, 8, &inside, 0, 16)
+        });
+        refused("copy to past the end", &mut || {
+            commands.copy(&upload, 0, &inside, 8, 16)
+        });
+        refused("submit unrecorded", &mut || _ = commands.submit([0]));
+    }
+
+    /// Guards: memory: the GPU may still read and write the mapped buffers.
+    #[test]
+    fn late_work_holds_the_buffers() {
+        let Some(device) = device() else { return };
+        let mut commands = Commands::new(&device, 1).unwrap();
+        // A pipe stands for the fence: readable once its writer is gone.
+        let (fence, work) = std::io::pipe().unwrap();
+        commands.late = Some(fence.into());
+        assert!(commands.idle().is_err());
+        assert!(commands.submit([]).is_err());
+        drop(work);
+        assert!(commands.idle().is_ok());
+        assert!(commands.late.is_none());
     }
 }

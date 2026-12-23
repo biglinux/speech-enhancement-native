@@ -785,3 +785,23 @@ fn missing_entry_point_refused() {
         assert!(h.is_null(), "descriptor {k}");
     }
 }
+
+/// Blocks waiting within the starting delay are not overdue when the host's block
+/// grows or shrinks in mid stream: the delay stays the largest block's.
+#[test]
+fn changed_block_is_not_overdue() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(1.0);
+    FRAMES_RUN.store(0, Ordering::Relaxed);
+    MOST_OVERDUE.store(0, Ordering::Relaxed);
+    HELD.store(true, Ordering::Relaxed);
+    host.play(&[0.5; WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
+    wait_until(|| FRAMES_RUN.load(Ordering::Relaxed) > 0);
+    host.play(&[0.5; MAX_BLOCK], MAX_BLOCK, Pace::AtOnce);
+    host.play(&[0.5; 256], 256, Pace::AtOnce);
+    HELD.store(false, Ordering::Relaxed);
+    host.drain();
+    assert_eq!(MOST_OVERDUE.load(Ordering::Relaxed), 0);
+}

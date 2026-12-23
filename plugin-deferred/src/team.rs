@@ -70,26 +70,13 @@ pub struct Team {
 }
 
 impl Team {
-    /// Starts `workers` threads named `name`, which the scheduler places.
+    /// Starts `workers` threads named `name`, on the CPUs the calling thread may
+    /// use at that moment.
     ///
     /// # Panics
     /// If a thread cannot be started.
     #[must_use]
     pub fn new(workers: usize, name: &str) -> Self {
-        Self::start(workers, name, &[])
-    }
-
-    /// Starts `workers` threads named `name`, each kept on its own CPU of
-    /// `cpus`, in turn.
-    ///
-    /// # Panics
-    /// If a thread cannot be started.
-    #[must_use]
-    pub fn pinned(workers: usize, name: &str, cpus: &[usize]) -> Self {
-        Self::start(workers, name, cpus)
-    }
-
-    fn start(workers: usize, name: &str, cpus: &[usize]) -> Self {
         let shared = Arc::new(Shared {
             job: AtomicPtr::new(std::ptr::null_mut()),
             generation: AtomicU32::new(0),
@@ -102,13 +89,9 @@ impl Team {
         let threads = (1..=workers)
             .map(|thread| {
                 let shared = Arc::clone(&shared);
-                let pin = (!cpus.is_empty()).then(|| cpus[(thread - 1) % cpus.len()]);
                 std::thread::Builder::new()
                     .name(name.into())
                     .spawn(move || {
-                        if let Some(cpu) = pin {
-                            ops::cpus::pin(cpu);
-                        }
                         // Tasks run with denormals flushed, as the numeric
                         // callers run theirs: a decaying state would otherwise
                         // slow the worker that met it a hundredfold.

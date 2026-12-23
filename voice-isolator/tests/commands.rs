@@ -23,7 +23,7 @@ fn run(tool: &str, args: &str) -> (i32, String) {
 /// Guards: contract: the exit status and what stderr or stdout says.
 #[test]
 fn arguments_decide_the_status() {
-    let cases: [(&str, &str, i32, &str); 10] = [
+    let cases: [(&str, &str, i32, &str); 13] = [
         (BUNDLE, "--help", 0, "usage"),
         (BUNDLE, "", 2, "CHECKPOINT and OUT"),
         (
@@ -43,6 +43,9 @@ fn arguments_decide_the_status() {
             "/nonexistent/model",
         ),
         (ENHANCE, "--threads 0", 2, "1 to 32"),
+        (ENHANCE, "--vulkan --threads 2", 2, "--threads"),
+        (ENHANCE, "--vulkan-device --pause", 2, "--vulkan-device"),
+        (ENHANCE, "--pause --vulkan-device", 2, "--vulkan-device"),
         (ENHANCE, "--loud", 2, "--loud"),
     ];
     for (tool, args, status, says) in cases {

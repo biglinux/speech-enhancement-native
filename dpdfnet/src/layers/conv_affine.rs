@@ -1,6 +1,5 @@
 //! AVX kernel for the 1x1 depthwise convolutions over 64 channels: a scale and
 //! bias per channel, then the activation, with the generic path's FMA policy.
-//! ReLU stays scalar at zero/NaN lanes to keep Rust's f32::max corner cases.
 use super::{Activation, Conv, View};
 use std::arch::x86_64::*;
 
@@ -8,25 +7,10 @@ use std::arch::x86_64::*;
 /// The CPU must support AVX, and `y` must be valid for writing eight values.
 #[target_feature(enable = "avx")]
 unsafe fn relu_store(y: *mut f32, x: __m256) {
-    // SAFETY: every store covers `y[..8]`, which the caller guarantees, or the
-    // local eight-value buffer.
-    unsafe {
-        let z = _mm256_setzero_ps();
-        let special = _mm256_movemask_ps(_mm256_or_ps(
-            _mm256_cmp_ps::<{ _CMP_EQ_OQ }>(x, z),
-            _mm256_cmp_ps::<{ _CMP_UNORD_Q }>(x, x),
-        )) as u32;
-        _mm256_storeu_ps(y, _mm256_max_ps(x, z));
-        if special != 0 {
-            let mut raw = [0.0f32; 8];
-            _mm256_storeu_ps(raw.as_mut_ptr(), x);
-            for (i, &v) in raw.iter().enumerate() {
-                if special & (1 << i) != 0 {
-                    *y.add(i) = v.max(0.0);
-                }
-            }
-        }
-    }
+    // `_mm256_max_ps` returns its second operand on a NaN, as `f32::max` returns 0.
+    let positive = _mm256_max_ps(x, _mm256_setzero_ps());
+    // SAFETY: the store covers `y[..8]`, which the caller guarantees.
+    unsafe { _mm256_storeu_ps(y, positive) };
 }
 
 /// # Safety
@@ -103,27 +87,16 @@ pub(super) unsafe fn affine(
 mod activation_tests {
     use super::*;
     #[test]
-    fn relu_epilogue_preserves_scalar_corner_cases() {
+    fn relu_keeps_nan_out() {
         if !std::is_x86_feature_detected!("avx") {
             return;
         }
-        let values = [
-            -0.0f32,
-            0.0,
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::from_bits(1),
-            -f32::from_bits(1),
-            -2.0,
-        ];
-        let mut out = [0.0f32; 8];
+        let tiny = f32::from_bits(1);
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let values = [-0.0f32, 0.0, nan, inf, -inf, tiny, -tiny, -2.0];
+        let mut out = [f32::NAN; 8];
         // SAFETY: AVX was just detected; both buffers hold eight values.
-        unsafe {
-            relu_store(out.as_mut_ptr(), _mm256_loadu_ps(values.as_ptr()));
-        }
-        for i in 0..8 {
-            assert_eq!(out[i].to_bits(), values[i].max(0.0).to_bits());
-        }
+        unsafe { relu_store(out.as_mut_ptr(), _mm256_loadu_ps(values.as_ptr())) };
+        assert_eq!(out, [0.0, 0.0, 0.0, inf, 0.0, tiny, 0.0, 0.0]);
     }
 }
