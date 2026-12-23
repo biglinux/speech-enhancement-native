@@ -556,9 +556,11 @@ mod tests {
         }
         for name in rotated {
             assert!(t.int8_rotated(name, shape).is_ok(), "{name}");
+            assert!(t.get(name, shape).is_err(), "{name} in f32");
         }
         for name in plain {
             assert!(t.int8(name, shape).is_ok(), "{name}");
+            assert!(t.get(name, shape).is_err(), "{name} in f32");
         }
     }
 }

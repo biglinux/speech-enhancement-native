@@ -70,8 +70,8 @@ pub trait Instance {
     /// Runs one block with the audio input unconnected and one with the output,
     /// where the host may leave a port so.
     fn run_unconnected(&mut self) {}
-    /// Sets every control to `value`.
-    fn set_controls(&mut self, _value: f32) {}
+    /// Runs `x` with every control far out of its range, for a plugin with controls.
+    fn run_extreme_controls(&mut self, _x: &[f32]) {}
     /// The label the instance's fault file holds.
     fn label(&self) -> &'static CStr;
 }
@@ -137,8 +137,16 @@ impl Host {
 }
 
 impl Instance for Host {
-    fn set_controls(&mut self, value: f32) {
-        self.controls.fill(value);
+    fn run_extreme_controls(&mut self, x: &[f32]) {
+        for value in [-1e9, 1e9] {
+            self.activate();
+            for block in x.as_chunks::<BLOCK>().0 {
+                // Each time, as a run writes the output controls again.
+                self.controls.fill(value);
+                let y = self.run(block);
+                assert!(y.iter().all(|v| v.is_finite()), "controls at {value}");
+            }
+        }
     }
 
     fn activate(&mut self) {
@@ -337,18 +345,8 @@ pub fn hostile_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl
             host.run(block);
         }
         assert!(HITS.get() > hits, "the model stopped running");
+        host.run_extreme_controls(&speech);
         assert!(fault_files().is_empty(), "the instance failed");
-        drop(host);
-        for value in [-1e9, 1e9] {
-            let mut host = new();
-            for block in speech.as_chunks::<BLOCK>().0 {
-                // Each time, as a run writes the output controls again.
-                host.set_controls(value);
-                let y = host.run(block);
-                assert!(y.iter().all(|v| v.is_finite()), "controls at {value}");
-            }
-            assert!(fault_files().is_empty(), "controls at {value}");
-        }
     });
 }
 
