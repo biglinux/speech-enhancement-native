@@ -221,7 +221,7 @@ target/release/dfn3_cli bench
 It uses the embedded weights; `DFN3_WEIGHTS` at build time embeds another blob.
 `denoise` takes optional post-filter beta, attenuation limit, Min SNR gate,
 Skip-all and Skip-DF values after the file names. The input must be 48 kHz mono,
-16-bit PCM or 32-bit float.
+16-bit PCM or 32-bit float; the output has its length, each sample in its place.
 
 `deepfilternet3/dfn3-ladspa/fuzz` (nightly toolchain, outside the workspace)
 fuzzes the plugin's `run()` as a host drives it, with any block size, in-place
