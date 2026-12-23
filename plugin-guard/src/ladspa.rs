@@ -226,6 +226,10 @@ pub unsafe extern "C" fn activate<P: Plugin>(h: Handle) {
             plugin.reset();
             report_latency(plugin);
         });
+        if guarded.healthy().is_none() {
+            // SAFETY: as above.
+            unsafe { report_failure(guarded.plugin()) };
+        }
     }
 }
 
@@ -238,6 +242,17 @@ unsafe fn report_latency<P: Plugin>(plugin: &mut P) {
     unsafe {
         let latency = plugin.latency() as f32;
         report(plugin.ports()[P::LATENCY], latency);
+    }
+}
+
+/// Writes what the control outputs of a failed instance read.
+///
+/// # Safety
+/// Every connected control port holds one float.
+unsafe fn report_failure<P: Plugin>(plugin: &mut P) {
+    for &(port, value) in P::FAILED {
+        // SAFETY: the caller's contract; no other borrow of the port is alive.
+        unsafe { report(plugin.ports()[port], value) };
     }
 }
 
@@ -271,10 +286,9 @@ pub unsafe extern "C" fn run<P: Plugin>(h: Handle, n: c_ulong) {
         },
         |plugin| {
             // SAFETY: as above.
-            unsafe { pass_through(input, output, n) };
-            for &(port, value) in P::FAILED {
-                // SAFETY: as above; no other borrow of the port is alive.
-                unsafe { report(plugin.ports()[port], value) };
+            unsafe {
+                pass_through(input, output, n);
+                report_failure(plugin);
             }
         },
     );
@@ -354,6 +368,26 @@ mod tests {
             cleanup::<Copies>(h);
         }
         assert_eq!((fault, output), (1.0, input));
+    }
+
+    /// A host may keep the port's float from an instance before.
+    #[test]
+    fn failed_instance_activates_without_latency() {
+        let (mut input, mut output) = ([PANIC; 4], [0.0f32; 4]);
+        let mut latency = -1.0f32;
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 4])));
+        // SAFETY: a live handle until its cleanup, and the buffers hold 4 samples.
+        unsafe {
+            // No fault file: BigSound watches the folder of the session's.
+            crate::instance::<Copies>(h).unwrap().runtime_dir = None;
+            connect_port::<Copies>(h, INPUT as c_ulong, input.as_mut_ptr());
+            connect_port::<Copies>(h, OUTPUT as c_ulong, output.as_mut_ptr());
+            run::<Copies>(h, 4);
+            connect_port::<Copies>(h, DELAY as c_ulong, &raw mut latency);
+            activate::<Copies>(h);
+            cleanup::<Copies>(h);
+        }
+        assert_eq!(latency, 0.0);
     }
 
     #[test]
