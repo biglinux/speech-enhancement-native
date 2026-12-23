@@ -203,6 +203,18 @@ impl dfn3_plugin::Network for Dfn3Network {
         convp.reset();
     }
 
+    fn state_is_finite(&self) -> bool {
+        [
+            &self.enc_h,
+            &self.erb0_h,
+            &self.erb1_h,
+            &self.df0_h,
+            &self.df1_h,
+        ]
+        .into_iter()
+        .all(|h| ops::all_finite(h))
+    }
+
     fn infer(
         &mut self,
         feat_erb: &[f32; NB_ERB],

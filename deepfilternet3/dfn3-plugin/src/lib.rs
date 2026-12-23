@@ -58,6 +58,9 @@ pub trait Network {
     fn embedded() -> Self;
     /// Returns the network's state to what `embedded` gives, without allocating.
     fn reset(&mut self);
+    /// Whether every recurrent state is finite. The SIMD GRU gates and quantized layers
+    /// turn a NaN state into a finite output, so the output alone does not tell.
+    fn state_is_finite(&self) -> bool;
     /// Runs the encoder and both decoders on one hop's features: fills the ERB mask
     /// and the deep-filter coefficients and returns the local SNR estimate in dB.
     fn infer(
@@ -374,7 +377,8 @@ impl<N: Network> Denoiser<N> {
     /// speech, so the output is always finite.
     pub fn process(&mut self, input: &[f32; HOP], out: &mut [f32; HOP]) {
         self.enhance(input, out);
-        if !self.lsnr.is_finite() || out.iter().any(|v| !v.is_finite()) {
+        let finite = self.lsnr.is_finite() && ops::all_finite(out) && self.net.state_is_finite();
+        if !finite {
             self.reset();
             for (y, &x) in out.iter_mut().zip(input) {
                 *y = plugin_guard::input_sample(x);
@@ -557,14 +561,21 @@ mod tests {
 
     /// Keeps the spectrum, its deep filter reading only the oldest tap: the
     /// longest the engine holds a sound.
-    struct OldestTap;
+    struct OldestTap {
+        poisoned: bool,
+    }
 
     impl Network for OldestTap {
         const LOOKAHEAD: usize = 2;
         fn embedded() -> Self {
-            Self
+            Self { poisoned: false }
         }
-        fn reset(&mut self) {}
+        fn reset(&mut self) {
+            self.poisoned = false;
+        }
+        fn state_is_finite(&self) -> bool {
+            !self.poisoned
+        }
         fn infer(
             &mut self,
             _: &[f32; NB_ERB],
@@ -579,6 +590,19 @@ mod tests {
             }
             0.0
         }
+    }
+
+    /// A state that turned non-finite behind a finite output starts the engine over.
+    #[test]
+    fn poisoned_state_resets_engine() {
+        let mut e = Denoiser::<OldestTap>::new();
+        let (input, mut out) = ([0.25; HOP], [0.0; HOP]);
+        e.process(&input, &mut out);
+        assert_ne!(out, input, "a healthy hop");
+        e.net.poisoned = true;
+        e.process(&input, &mut out);
+        assert_eq!(out, input, "the hop that found the state");
+        assert!(!e.net.poisoned, "the network was not reset");
     }
 
     /// A sound too quiet to keep the engine awake, at the end of the last hop
