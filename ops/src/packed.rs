@@ -7,6 +7,9 @@ use crate::simd_levels;
 
 /// `y[r] = (Σj w[r,j] · q[j]) · s[r] · sx` over a pair-packed `rows × cols`
 /// matrix: `rows` a multiple of 8, `cols` even and at most 1024.
+///
+/// # Panics
+/// If the dimensions break the bounds above or a slice is shorter than they need.
 pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usize, cols: usize) {
     assert!(
         rows > 0 && rows.is_multiple_of(8) && cols > 0 && cols.is_multiple_of(2) && cols <= 1024
@@ -74,6 +77,12 @@ pub fn matmul(
         ys >= rows && qs >= cols && s.len() >= rows && w.len() >= crate::matrix_len(rows, cols)
     );
     if n == 0 {
+        return;
+    }
+    if n == 1 {
+        // Its tile keeps 64 accumulators where a batch's keep 16, and one vector
+        // shares no weight load.
+        matvec(y, w, s, q, sx[0], rows, cols);
         return;
     }
     assert!(y.len() >= crate::batch_span(n, ys, rows) && q.len() >= crate::batch_span(n, qs, cols));
