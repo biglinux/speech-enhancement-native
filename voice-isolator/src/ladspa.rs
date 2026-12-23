@@ -3,8 +3,9 @@
 //! until the first output sample is final. A change of the look-ahead port
 //! starts the stream again at the new latency. The first five ports are
 //! DPDFNet's, so a host drives either plugin through the same ones.
-//! No initialization, locks, files, logging, worker waits or allocations in
-//! run() once the stream's buffers have grown to the host's block.
+//! No initialization, files or allocations in run() once the stream's buffers have
+//! grown to the host's block. It does wait, for the network's other threads or for
+//! the GPU, so an audio thread takes the deferred labels.
 
 use crate::{LOOKAHEADS, Model, Stream};
 use ops::DenormalGuard;

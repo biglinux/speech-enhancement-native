@@ -867,7 +867,7 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 /// Returns the heap freed so far to the system. glibc raises its mmap
 /// threshold after a large free, so a model's weights and buffers freed by
 /// a plugin would otherwise stay in its host for good. It walks the whole
-/// heap: call it on the host's main thread, after a model goes.
+/// heap: call it off the audio thread, after a model or its weights go.
 pub fn release_freed() {
     // SAFETY: malloc_trim only releases free memory and is thread-safe.
     #[expect(clippy::disallowed_methods, reason = "the owner of the call")]
