@@ -75,7 +75,9 @@ impl Enrollment {
                 }
                 Err(e) => {
                     if !told {
-                        log(&format!("cannot enroll the voice, trying on: {e}"));
+                        log(&format!(
+                            "cannot enroll the voice yet, trying again with more speech: {e}"
+                        ));
                         told = true;
                     }
                     self.state.store(COLLECTING, Ordering::Release);

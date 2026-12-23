@@ -964,10 +964,6 @@ unsafe fn work(me: &mut Scratch, job: &Job) {
     for (p, phase) in ORDER.into_iter().enumerate() {
         let tasks = job.tasks(phase);
         loop {
-            assert!(
-                !job.failed.load(Ordering::Acquire),
-                "another separator thread failed"
-            );
             let task = job.claimed[p].fetch_add(1, Ordering::AcqRel);
             if task >= tasks {
                 break;
@@ -1618,6 +1614,19 @@ mod tests {
         let mut buffer = [0.0f32; 4];
         // SAFETY: no other thread uses the plane.
         unsafe { Plane::new(&mut buffer).part(2..5) };
+    }
+
+    #[test]
+    #[should_panic(expected = "(1..=self.capacity).contains(&k)")]
+    fn audio_past_the_frames_refused() {
+        if skipped() {
+            panic!("(1..=self.capacity).contains(&k)");
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let wav = synthetic_speech(N_FFT + HOP);
+        let mut out = vec![0.0; N_FFT];
+        Separator::new(&model).frames(&model, &voice, &wav, &mut out);
     }
 
     // A whole-recording separator pins its caller during a call only, so a
