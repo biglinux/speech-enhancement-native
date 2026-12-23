@@ -279,8 +279,9 @@ cargo run --release -p gtcrn-aec --example aec_run -- \
     gtcrn-aec/model/localvqe-pi-aec-v1-49k-f32.gguf mic.f32 ref.f32 out.f32
 ```
 
-Inputs are raw 16 kHz mono f32; `AEC_STREAM=1` selects the streaming path the
-plugin uses.
+Inputs are raw 16 kHz mono f32. The output has the microphone's length, silent past
+the end of a shorter reference. `AEC_STREAM=1` selects the streaming path the plugin
+uses.
 
 ### Reference dump
 
