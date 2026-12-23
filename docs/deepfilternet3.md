@@ -41,9 +41,9 @@ but it already spends under 2% of a core on DeepFilterNet3.
 - Replaces NaN/Inf and subnormal input samples with silence and clamps samples
   beyond ±8 (+18 dBFS), so a corrupt sample cannot poison the network state. A
   non-finite control value counts as unconnected.
-- Checks every hop: one whose output or LSNR is not finite resets the engine and
-  passes that hop's input through, so the output is always finite and the
-  network starts over instead of staying poisoned.
+- Checks every hop: one that leaves a non-finite output, LSNR or carried state
+  resets the engine and passes that hop's input through, so the output is always
+  finite and the network starts over instead of staying poisoned.
 - Catches a panic at every entry point (`plugin-guard`): the instance then
   passes its input through unprocessed until `cleanup`, reports 0 on `latency`
   and keeps a fault file for BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`.

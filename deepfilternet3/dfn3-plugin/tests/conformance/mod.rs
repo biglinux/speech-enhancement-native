@@ -723,10 +723,50 @@ fn unconnected_controls_follow_hints() {
     assert!(unconnected == connected);
 }
 
+/// A control that loses its value or its connection while running reads as its
+/// default from that block on.
+#[test]
+fn lost_controls_return_to_defaults() {
+    let input = noisy_speech();
+    let (before, after) = input.split_at(48_000 * 3 / 2);
+    let set = [
+        (ATTEN, 6.0),
+        (MIN_DB, 0.0),
+        (DEPTH, 0.0),
+        (POST_FILTER, 1.0),
+        (VOICE_GATE, 10.0),
+        (VOICE_SENSITIVITY, 5.0),
+    ];
+    let end = |lose: &dyn Fn(&mut Run, usize, c_ulong)| {
+        let mut run = Run::new(&set);
+        run.activate();
+        run.process(before, 480, false);
+        for (k, &(port, _)) in set.iter().enumerate() {
+            lose(&mut run, k, port);
+        }
+        run.process(after, 480, false)
+    };
+    let defaults = end(&|run, k, port| run.controls[k] = hint_default(port));
+    assert!(
+        end(&|_, _, _| {}) != defaults,
+        "the settings change nothing"
+    );
+    assert!(
+        end(&|run, k, _| run.controls[k] = f32::NAN) == defaults,
+        "NaN"
+    );
+    let disconnected = end(&|run, _, port| {
+        let connect = run.d.connect_port.expect("the descriptor has connect_port");
+        // SAFETY: `h` is live, and null disconnects the port.
+        unsafe { connect(run.h, port, std::ptr::null_mut()) };
+    });
+    assert!(disconnected == defaults, "disconnected");
+}
+
 #[test]
 fn engine_defaults_match_port_defaults() {
-    // A host that leaves a control unconnected gets the engine's value, one that
-    // applies the hints gets the hint's: both must be the same setting.
+    // The plugin runs an unconnected control at its hint's default, the engine alone
+    // at its own: both must be the same setting.
     let e = Denoiser::<Net>::new();
     assert_eq!(e.min_db, hint_default(MIN_DB));
     assert_eq!(e.max_db_erb, hint_default(MAX_DB_ERB));

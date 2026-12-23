@@ -377,7 +377,11 @@ impl<N: Network> Denoiser<N> {
     /// speech, so the output is always finite.
     pub fn process(&mut self, input: &[f32; HOP], out: &mut [f32; HOP]) {
         self.enhance(input, out);
-        let finite = self.lsnr.is_finite() && ops::all_finite(out) && self.net.state_is_finite();
+        let finite = self.lsnr.is_finite()
+            && ops::all_finite(out)
+            && ops::all_finite(&self.erb_norm)
+            && ops::all_finite(&self.unit_norm)
+            && self.net.state_is_finite();
         if !finite {
             self.reset();
             for (y, &x) in out.iter_mut().zip(input) {
@@ -599,10 +603,19 @@ mod tests {
         let (input, mut out) = ([0.25; HOP], [0.0; HOP]);
         e.process(&input, &mut out);
         assert_ne!(out, input, "a healthy hop");
-        e.net.poisoned = true;
-        e.process(&input, &mut out);
-        assert_eq!(out, input, "the hop that found the state");
-        assert!(!e.net.poisoned, "the network was not reset");
+        let poisons: [fn(&mut Denoiser<OldestTap>); 3] = [
+            |e| e.net.poisoned = true,
+            |e| e.erb_norm[3] = f32::NAN,
+            |e| e.unit_norm[7] = f32::INFINITY,
+        ];
+        for (state, poison) in poisons.into_iter().enumerate() {
+            poison(&mut e);
+            e.process(&input, &mut out);
+            assert_eq!(out, input, "state {state}: the hop that found it");
+            assert!(!e.net.poisoned, "state {state}: the network was not reset");
+            e.process(&input, &mut out);
+            assert_ne!(out, input, "state {state}: a hop after the reset");
+        }
     }
 
     /// A sound too quiet to keep the engine awake, at the end of the last hop

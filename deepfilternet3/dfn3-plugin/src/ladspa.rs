@@ -114,6 +114,21 @@ static PORT_HINTS: [Hint; PORT_COUNT] = {
     h
 };
 
+/// What each control reads as while unconnected or not finite: its hint's default.
+const DEFAULTS: [f32; PORT_COUNT] = {
+    let mut defaults = [0.0; PORT_COUNT];
+    let mut port = 0;
+    while port < PORT_COUNT {
+        if PORT_DESCRIPTORS[port] == PORT_INPUT | PORT_CONTROL {
+            defaults[port] = PORT_HINTS[port]
+                .default_value()
+                .expect("a control's hint has a default");
+        }
+        port += 1;
+    }
+    defaults
+};
+
 /// The descriptor of a plugin over network `N`. Label, name and unique ID are what
 /// hosts store in their configurations; they must never change.
 pub const fn descriptor<N: Network>(
@@ -199,9 +214,7 @@ impl<N: Network> Instance<N> {
     /// gives a host.
     fn setting(&self, port: usize) -> f32 {
         // SAFETY: a connected port points at host control storage valid during run().
-        unsafe { control(self.ports[port]) }
-            .or(PORT_HINTS[port].default_value())
-            .expect("a control's hint has a default")
+        unsafe { control(self.ports[port]) }.unwrap_or(DEFAULTS[port])
     }
 
     /// Applies the control ports for a run of `n` samples and writes the latency
