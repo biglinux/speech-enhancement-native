@@ -663,6 +663,10 @@ fn wait(fence: &OwnedFd, timeout: i32) -> Result<(), String> {
 
 impl Drop for Commands {
     fn drop(&mut self) {
+        // Outside the lock, which other streams submit through.
+        if let Some(fd) = &self.late {
+            let _ = wait(fd, TIMEOUT_MS);
+        }
         // SAFETY: the handles are this value's own; the wait covers work a
         // failed `submit` left running.
         unsafe {

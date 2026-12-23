@@ -294,7 +294,7 @@ ones.
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `Attenuation Limit (dB)` | control in | 0 to 100: the output is the voice and what the model removes that many dB down. 100 (default) keeps the voice alone, 0 passes the input; read every run, without a ramp |
 | 3 `latency` | control out | 2047 + 480 × look-ahead frames: 3007 samples (62.6 ms) at 20 ms |
-| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate` |
+| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate`, or, when the driver lost the GPU, until the process has cleaned up every instance on it |
 | 5 `Look-ahead (0 none, 1 20 ms, 2 40 ms)` | control in | 1 by default. A change starts the stream again at the new latency |
 | 6 `Pause in silence` | control in | 0 by default. On, from 0.5, the network [rests while nobody speaks](#pause-in-silence); read every run |
 

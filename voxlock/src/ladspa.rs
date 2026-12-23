@@ -750,8 +750,8 @@ const BEHIND: usize = 2880;
 /// `h` is a live handle from `instantiate`, used by the calling worker alone.
 unsafe fn before_run(h: Handle, overdue: usize) {
     // SAFETY: the caller's contract.
-    if let Some(guarded) = unsafe { plugin_guard::instance::<Instance>(h) } {
-        let instance = guarded.plugin();
+    let guarded = unsafe { plugin_guard::instance::<Instance>(h) };
+    if let Some(instance) = guarded.and_then(|g| g.healthy()) {
         if !instance.on_worker {
             instance.on_worker = true;
             instance.stream.allow_blocking();

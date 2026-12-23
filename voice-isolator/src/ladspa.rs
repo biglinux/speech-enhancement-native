@@ -263,8 +263,9 @@ unsafe extern "C" fn instantiate_vulkan(_: *const Descriptor, rate: c_ulong) -> 
 /// `h` is a live handle from `instantiate`.
 unsafe fn before_run(h: Handle, _overdue: usize) {
     // SAFETY: the caller's contract.
-    if let Some(i) = unsafe { plugin_guard::instance::<Instance>(h) } {
-        i.plugin().stream.allow_blocking();
+    let guarded = unsafe { plugin_guard::instance::<Instance>(h) };
+    if let Some(instance) = guarded.and_then(|g| g.healthy()) {
+        instance.stream.allow_blocking();
     }
 }
 

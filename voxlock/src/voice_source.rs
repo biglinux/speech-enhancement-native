@@ -59,7 +59,9 @@ impl Enrollment {
                         // A failed save leaves the next stream the voice another
                         // instance saved, or none to enroll again.
                         Keep::File(path) => {
-                            if let Err(e) = save_voice(path, sample) {
+                            if let Err(e) = save_voice(path, sample)
+                                && e.kind() != std::io::ErrorKind::AlreadyExists
+                            {
                                 let path = path.display();
                                 log(&format!("cannot save the voice to {path}: {e}"));
                             }
@@ -121,7 +123,8 @@ pub(crate) fn voice_source(
     let data_home = data_home
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| home.map(|h| Path::new(&h).join(".local/share")));
+        .or_else(|| home.map(|h| Path::new(&h).join(".local/share")))
+        .filter(|p| p.is_absolute());
     let Some(data_home) = data_home else {
         return Ok(VoiceSource::Heard(Keep::Nowhere));
     };
@@ -146,17 +149,16 @@ pub(crate) fn save_voice(path: &Path, sample: &[f32]) -> std::io::Result<()> {
     let n = SAVES.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_added_extension(format!("{}-{n}.tmp", std::process::id()));
     let bytes: Vec<u8> = sample.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let written = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(&bytes)?;
-            // A link can reach the disk before the bytes: after a power cut the voice
-            // would be an empty file, which every later stream refuses.
-            f.sync_data()
-        })
+        .open(&tmp)?;
+    // A link can reach the disk before the bytes: after a power cut the voice would
+    // be an empty file, which every later stream refuses.
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_data())
         .and_then(|()| std::fs::hard_link(&tmp, path));
     let _ = std::fs::remove_file(&tmp);
     written
@@ -202,10 +204,12 @@ mod tests {
             Ok(VoiceSource::Heard(Keep::File(path)))
                 if path == home.join(".local/share/voxlock-native/voice.f32")
         ));
-        assert!(matches!(
-            voice_source(None, None, None),
-            Ok(VoiceSource::Heard(Keep::Nowhere))
-        ));
+        for home in [None, Some("".into()), Some("relative".into())] {
+            assert!(matches!(
+                voice_source(None, None, home),
+                Ok(VoiceSource::Heard(Keep::Nowhere))
+            ));
+        }
         save_voice(&saved, &[0.25; 8]).unwrap();
         assert!(matches!(
             voice_source(None, set(&dir), None),
