@@ -639,7 +639,7 @@ impl Commands {
     }
 }
 
-/// Sleeps until `fence` is signaled, `timeout` ms at most.
+/// Sleeps until `fence` is signaled, `timeout` ms at most unless it is negative.
 fn wait(fence: &OwnedFd, timeout: i32) -> Result<(), String> {
     let mut wait = libc::pollfd {
         fd: fence.as_raw_fd(),
@@ -663,21 +663,15 @@ fn wait(fence: &OwnedFd, timeout: i32) -> Result<(), String> {
 
 impl Drop for Commands {
     fn drop(&mut self) {
-        // Outside the lock, which other streams submit through.
+        // Without a limit: the work still uses the handles and the buffers. A lost
+        // device signals it too.
         if let Some(fd) = &self.late {
-            let _ = wait(fd, TIMEOUT_MS);
+            let _ = wait(fd, -1);
         }
-        // SAFETY: the handles are this value's own; the wait covers work a
-        // failed `submit` left running.
+        // SAFETY: the handles are this value's own, and no work uses them: `submit`
+        // waited for all but the late one.
         unsafe {
             let d = &self.device.device;
-            let _queue = self
-                .device
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // A lost device has no work left to wait for.
-            let _ = d.device_wait_idle();
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
         }
