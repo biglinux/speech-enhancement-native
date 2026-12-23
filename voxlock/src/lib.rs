@@ -188,8 +188,11 @@ impl Model {
     }
 }
 
-/// Refuses `audio`, named `what`, unless every sample is a number up to [`MAX_SAMPLE`].
-fn check_samples(what: &str, audio: &[f32]) -> Result<(), String> {
+/// Refuses `audio`, named `what`, unless every sample is a number up to ±1e10.
+///
+/// # Errors
+/// If a sample is not, with its index.
+pub fn check_samples(what: &str, audio: &[f32]) -> Result<(), String> {
     match audio
         .iter()
         .position(|v| !v.is_finite() || v.abs() > MAX_SAMPLE)

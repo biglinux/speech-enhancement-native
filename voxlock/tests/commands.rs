@@ -1,4 +1,5 @@
 //! The commands' arguments: what they refuse, and with which status.
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 const BUNDLE: &str = env!("CARGO_BIN_EXE_voxlock-bundle");
@@ -19,6 +20,26 @@ fn run(tool: &str, args: &str) -> (i32, String) {
         out.status.code().expect("an exit status"),
         String::from_utf8_lossy(&output).into_owned(),
     )
+}
+
+#[test]
+fn bad_sample_is_the_calls() {
+    let mut call = vec![0.1f32; 3 * 16_000];
+    call[7] = f32::NAN;
+    let bytes: Vec<u8> = call.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut tool = Command::new(ISOLATE)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("VOXLOCK_NATIVE_MODEL", "/nonexistent/model")
+        .spawn()
+        .expect("the command runs");
+    let mut stdin = tool.stdin.take().expect("a piped stdin");
+    stdin.write_all(&bytes).expect("the command reads it whole");
+    drop(stdin);
+    let out = tool.wait_with_output().expect("the command ends");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("the call holds NaN at sample 7"), "{said}");
 }
 
 /// Guards: contract: the exit status and what stderr or stdout says.

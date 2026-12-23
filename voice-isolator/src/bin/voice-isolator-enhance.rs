@@ -20,6 +20,10 @@ usage: voice-isolator-enhance [--model FILE] [--lookahead MS] [--threads N] [--p
   --vulkan        run the network on the GPU, on one thread
   --vulkan-device print the GPU --vulkan runs on; without one, say why and exit 1";
 
+/// The largest sample taken for audio; one near `f32`'s own limit overflows the
+/// spectrum.
+const MAX_SAMPLE: f32 = 1e10;
+
 /// Samples read at once: one second.
 const CHUNK: usize = voice_isolator::SAMPLE_RATE;
 
@@ -111,14 +115,15 @@ fn enhance(options: &Options) -> Result<(), String> {
             samples.clear();
             for b in bytes[..whole].as_chunks::<4>().0 {
                 let v = f32::from_le_bytes(*b);
-                if !v.is_finite() {
-                    return Err("stdin holds a non-finite sample".into());
+                if !v.is_finite() || v.abs() > MAX_SAMPLE {
+                    return Err(format!("stdin holds the sample {v:e}, which is no audio"));
                 }
                 samples.push(v);
             }
             bytes.copy_within(whole..filled, 0);
             filled -= whole;
             stream.push(&model, &samples, &mut out);
+            check_gpu(&stream)?;
             write(&mut out)?;
         }
         if n == 0 {
@@ -126,6 +131,7 @@ fn enhance(options: &Options) -> Result<(), String> {
                 return Err("stdin ends inside a sample".into());
             }
             stream.flush(&model, &mut out);
+            check_gpu(&stream)?;
             write(&mut out)?;
             break;
         }
@@ -134,6 +140,15 @@ fn enhance(options: &Options) -> Result<(), String> {
         .lock()
         .flush()
         .map_err(|e| format!("stdout: {e}"))
+}
+
+/// The stream passes the input dry once its GPU failed, which keeps a call alive
+/// but would leave a recording half cleaned.
+fn check_gpu(stream: &voice_isolator::Stream) -> Result<(), String> {
+    if stream.failed() {
+        return Err("the GPU failed, so the rest of the recording is not written".into());
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
