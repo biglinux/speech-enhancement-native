@@ -91,8 +91,8 @@ pub unsafe extern "C" fn dpdfnet_native_process(
     }
     if audio.faulted() { -2 } else { 0 }
 }
-/// 0; -1 for a null pointer, with `output` left alone; -2 when the output is not finite
-/// or the handle failed, which leaves zeros in `output`.
+/// 0; -1 for a null pointer, with `output` left alone; -2 when the result is not finite,
+/// with it in `output`, or when the handle has failed, with zeros there until reset().
 /// # Safety
 /// Buffers cover 962 floats, disjoint or exactly identical. Spectrum test API;
 /// do not mix spectrum calls and audio calls without reset().
@@ -112,6 +112,11 @@ pub unsafe extern "C" fn dpdfnet_native_spectrum(
     let mut spec = [0.0f32; BINS * 2];
     // SAFETY: `input` covers BINS * 2 floats; `spec` is a local array.
     unsafe { std::ptr::copy_nonoverlapping(input, spec.as_mut_ptr(), BINS * 2) };
+    if audio.faulted() {
+        // SAFETY: `output` covers BINS * 2 floats.
+        unsafe { std::ptr::write_bytes(output, 0, BINS * 2) };
+        return -2;
+    }
     let _denormals = DenormalGuard::new();
     let finite = no_unwind(None, || {
         // The reference has no input floor.
@@ -204,6 +209,24 @@ mod tests {
                     "{case:?}"
                 );
             }
+            dpdfnet_native_destroy(h);
+        }
+    }
+
+    #[test]
+    fn failed_handle_gives_zeros_until_reset() {
+        let input = [0.5f32; BINS * 2];
+        let mut output = [1.0f32; BINS * 2];
+        // SAFETY: the buffers cover the floats each call asks for, and the handle is
+        // live until it is destroyed once.
+        unsafe {
+            let h = dpdfnet_native_create(MODEL);
+            (*h.cast::<AudioProcessor>()).latch_fault();
+            let o = output.as_mut_ptr();
+            assert_eq!(dpdfnet_native_spectrum(h, input.as_ptr(), o), -2);
+            assert_eq!(output, [0.0; BINS * 2]);
+            dpdfnet_native_reset(h);
+            assert_eq!(dpdfnet_native_spectrum(h, input.as_ptr(), o), 0);
             dpdfnet_native_destroy(h);
         }
     }

@@ -25,8 +25,8 @@ int32_t dpdfnet_native_process(void *handle, const float *input, float *output,
  * Do not mix this diagnostic interface with PCM processing without reset().
  * It runs the model as Ceva's, without the -80 dBFS floor PCM processing hears.
  * Returns 0 on success, -1 for null argument, -2 when the result is not finite.
- * An internal failure also returns -2, zeroes the output and latches the fault
- * that dpdfnet_native_process reports until reset().
+ * An internal failure latches a fault: both calls then return -2 and zero the
+ * output until reset().
  */
 int32_t dpdfnet_native_spectrum(void *handle, const float *input, float *output);
 /* Intermediate values of the last processed frame, for reference comparison.
