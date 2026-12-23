@@ -136,6 +136,12 @@ impl GccEstimator {
         self.next_step = None;
     }
 
+    /// Whether the evidence is finite; a NaN in the cross spectrum reaches the
+    /// confidence of the next estimate.
+    pub fn is_finite(&self) -> bool {
+        self.gcc_maxrms.is_finite() && self.estimate.confidence.is_finite()
+    }
+
     pub fn busy(&self) -> bool {
         self.next_step.is_some()
     }
@@ -349,5 +355,19 @@ mod tests {
             "{}",
             gcc.estimate.confidence
         );
+    }
+
+    #[test]
+    fn broken_evidence_shows() {
+        let window = [0.1f32; G_WIN];
+        let mut gcc = GccEstimator::new();
+        gcc.gcc_sr[100] = f32::NAN;
+        assert!(gcc.start([&window, &[]], [&window, &[]], LOCK_AFTER));
+        assert!(gcc.advance(STEPS).is_some());
+        assert!(!gcc.is_finite());
+        gcc.reset();
+        assert!(gcc.is_finite());
+        gcc.gcc_maxrms = f32::INFINITY;
+        assert!(!gcc.is_finite());
     }
 }
