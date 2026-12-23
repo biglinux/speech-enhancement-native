@@ -343,7 +343,7 @@ impl Engine {
                 // The PipeWire log, as for a fault; a failed write must not abort.
                 let _ = writeln!(
                     std::io::stderr(),
-                    "spa-aec-gtcrn: cannot leave the late reference notice {}: {error}",
+                    "spa_aec_gtcrn: cannot leave the late reference notice {}: {error}",
                     path.display()
                 );
             }
@@ -477,7 +477,7 @@ impl Drop for Engine {
         {
             let _ = writeln!(
                 std::io::stderr(),
-                "spa-aec-gtcrn: cannot remove {}: {error}",
+                "spa_aec_gtcrn: cannot remove {}: {error}",
                 path.display()
             );
         }

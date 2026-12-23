@@ -26,7 +26,7 @@ def main() -> None:
     p.add_argument("--quantized-reference", action="store_true")
     p.add_argument("--atol", type=float, default=5e-4)
     p.add_argument("--rtol", type=float, default=5e-4)
-    p.add_argument("--report", type=Path, default=Path("comparison.json"))
+    p.add_argument("--report", type=Path, help="Also write the results to this file")
     a = p.parse_args()
     if a.frames < 8:
         p.error("use at least eight frames to exercise delayed paths")
@@ -138,8 +138,8 @@ def main() -> None:
         checkpoint_sha256=manifest["checkpoint_sha256"],
         layers=rows,
     )
-    a.report.parent.mkdir(parents=True, exist_ok=True)
-    a.report.write_text(json.dumps(report, indent=2) + "\n")
+    if a.report:
+        a.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     raise SystemExit(0 if report["passed"] else 1)
 

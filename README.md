@@ -39,6 +39,8 @@ sudo pacman -S deepfilternet3-native
   blocks of any size.
 - **CPU.** They run on any x86-64 CPU, except VoxLock and the Voice Isolator, which
   need AVX2 and FMA.
+- **Limiter.** It holds peaks under `Ceiling (dB)` (-20 to 0, default -5), looks
+  ahead 3 ms and lets the gain recover over `Release (s)` (0.01 to 2, default 1.5).
 - **Voice gate.** DeepFilterNet3, DPDFNet and `voxlock_native_raw` can attenuate the
   output while nobody speaks, with Silero or FireRedVAD as the detector
   ([details](docs/deepfilternet3.md#voice-gate)). It is on by default in

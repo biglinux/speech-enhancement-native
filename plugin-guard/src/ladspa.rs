@@ -251,3 +251,30 @@ pub unsafe extern "C" fn cleanup<P: Plugin>(h: Handle) {
     // SAFETY: the caller's contract.
     unsafe { crate::cleanup::<P>(h) };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The values are `ladspa.h`'s, by the numbers of its `LADSPA_HINT_DEFAULT_*`.
+    #[test]
+    fn hint_defaults_follow_ladspa_h() {
+        for (default, expected) in [
+            (0x0, None),
+            (0x40, Some(-20.0)),
+            (0x80, Some(-10.0)),
+            (0xC0, Some(0.0)),
+            (0x100, Some(10.0)),
+            (0x140, Some(20.0)),
+            (0x200, Some(0.0)),
+            (0x240, Some(1.0)),
+            (0x280, Some(100.0)),
+            (0x2C0, Some(440.0)),
+        ] {
+            let hint = Hint::bounded(default, -20.0, 20.0);
+            assert_eq!(hint.default_value(), expected, "default {default:#x}");
+        }
+        let gate = Hint::bounded(HINT_DEFAULT_MIDDLE, 0.0, 80.0);
+        assert_eq!(gate.default_value(), Some(40.0));
+    }
+}

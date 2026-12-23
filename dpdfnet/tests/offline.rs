@@ -1,13 +1,8 @@
 //! The offline pipeline against the plugin, with the shipped model or the
 //! bundle in DPDFNET_TEST_MODEL.
-use dpdfnet_native::{AudioProcessor, Bundle, audio::LATENCY, offline};
-fn load() -> std::sync::Arc<Bundle> {
-    let dir = std::env::var_os("DPDFNET_TEST_MODEL").map_or_else(
-        || concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16").into(),
-        std::path::PathBuf::from,
-    );
-    Bundle::open(dir).expect("valid model bundle")
-}
+use bundle::load;
+use dpdfnet_native::{AudioProcessor, audio::LATENCY, offline};
+mod bundle;
 fn signal(n: usize, phase: f32) -> Vec<f32> {
     (0..n)
         .map(|i| 0.1 * (i as f32 * 0.077 + phase).sin() + 0.02 * (i as f32 * 0.413).cos())

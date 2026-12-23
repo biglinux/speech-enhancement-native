@@ -424,7 +424,8 @@ mod tests {
     /// outside 200 to 4000 Hz count for a third.
     #[test]
     fn floor_opens_on_excess_or_run() {
-        let cases: [(&str, &[(usize, f32)], bool); 6] = [
+        type Levels<'a> = &'a [(usize, f32)];
+        let cases: [(&str, Levels, bool); 6] = [
             ("nothing over", &[], false),
             ("1 kHz by 2 dB", &[(9, -56.0)], false),
             ("1 kHz by 4 dB", &[(9, -54.0)], true),

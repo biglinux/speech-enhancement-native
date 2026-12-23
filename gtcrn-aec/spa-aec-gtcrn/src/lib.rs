@@ -278,7 +278,7 @@ fn late_notice(instance: usize) -> Option<PathBuf> {
     if let Err(error) = DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
         let _ = writeln!(
             std::io::stderr(),
-            "spa-aec-gtcrn: cannot make {}: {error}",
+            "spa_aec_gtcrn: cannot make {}: {error}",
             dir.display()
         );
         return None;
@@ -287,7 +287,7 @@ fn late_notice(instance: usize) -> Option<PathBuf> {
     if path.as_os_str().len() > LONGEST_NOTICE {
         let _ = writeln!(
             std::io::stderr(),
-            "spa-aec-gtcrn: {} is too long to open without allocating: a late reference goes untold",
+            "spa_aec_gtcrn: {} is too long to open without allocating: a late reference goes untold",
             path.display()
         );
         return None;

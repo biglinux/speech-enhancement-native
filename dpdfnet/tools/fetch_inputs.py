@@ -20,6 +20,11 @@ BLOBS = {
     "model/utils.py": "01d3b8b825f41f52c7851b0538131ad341ce6a5e",
     "LICENSE": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
 }
+# The checkpoint behind the shipped bundle (NOTICE, item 2).
+REVISION = "dd6818d00f50c836fed43a6243ebe49116de5964"
+CHECKPOINTS = {
+    (REVISION, 2): "f4eb984dc80d66d6e417a8d6ad8855b4fd0b559452db1e68950f028234109d5c"
+}
 
 
 def get(url: str, limit: int = 64 * 1024 * 1024) -> bytes:
@@ -38,13 +43,22 @@ def main() -> None:
     p.add_argument("--directory", type=Path, default=Path("inputs"))
     p.add_argument("--depth", choices=(2, 8), type=int, default=2)
     p.add_argument(
-        "--hf-revision", help="40-character commit from Ceva-IP/DPDFNet on Hugging Face"
+        "--hf-revision",
+        default=REVISION,
+        help="40-character commit from Ceva-IP/DPDFNet on Hugging Face",
     )
-    p.add_argument("--checkpoint-sha256", help="Expected checkpoint checksum")
+    p.add_argument(
+        "--checkpoint-sha256",
+        help="Expected checkpoint checksum; needed for any but the shipped model's",
+    )
     p.add_argument("--source-only", action="store_true")
     a = p.parse_args()
-    if a.hf_revision is not None and not re.fullmatch(r"[0-9a-f]{40}", a.hf_revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", a.hf_revision):
         p.error("--hf-revision must be a full 40-character commit SHA")
+    if a.checkpoint_sha256 is None:
+        a.checkpoint_sha256 = CHECKPOINTS.get((a.hf_revision, a.depth))
+    if a.checkpoint_sha256 is None and not a.source_only:
+        p.error("--checkpoint-sha256 is needed for this revision and depth")
     try:
         fetch(a)
     except (OSError, ValueError) as e:
@@ -64,30 +78,21 @@ def fetch(a: argparse.Namespace) -> None:
         target.write_bytes(data)
     if a.source_only:
         return
-    revision = a.hf_revision
-    if revision is None:
-        meta = json.loads(
-            get("https://huggingface.co/api/models/Ceva-IP/DPDFNet", 2 * 1024 * 1024)
-        )
-        revision = meta["sha"]
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("Hugging Face revision must be a full commit SHA")
     filename = f"dpdfnet{a.depth}_48khz_hr.pth"
     data = get(
-        f"https://huggingface.co/Ceva-IP/DPDFNet/resolve/{revision}/checkpoints/{filename}"
+        f"https://huggingface.co/Ceva-IP/DPDFNet/resolve/{a.hf_revision}/checkpoints/{filename}"
     )
     digest = hashlib.sha256(data).hexdigest()
-    if a.checkpoint_sha256 and a.checkpoint_sha256.lower() != digest:
+    if a.checkpoint_sha256.lower() != digest:
         raise ValueError("Checkpoint checksum mismatch")
     target = a.directory / "checkpoints" / filename
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     provenance = dict(
         source_commit=COMMIT,
-        huggingface_revision=revision,
+        huggingface_revision=a.hf_revision,
         checkpoint=filename,
         checkpoint_sha256=digest,
-        independent_checksum_supplied=bool(a.checkpoint_sha256),
     )
     (target.parent / (filename + ".provenance.json")).write_text(
         json.dumps(provenance, indent=2) + "\n"

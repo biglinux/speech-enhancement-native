@@ -128,7 +128,7 @@ pub fn instantiate<P>(
 /// Says on stderr, in one line, why `label` gives no instance. The reason may quote
 /// a path or a file from outside, whose control characters must neither reach a
 /// terminal nor start a line of their own.
-fn refuse(label: &CStr, reason: &str) {
+pub fn refuse(label: &CStr, reason: &str) {
     let line: String = reason
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
