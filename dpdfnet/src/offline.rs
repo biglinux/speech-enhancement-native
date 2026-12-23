@@ -77,10 +77,12 @@ pub fn enhance(
         for channel in 0..channels {
             let (feed_tx, feed_rx) = mpsc::sync_channel(4);
             feeds.push(feed_tx);
-            // Stage threads of every channel take the best CPUs in turn.
+            // Stage threads of every channel take the best CPUs in turn. With one thread
+            // the scheduler places it, so that several files at once do not share a core.
             let pins: Vec<Option<usize>> = (0..groups)
                 .map(|g| match cpus.len() {
                     0 => None,
+                    _ if threads == 1 => None,
                     n => Some(cpus[(channel * groups + g) % n]),
                 })
                 .collect();
