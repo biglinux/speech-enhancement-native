@@ -323,7 +323,7 @@ impl Engine {
     /// and only loading it again realigns the ring, which BigSound does on
     /// the notice. The one file `run` writes, once per start; the path was
     /// made at init, short enough for the open to need no allocation (see
-    /// [`crate::LONGEST_NOTICE`]).
+    /// [`crate::LONGEST_NOTICE`]); only the report of a failed open allocates.
     fn tell_late(&mut self) {
         let Some(path) = &self.late_notice else {
             return;

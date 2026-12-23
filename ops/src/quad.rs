@@ -188,8 +188,9 @@ unsafe fn quantize_avx2(x: &[f32], out: &mut [u8], scale: f32, zero: f32, peak: 
 /// `y[n·ys + r] = ((Σj w[r,j] · q[n·qs + j]) − zero[n] · sums[r]) · s[r] · sx[n]`
 /// over a quad-packed `rows × cols` matrix whose row sums are `sums`: `rows` a
 /// multiple of 8, `cols` of 4 and at most 4096, so the integer sums are exact. The
-/// zero-point term is taken in f64 and the difference rounded once, exact but for
-/// that where |zero| stays below 2²⁴, as a quantizer's does. No value of `q` is above `peak`; without AVX-VNNI, a `peak` above 127 is slow.
+/// zero-point term is taken in f64, exact for any zero point [`quantize_u8`] returns,
+/// and the difference rounded once. No value of `q` is above `peak`; without AVX-VNNI,
+/// a `peak` above 127 is slow.
 ///
 /// # Panics
 /// If the dimensions break the bounds above or a slice is shorter than they need.

@@ -196,7 +196,7 @@ impl Tensors {
     ) -> Result<Int8, String> {
         let q = self.bytes(q_name, "I8", &[rows, cols], 1)?;
         let scale = self.get(&format!("{name}.scale"), &[rows])?;
-        if !scale.iter().all(|s| s.is_finite() && *s > 0.0) || q.contains(&0x80) {
+        if !scale.iter().all(|s| *s > 0.0) || q.contains(&0x80) {
             return Err(format!("tensor {name}: not int8 rows of the engine"));
         }
         Ok(Int8 {

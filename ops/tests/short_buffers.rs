@@ -1,5 +1,5 @@
-//! Every public kernel refuses a buffer one value short of what its dimensions
-//! need: past that check the SIMD paths read and write without bounds.
+//! A kernel refuses a buffer one value short of what its dimensions need: past that
+//! check the SIMD paths read and write without bounds.
 #![expect(
     clippy::disallowed_methods,
     reason = "the test asks whether each call panics"
@@ -92,6 +92,24 @@ fn recurrent_cells_refuse_short_buffers() {
     let hs = 16;
     refuses_short("gru_update", &[3 * hs, 3 * hs, 6 * hs], |l| {
         ops::gru_update(&mut f(hs), &f(l[0]), &f(l[1]), &f(l[2]));
+    });
+    let input = 8;
+    let lengths = [
+        hs,
+        input,
+        3 * hs * input,
+        3 * hs,
+        3 * hs * hs,
+        3 * hs,
+        6 * hs,
+        6 * hs,
+        hs,
+    ];
+    refuses_short("gru_cell_packed", &lengths, |l| {
+        let (h, x, b) = (&mut f(l[0]), &f(l[1]), &f(l[6]));
+        let (wq, ws, rq, rs) = (&vec![1; l[2]], &f(l[3]), &vec![1; l[4]], &f(l[5]));
+        let (scratch, xq16) = (&mut f(l[7]), &mut vec![0; l[8]]);
+        ops::gru_cell_packed(h, x, wq, ws, rq, rs, b, hs, input, scratch, xq16);
     });
     let (nin, nh) = (5, 8);
     let gates = 3 * nh;

@@ -16,10 +16,10 @@
 //! At the panic a failed instance writes `$XDG_RUNTIME_DIR/bigsound/faults/
 //! <pid>-<instance>`, holding its plugin label, and [`cleanup`] removes it.
 //! BigSound reports the files whose process still runs and never reloads a plugin
-//! that failed. The write happens once, on the audio thread, at the panic. With the
-//! notice of a late reference that the echo canceller leaves once per start, it is
-//! all the blocking I/O a `run` does; the panic hook has already done its own on that
-//! thread.
+//! that failed. The write happens once, on the audio thread, at the panic, whose hook
+//! has already written to stderr there. Beside it a `run` on that thread
+//! allocates or does blocking I/O only for a notice it gives once: the echo canceller's
+//! late reference, and the GPU that failed Voice Isolator.
 //!
 //! # Input
 //! [`input_sample`] is all a model sees of a host sample.

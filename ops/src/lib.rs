@@ -266,7 +266,7 @@ impl SimdLevels {
 ///
 /// # Panics
 /// When the span does not fit a `usize`: no slice can hold it.
-pub fn batch_span(count: usize, stride: usize, len: usize) -> usize {
+pub(crate) fn batch_span(count: usize, stride: usize, len: usize) -> usize {
     (count - 1)
         .checked_mul(stride)
         .and_then(|before| before.checked_add(len))
@@ -277,7 +277,7 @@ pub fn batch_span(count: usize, stride: usize, len: usize) -> usize {
 ///
 /// # Panics
 /// When the product does not fit a `usize`.
-pub fn matrix_len(rows: usize, cols: usize) -> usize {
+pub(crate) fn matrix_len(rows: usize, cols: usize) -> usize {
     rows.checked_mul(cols).expect("matrix extents overflow")
 }
 
