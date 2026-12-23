@@ -330,6 +330,7 @@ mod tests {
             controls: &[],
             env: &[],
             recovery_blocks: 100,
+            recovery_error: 0.02,
         }
     }
 

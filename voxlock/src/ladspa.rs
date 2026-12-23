@@ -909,6 +909,7 @@ mod tests {
             controls: &[],
             env: &[],
             recovery_blocks: 10,
+            recovery_error: 0.17,
         }
     }
 

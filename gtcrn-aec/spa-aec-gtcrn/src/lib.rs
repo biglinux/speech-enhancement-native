@@ -773,6 +773,7 @@ mod fault_tests {
             concat!(module_path!(), "::poisoned_state_recovers"),
             &[],
             100,
+            0.02,
             SpaHost::new,
         );
     }

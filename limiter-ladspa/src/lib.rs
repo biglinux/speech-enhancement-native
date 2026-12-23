@@ -292,6 +292,7 @@ mod tests {
             controls: &[],
             env: &[],
             recovery_blocks: 1,
+            recovery_error: 0.08,
         }
     }
 

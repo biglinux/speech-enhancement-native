@@ -429,6 +429,7 @@ mod tests {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16"),
             )],
             recovery_blocks: 100,
+            recovery_error: 0.02,
         }
     }
 

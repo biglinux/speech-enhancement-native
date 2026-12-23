@@ -53,6 +53,9 @@ pub struct Plugin {
     pub env: &'static [(&'static str, &'static str)],
     /// 10 ms blocks after a poisoned one within which the output is normal again.
     pub recovery_blocks: usize,
+    /// Greatest difference from an unpoisoned instance then, as a share of its level:
+    /// above what a restarted model leaves, below what a state still NaN does.
+    pub recovery_error: f32,
 }
 
 /// The host's block: 10 ms at 48 kHz.
@@ -333,12 +336,10 @@ pub fn hostile_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl
 
 /// After NaN poisons the model's recurrent state the output stays finite and is
 /// normal again within `recovery_blocks`: over the next second it differs from an
-/// unpoisoned instance's by less than 17% of its level. A model that restarts lands at
-/// 14% or less, and one whose state stays NaN behind a finite output at 20% or more.
+/// unpoisoned instance's by less than `recovery_error` of its level.
 pub fn poisoned_state_recovers(plugin: &Plugin, test: &str) {
-    poison_contract(test, plugin.env, plugin.recovery_blocks, || {
-        Host::new(plugin)
-    });
+    let (blocks, error) = (plugin.recovery_blocks, plugin.recovery_error);
+    poison_contract(test, plugin.env, blocks, error, || Host::new(plugin));
 }
 
 /// [`poisoned_state_recovers`] for any instance `new` builds.
@@ -346,6 +347,7 @@ pub fn poison_contract<I: Instance>(
     test: &str,
     env: &[(&str, &str)],
     recovery_blocks: usize,
+    recovery_error: f32,
     new: impl Fn() -> I,
 ) {
     in_child(test, env, || {
@@ -376,7 +378,7 @@ pub fn poison_contract<I: Instance>(
             .map(|(p, c)| p - c)
             .collect();
         let error = rms(&difference) / rms(&clean[window]);
-        assert!(error < 0.17, "off the clean output by {error}");
+        assert!(error < recovery_error, "off the clean output by {error}");
         assert!(fault_files().is_empty(), "the instance failed");
     });
 }

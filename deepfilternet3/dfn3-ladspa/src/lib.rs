@@ -589,8 +589,9 @@ fn convt_dw_pw(sio: &mut [f32], scr: &mut [f32], dw: &[f32], pw: &[f32], pb: &[f
 
 #[cfg(test)]
 mod tests {
-    use crate::DESCRIPTOR;
     use crate::plugin_faults::{self, Plugin};
+    use crate::{DESCRIPTOR, Dfn3Network};
+    use dfn3_plugin::Network;
 
     const STARTUP_MS: std::ffi::c_ulong = 8;
 
@@ -601,6 +602,7 @@ mod tests {
             controls: &[(STARTUP_MS, 0.0)],
             env: &[],
             recovery_blocks: 100,
+            recovery_error: 0.08,
         }
     }
 
@@ -618,6 +620,24 @@ mod tests {
             &plugin(),
             concat!(module_path!(), "::hostile_input_stays_finite"),
         );
+    }
+
+    #[test]
+    fn every_gru_state_is_checked() {
+        let states: [fn(&mut Dfn3Network) -> &mut Vec<f32>; 5] = [
+            |n| &mut n.enc_h,
+            |n| &mut n.erb0_h,
+            |n| &mut n.erb1_h,
+            |n| &mut n.df0_h,
+            |n| &mut n.df1_h,
+        ];
+        let mut network = Dfn3Network::embedded();
+        assert!(network.state_is_finite());
+        for (k, state) in states.into_iter().enumerate() {
+            state(&mut network)[17] = f32::NAN;
+            assert!(!network.state_is_finite(), "state {k}");
+            network.reset();
+        }
     }
 
     #[test]
