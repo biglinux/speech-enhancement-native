@@ -55,9 +55,8 @@ def fetch(a: argparse.Namespace) -> None:
     upstream = a.directory / "upstream"
     for file, expected in BLOBS.items():
         data = get(f"https://raw.githubusercontent.com/ceva-ip/DPDFNet/{COMMIT}/{file}")
-        actual = hashlib.sha1(
-            b"blob " + str(len(data)).encode() + b"\0" + data
-        ).hexdigest()
+        blob = b"blob " + str(len(data)).encode() + b"\0" + data
+        actual = hashlib.sha1(blob, usedforsecurity=False).hexdigest()
         if actual != expected:
             raise ValueError(f"Upstream checksum mismatch: {file}")
         target = upstream / file
