@@ -92,7 +92,7 @@ applies the port hints starts from.
 
 ## Voice gate
 
-The plugin runs a voice detector on the raw input and attenuate the denoised
+The plugin runs a voice detector on the raw input and attenuates the denoised
 output while it hears no speech. It removes the noise bursts the denoiser lets
 through when nobody talks. The detector is Silero VAD (`silero-vad/`, a native
 f32 port of the 16 kHz model) unless the Voice detector control chooses

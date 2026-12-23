@@ -114,6 +114,13 @@ static PORT_HINTS: [Hint; PORT_COUNT] = {
     h
 };
 
+/// The setting an unconnected control has: the one its hint gives a host.
+const fn port_default(port: usize) -> f32 {
+    PORT_HINTS[port]
+        .default_value()
+        .expect("a control's hint has a default")
+}
+
 /// The descriptor of a plugin over network `N`. Label, name and unique ID are what
 /// hosts store in their configurations; they must never change.
 pub const fn descriptor<N: Network>(
@@ -226,7 +233,10 @@ impl<N: Network> Instance<N> {
             self.gate
                 .set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
         }
-        let gate_db = self.control(VOICE_GATE).unwrap_or(0.0).max(0.0);
+        let gate_db = self
+            .control(VOICE_GATE)
+            .unwrap_or(const { port_default(VOICE_GATE) })
+            .max(0.0);
         // Read once, so a live control change neither restarts the mute nor changes
         // the delay the gate adds.
         if self.first_run && n > 0 {
@@ -256,7 +266,10 @@ impl<N: Network> Instance<N> {
             self.last_gate_db = gate_db;
         }
         // The attenuation limit caps the expander's depth; NaN while it is unset.
-        let depth = self.control(DEPTH).unwrap_or(0.0).min(self.last_atten_db);
+        let depth = self
+            .control(DEPTH)
+            .unwrap_or(const { port_default(DEPTH) })
+            .min(self.last_atten_db);
         let anchors = std::array::from_fn(|k| self.control(ANCHORS + k).unwrap_or(ANCHOR_SENTINEL));
         (depth, anchors)
     }

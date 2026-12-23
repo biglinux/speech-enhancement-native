@@ -191,7 +191,7 @@ fn zero_startup_mute_passes_everything() {
 #[test]
 fn output_is_engine_one_hop_late() {
     let input = speech();
-    let out = run_with(&[], &input);
+    let out = run_with(&[GATE_OFF, (DEPTH, 0.0)], &input);
     let mut bare = vec![0.0; HOP - 1];
     bare.extend(engine(&input));
     assert!(out[48000..].iter().any(|v| v.abs() > 0.01));
@@ -237,8 +237,12 @@ fn controls_tolerate_non_finite_values() {
         f32::NEG_INFINITY,
     ] {
         let controls: Vec<_> = (2..DESCRIPTOR.port_count).map(|port| (port, v)).collect();
-        let out = run_with(&controls, &input[..48000 * 2]);
+        let run = Run::new(&controls);
+        run.activate();
+        let out = run.process(&input[..48000 * 2], 480, false);
         assert!(out.iter().all(|y| y.is_finite()), "controls {v}");
+        // A failed instance reports 0.
+        assert!(run.controls[LATENCY as usize - 2] > 0.0, "controls {v}");
     }
 }
 
@@ -309,8 +313,8 @@ fn attenuation_limit_sets_noise_removal() {
     let input = lcg_noise(480 * 300, 0.2);
     let energy =
         |out: Vec<f32>| -> f64 { out[480 * 100..].iter().map(|v| f64::from(*v).powi(2)).sum() };
-    let bypass = energy(run_with(&[(ATTEN, 0.0)], &input));
-    let full = energy(run_with(&[(ATTEN, 100.0)], &input));
+    let bypass = energy(run_with(&[(ATTEN, 0.0), GATE_OFF], &input));
+    let full = energy(run_with(&[(ATTEN, 100.0), GATE_OFF], &input));
     assert!(bypass > full * 2.0, "{bypass:.4} vs {full:.4}");
 }
 
@@ -649,6 +653,29 @@ fn hint_default(port: c_ulong) -> f32 {
     let hint = unsafe { *DESCRIPTOR.port_range_hints.add(port as usize) };
     hint.default_value()
         .expect("a control's hint has a default")
+}
+
+/// A host that leaves the controls unconnected gets what one that applies the hints
+/// does.
+#[test]
+fn unconnected_controls_follow_hints() {
+    let input = noisy_speech();
+    let latency = (LATENCY, -1.0);
+    let hinted: Vec<_> = (ATTEN..DESCRIPTOR.port_count)
+        .map(|port| match port {
+            LATENCY => latency,
+            _ => (port, hint_default(port)),
+        })
+        .collect();
+    let [unconnected, connected] = [&[latency][..], &hinted].map(|controls| {
+        let run = Run::new(controls);
+        run.activate();
+        let out = run.process(&input, 480, false);
+        let at = controls.iter().position(|c| c.0 == LATENCY).unwrap();
+        (out, run.controls[at])
+    });
+    assert_eq!(unconnected.1, VoiceGate::LAG as f32);
+    assert!(unconnected == connected);
 }
 
 #[test]
