@@ -310,7 +310,104 @@ mod tests {
     #[test]
     fn cursor_rejects_unknown_and_nested_types() {
         assert!(Cursor { b: &[], p: 0 }.value(99, false).is_err());
-        assert!(Cursor { b: &[], p: 0 }.value(9, true).is_err());
+        let nested = Cursor { b: &[], p: 0 }.value(9, true);
+        assert!(nested.is_err_and(|e| e.contains("nested")));
         assert!(Cursor { b: &[2], p: 0 }.value(7, false).is_err());
+    }
+
+    fn string(s: &str) -> Vec<u8> {
+        [&(s.len() as u64).to_le_bytes(), s.as_bytes()].concat()
+    }
+    fn key(name: &str, ty: u32, value: &[u8]) -> Vec<u8> {
+        [&string(name), &ty.to_le_bytes()[..], value].concat()
+    }
+    fn array(ty: u32, len: u64, values: &[u8]) -> Vec<u8> {
+        [&ty.to_le_bytes()[..], &len.to_le_bytes(), values].concat()
+    }
+    fn tensor(name: &str, dims: &[u64], ty: u32, offset: u64) -> Vec<u8> {
+        let mut b = string(name);
+        b.extend((dims.len() as u32).to_le_bytes());
+        b.extend(dims.iter().flat_map(|d| d.to_le_bytes()));
+        b.extend(ty.to_le_bytes());
+        b.extend(offset.to_le_bytes());
+        b
+    }
+    /// A file of `keys` and `tensors` with 256 bytes of tensor data.
+    fn file(keys: &[Vec<u8>], tensors: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = [GGUF_MAGIC.to_le_bytes(), 3u32.to_le_bytes()].concat();
+        b.extend((tensors.len() as u64).to_le_bytes());
+        b.extend((keys.len() as u64).to_le_bytes());
+        b.extend(keys.concat());
+        b.extend(tensors.concat());
+        b.resize(b.len().next_multiple_of(32) + 256, 0);
+        b
+    }
+
+    /// Each damaged file is refused by the check made for it, so none stands in
+    /// for another that is gone.
+    #[test]
+    fn damaged_files_name_their_defect() {
+        let x = || tensor("x", &[2, 4], 0, 0);
+        let alignment = |a: u32| key("general.alignment", 4, &a.to_le_bytes());
+        let good = file(
+            &[alignment(64), key("a", 9, &array(0, 3, &[1, 2, 3]))],
+            &[x(), tensor("y", &[8], 0, 64)],
+        );
+        assert!(Gguf::parse(&good).is_ok());
+        let mut foreign = good.clone();
+        foreign[0] ^= 1;
+        let mut oversized = good;
+        oversized.resize(MAX_BYTES + 1, 0);
+        let keys: Vec<_> = (0..=MAX_ENTRIES)
+            .map(|k| key(&format!("k{k}"), 0, &[0]))
+            .collect();
+        let tensors: Vec<_> = (0..=MAX_ENTRIES)
+            .map(|k| tensor(&format!("t{k}"), &[1], 0, 32 * k as u64))
+            .collect();
+        let long = key(&"k".repeat(MAX_STRING + 1), 0, &[0]);
+        let wide = array(0, MAX_ARRAY as u64 + 1, &vec![0; MAX_ARRAY + 1]);
+        let wide = key("a", 9, &wide);
+        let nested = key("a", 9, &array(9, 1, &array(0, 1, &[0])));
+        let twice = || key("k", 0, &[0]);
+        let over_budget = [MAX_BYTES as u64 / 4 + 1];
+        for (defect, bytes) in [
+            ("not a GGUF file", foreign),
+            ("exceeds 64 MiB", oversized),
+            ("too many GGUF entries", file(&keys, &[x()])),
+            ("too many GGUF entries", file(&[], &tensors)),
+            ("string too long", file(&[long], &[x()])),
+            ("unsupported GGUF array", file(&[wide], &[x()])),
+            ("unsupported GGUF array", file(&[nested], &[x()])),
+            ("unsupported GGUF alignment", file(&[alignment(0)], &[x()])),
+            ("unsupported GGUF alignment", file(&[alignment(24)], &[x()])),
+            (
+                "unsupported GGUF alignment",
+                file(&[alignment(8192)], &[x()]),
+            ),
+            ("duplicate GGUF metadata", file(&[twice(), twice()], &[x()])),
+            (
+                "duplicate GGUF tensor",
+                file(&[], &[x(), tensor("x", &[1], 0, 32)]),
+            ),
+            ("tensor rank", file(&[], &[tensor("x", &[], 0, 0)])),
+            ("tensor rank", file(&[], &[tensor("x", &[1; 5], 0, 0)])),
+            (
+                "zero GGUF tensor dimension",
+                file(&[], &[tensor("x", &[2, 0], 0, 0)]),
+            ),
+            ("is not F32", file(&[], &[tensor("x", &[2], 1, 0)])),
+            (
+                "budget or alignment",
+                file(&[], &[tensor("x", &over_budget, 0, 0)]),
+            ),
+            ("budget or alignment", file(&[], &[tensor("x", &[2], 0, 8)])),
+            (
+                "overlapping GGUF tensors",
+                file(&[], &[x(), tensor("y", &[1], 0, 0)]),
+            ),
+        ] {
+            let error = Gguf::parse(&bytes).err().unwrap_or_default();
+            assert!(error.contains(defect), "{defect}: got {error:?}");
+        }
     }
 }

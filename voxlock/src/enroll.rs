@@ -602,9 +602,7 @@ pub(crate) fn embed(w: &Weights, fft: &Fft, audio: &[f32]) -> Result<[f32; EMBED
     if audio.len() < MIN_EMBED {
         return Err(format!("embedding needs at least {MIN_EMBED} samples"));
     }
-    if !audio.iter().all(|v| v.is_finite()) {
-        return Err("the audio holds a non-finite value".into());
-    }
+    crate::check_samples("the audio", audio)?;
     let _denormals = ops::DenormalGuard::new();
     let feats = fbank(w, fft, audio);
     let frames = feats.len() / MELS;
@@ -661,9 +659,7 @@ impl Voice {
         if sample.iter().all(|&v| v == 0.0) {
             return Err("the voice sample is silent".into());
         }
-        if !sample.iter().all(|v| v.is_finite()) {
-            return Err("the voice sample holds a non-finite value".into());
-        }
+        crate::check_samples("the voice sample", sample)?;
         let _denormals = ops::DenormalGuard::new();
 
         // Normalized magnitude spectrum, `[frequency][frame]`.

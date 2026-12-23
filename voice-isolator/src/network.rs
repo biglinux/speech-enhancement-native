@@ -118,6 +118,8 @@ struct Call<'a> {
     frames: usize,
     position: u64,
     lookahead: usize,
+    /// Each frame's.
+    rotations: &'a [Rotation],
     x: Shared,
     normed: Shared,
     /// `[token][WIDE]`.
@@ -137,6 +139,7 @@ pub struct Network {
     position: u64,
     capacity: usize,
     lookahead: usize,
+    rotations: Vec<Rotation>,
     x: Vec<f32>,
     normed: Vec<f32>,
     wide: Vec<f32>,
@@ -197,6 +200,7 @@ impl Network {
             position: 0,
             capacity,
             lookahead,
+            rotations: Vec::with_capacity(capacity),
             x: vec![0.0; tokens * WIDTH],
             normed: vec![0.0; tokens * WIDTH],
             wide: vec![0.0; tokens * WIDE],
@@ -290,12 +294,16 @@ impl Network {
         // pinned there.
         let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
         let tokens = frames * BANDS;
+        self.rotations.clear();
+        self.rotations
+            .extend((self.position..).take(frames).map(Rotation::at));
         let call = Call {
             weights,
             spectra,
             frames,
             position: self.position,
             lookahead: self.lookahead,
+            rotations: &self.rotations,
             x: Shared::new(&mut self.x),
             normed: Shared::new(&mut self.normed),
             wide: Shared::new(&mut self.wide),
@@ -550,7 +558,7 @@ unsafe fn time_attention(c: &Call, b: usize, past: &mut AttentionPast, s: &mut T
         let qkv = unsafe { c.wide.part(t * WIDE..t * WIDE + 3 * WIDTH) };
         let (query, rest) = qkv.split_at_mut(WIDTH);
         let (key, value) = rest.split_at_mut(WIDTH);
-        let rotation = Rotation::at(p);
+        let rotation = &c.rotations[f];
         rotation.apply(query);
         rotation.apply(key);
         past.write(p, key, value);
@@ -568,8 +576,8 @@ unsafe fn time_attention(c: &Call, b: usize, past: &mut AttentionPast, s: &mut T
     for f in 0..c.frames {
         let t = f * BANDS + b;
         let out = &mut s.attended[f * WIDTH..(f + 1) * WIDTH];
-        // SAFETY: token `t` is band `b`'s; no task writes the values now.
-        let value = unsafe { &c.wide.all()[t * WIDE + 2 * WIDTH..t * WIDE + 3 * WIDTH] };
+        // SAFETY: token `t` is band `b`'s.
+        let value = unsafe { c.wide.part(t * WIDE + 2 * WIDTH..t * WIDE + 3 * WIDTH) };
         exclusive(out, value);
         // SAFETY: token `t` is band `b`'s.
         unsafe { c.attended.part(t * WIDTH..(t + 1) * WIDTH) }.copy_from_slice(out);

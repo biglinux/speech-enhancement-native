@@ -7,6 +7,9 @@ use crate::simd_levels;
 
 /// `y[r] = (Σj w[r,j] · q[j]) · s[r] · sx` over a pair-packed `rows × cols`
 /// matrix: `rows` a multiple of 8, `cols` even and at most 1024.
+///
+/// # Panics
+/// If the dimensions break the bounds above or a slice is shorter than they need.
 pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usize, cols: usize) {
     assert!(
         rows > 0 && rows.is_multiple_of(8) && cols > 0 && cols.is_multiple_of(2) && cols <= 1024
@@ -17,15 +20,8 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
             && q.len() >= cols
             && w.len() >= crate::matrix_len(rows, cols)
     );
-    // The SIMD kernels accumulate in i32: exact for any i16 input up to 511 columns,
-    // beyond that only for small enough activations. The quantizer emits ±16383.
     #[cfg(target_arch = "x86_64")]
-    if cols <= 511
-        || q[..cols]
-            .iter()
-            .fold(0u64, |a, &x| a.saturating_add(i64::from(x).unsigned_abs()))
-            <= i32::MAX as u64 / 128
-    {
+    if fits_i32(&q[..cols]) {
         let levels = simd_levels();
         if levels.avx2 {
             // SAFETY: `simd_levels` found AVX2; the asserts above give the shapes.
@@ -51,7 +47,7 @@ pub fn matvec(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usiz
 /// `sx.len()` vectors, over a pair-packed `rows × cols` matrix: `rows` a multiple
 /// of 8, `cols` even and at most 1024. Every tier gives the scalar product's bits.
 /// The AVX2 and AVX-VNNI tiles share each weight load among 4 or 6 vectors and
-/// each activation load among 16 rows.
+/// each activation load among 16 rows; SSE4.1 and AVX share weights among 4 vectors.
 ///
 /// # Panics
 /// If the dimensions break the bounds above or a slice is shorter than they need.
@@ -76,28 +72,44 @@ pub fn matmul(
     if n == 0 {
         return;
     }
+    if n == 1 {
+        // Its tile keeps 64 accumulators where a batch's keep 16, and one vector
+        // shares no weight load.
+        matvec(y, w, s, q, sx[0], rows, cols);
+        return;
+    }
     assert!(y.len() >= crate::batch_span(n, ys, rows) && q.len() >= crate::batch_span(n, qs, cols));
     #[cfg(target_arch = "x86_64")]
-    if simd_levels().avx2
-        && (cols <= 511
-            || (0..n).all(|v| {
-                q[v * qs..v * qs + cols]
-                    .iter()
-                    .fold(0u64, |a, &x| a.saturating_add(i64::from(x).unsigned_abs()))
-                    <= i32::MAX as u64 / 128
-            }))
-    {
-        if simd_levels().avx_vnni {
+    let one_by_one = {
+        let levels = simd_levels();
+        if !(0..n).all(|v| fits_i32(&q[v * qs..v * qs + cols])) {
+            0..n
+        } else if levels.avx_vnni {
             // SAFETY: `simd_levels` found AVX2 and AVX-VNNI; the asserts above give the
             // shapes.
             unsafe { vnni_many(y, ys, w, s, q, qs, sx, rows, cols) };
-        } else {
+            return;
+        } else if levels.avx2 {
             // SAFETY: `simd_levels` found AVX2; the asserts above give the shapes.
             unsafe { avx2_many(y, ys, w, s, q, qs, sx, rows, cols) };
+            return;
+        } else if levels.sse41 {
+            if levels.avx {
+                // SAFETY: `simd_levels` found SSE4.1 and AVX; the asserts above give the
+                // shapes.
+                unsafe { vex_fours(y, ys, w, s, q, qs, sx, rows, cols) };
+            } else {
+                // SAFETY: `simd_levels` found SSE4.1; the asserts above give the shapes.
+                unsafe { sse_fours(y, ys, w, s, q, qs, sx, rows, cols) };
+            }
+            n - n % 4..n
+        } else {
+            0..n
         }
-        return;
-    }
-    for v in 0..n {
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let one_by_one = 0..n;
+    for v in one_by_one {
         matvec(
             &mut y[v * ys..v * ys + rows],
             w,
@@ -108,6 +120,15 @@ pub fn matmul(
             cols,
         );
     }
+}
+
+/// Whether the SIMD kernels, which accumulate in i32, sum `q` exactly with any
+/// weights: always up to 511 columns, beyond that for small enough activations, as
+/// the quantizer's ±16383 are at 1024.
+#[cfg(target_arch = "x86_64")]
+fn fits_i32(q: &[i16]) -> bool {
+    q.len() <= 511
+        || q.iter().fold(0u64, |a, &x| a + u64::from(x.unsigned_abs())) <= i32::MAX as u64 / 128
 }
 
 fn scalar(y: &mut [f32], w: &[i8], s: &[f32], q: &[i16], sx: f32, rows: usize, cols: usize) {
@@ -556,6 +577,84 @@ unsafe fn vex_one(
     }
 }
 
+/// The whole fours of vectors of [`matmul`], 8 rows at a time: 8 accumulators, two
+/// halves of the weights and an activation pair fit SSE's 16 registers.
+#[cfg(target_arch = "x86_64")]
+macro_rules! fours_body {
+    ($y:ident, $ys:ident, $w:ident, $s:ident, $q:ident, $qs:ident, $sx:ident, $rows:ident, $cols:ident) => {{
+        for v0 in (0..$sx.len() / 4 * 4).step_by(4) {
+            let qp = $q.as_ptr().add(v0 * $qs);
+            for r in (0..$rows).step_by(8) {
+                let wp = $w.as_ptr().add(r * $cols);
+                let mut low = [_mm_setzero_si128(); 4];
+                let mut high = [_mm_setzero_si128(); 4];
+                for j in (0..$cols).step_by(2) {
+                    let wl = _mm_cvtepi8_epi16(_mm_loadl_epi64(wp.add(j * 8).cast()));
+                    let wh = _mm_cvtepi8_epi16(_mm_loadl_epi64(wp.add(j * 8 + 8).cast()));
+                    for v in 0..4 {
+                        let x = qp.add(v * $qs + j).cast::<i32>();
+                        let x = _mm_set1_epi32(std::ptr::read_unaligned(x));
+                        low[v] = _mm_add_epi32(low[v], _mm_madd_epi16(wl, x));
+                        high[v] = _mm_add_epi32(high[v], _mm_madd_epi16(wh, x));
+                    }
+                }
+                let sl = _mm_loadu_ps($s.as_ptr().add(r));
+                let sh = _mm_loadu_ps($s.as_ptr().add(r + 4));
+                for v in 0..4 {
+                    let xs = _mm_set1_ps($sx[v0 + v]);
+                    let yp = $y.as_mut_ptr().add((v0 + v) * $ys + r);
+                    let yl = _mm_mul_ps(_mm_mul_ps(_mm_cvtepi32_ps(low[v]), sl), xs);
+                    let yh = _mm_mul_ps(_mm_mul_ps(_mm_cvtepi32_ps(high[v]), sh), xs);
+                    _mm_storeu_ps(yp, yl);
+                    _mm_storeu_ps(yp.add(4), yh);
+                }
+            }
+        }
+    }};
+}
+
+/// # Safety
+/// The CPU must support SSE4.1; the shapes must pass [`matmul`]'s asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn sse_fours(
+    y: &mut [f32],
+    ys: usize,
+    w: &[i8],
+    s: &[f32],
+    q: &[i16],
+    qs: usize,
+    sx: &[f32],
+    rows: usize,
+    cols: usize,
+) {
+    // SAFETY: row tile `r` reads its `8 * cols` packed bytes and pairs below `cols` of
+    // vectors below `sx.len()`, and writes its rows of those vectors, inside the
+    // lengths `matmul` asserts.
+    unsafe { fours_body!(y, ys, w, s, q, qs, sx, rows, cols) }
+}
+
+/// [`sse_fours`] in VEX encodings, as [`vex_one`] is [`sse_one`].
+///
+/// # Safety
+/// The CPU must support AVX and SSE4.1; the shapes must pass [`matmul`]'s asserts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,sse4.1")]
+unsafe fn vex_fours(
+    y: &mut [f32],
+    ys: usize,
+    w: &[i8],
+    s: &[f32],
+    q: &[i16],
+    qs: usize,
+    sx: &[f32],
+    rows: usize,
+    cols: usize,
+) {
+    // SAFETY: as in `sse_fours`.
+    unsafe { fours_body!(y, ys, w, s, q, qs, sx, rows, cols) }
+}
+
 #[cfg(target_arch = "x86_64")]
 macro_rules! madd_add {
     ($acc:expr, $w:expr, $x:expr) => {
@@ -901,6 +1000,19 @@ mod tests {
                 // SAFETY: AVX2 was just detected; the shapes pass `matmul`'s asserts.
                 unsafe { avx2_many(&mut got, ys, &w, &s, &q, qs, &sx, rows, cols) };
                 assert_eq!(bits(&got), bits(&want), "avx2 {rows}x{cols}x{n}");
+            }
+            let fours = n / 4 * 4 * ys;
+            if is_x86_feature_detected!("sse4.1") {
+                got.fill(0.0);
+                // SAFETY: SSE4.1 was just detected; shapes as above.
+                unsafe { sse_fours(&mut got, ys, &w, &s, &q, qs, &sx, rows, cols) };
+                assert_eq!(bits(&got[..fours]), bits(&want[..fours]), "sse4.1");
+            }
+            if is_x86_feature_detected!("avx") && is_x86_feature_detected!("sse4.1") {
+                got.fill(0.0);
+                // SAFETY: AVX and SSE4.1 were just detected; shapes as above.
+                unsafe { vex_fours(&mut got, ys, &w, &s, &q, qs, &sx, rows, cols) };
+                assert_eq!(bits(&got[..fours]), bits(&want[..fours]), "avx");
             }
             if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni") {
                 got.fill(0.0);

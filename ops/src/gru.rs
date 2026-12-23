@@ -2,7 +2,7 @@
 //! denoisers, and the eight-lane f32 cell of the AEC delay estimator.
 //!
 //! The scalar paths use exact libm math. The SIMD gates use range-reduced
-//! polynomials (`exp8`/`exp4`, about 1e-6 relative error); the 4-lane SSE4.1 forms
+//! polynomials (`exp8`/`exp4`, within 1e-5 relative error); the 4-lane SSE4.1 forms
 //! do the same arithmetic per lane as the 8-lane AVX forms, so both tiers give the
 //! same bits.
 
@@ -46,7 +46,8 @@ fn gru_update_on(tier: u8, h: &mut [f32], wx: &[f32], rh: &[f32], b: &[f32]) {
 /// `xq16` at least `max(input, hs)`.
 ///
 /// # Panics
-/// If a slice is shorter than the dimensions need or they overflow `usize`.
+/// If a slice is shorter than the dimensions need or they overflow `usize`, `3*hs` is
+/// not a multiple of 8, or `hs` or `input` is odd, 0 or above 1024.
 pub fn gru_cell_packed(
     h: &mut [f32],
     x: &[f32],

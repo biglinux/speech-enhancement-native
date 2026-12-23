@@ -80,9 +80,6 @@ fn diarize(options: Options) -> Result<(), String> {
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let audio = voxlock::read_f32le(std::io::stdin().lock(), usize::MAX)
         .map_err(|e| format!("stdin: {e}"))?;
-    if !audio.iter().all(|v| v.is_finite()) {
-        return Err("the recording holds a non-finite sample".into());
-    }
     let model = voxlock::Model::load_with_embeddings(&model)?;
     let enrolled = samples
         .iter()

@@ -523,7 +523,8 @@ impl Job<'_> {
             }
             self.sleepers.fetch_add(1, Ordering::AcqRel);
             if self.finished[p].load(Ordering::Acquire) < tasks {
-                futex_wait(&self.progress, seen);
+                // `failed` is raised without a wake.
+                futex_wait(&self.progress, seen, Some(Duration::from_millis(1)));
             }
             self.sleepers.fetch_sub(1, Ordering::AcqRel);
         }
@@ -713,7 +714,9 @@ impl Separator {
     /// Separates `out.len() / 512` consecutive frames, at most [`Self::capacity`], for
     /// `voice`: `wav` holds them at a hop of 128 samples, and `out` receives each
     /// Hann-windowed output frame to overlap-add. Returns how many frames ran the
-    /// whole network, all of them unless [`Self::rest_absent`] is on.
+    /// whole network, all of them unless [`Self::rest_absent`] is on. Once the time
+    /// LSTMs' state is not finite, `out` is NaN until [`Self::reset`]: their gates
+    /// would turn it into a finite mask that is wrong for good.
     ///
     /// # Panics
     /// If `out` is not 1 to [`Self::capacity`] frames, `wav` does not hold them at
@@ -725,6 +728,8 @@ impl Separator {
                 && out.len() == k * N_FFT
                 && wav.len() == (k - 1) * HOP + N_FFT
         );
+        #[cfg(test)]
+        crate::ladspa::plugin_faults::hit(&mut self.h);
         // Kept beside its pinned workers for the call only, so that a separator
         // made later on this thread does not spawn its workers onto this CPU.
         let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
@@ -795,7 +800,11 @@ impl Separator {
             !job.failed.load(Ordering::Acquire),
             "the separator thread failed"
         );
-        job.late.into_inner()
+        let late = job.late.into_inner();
+        if !(ops::all_finite(&self.h) && ops::all_finite(&self.c)) {
+            out.fill(f32::NAN);
+        }
+        late
     }
 }
 

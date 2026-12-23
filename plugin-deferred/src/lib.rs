@@ -43,9 +43,9 @@
 use plugin_guard::ladspa::{Descriptor, Hint, PORT_AUDIO, PORT_INPUT, PORT_OUTPUT};
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::thread::{JoinHandle, Thread};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod realtime;
@@ -328,16 +328,6 @@ struct Shared {
     control_out: Vec<AtomicU32>,
     /// The current host block.
     host_block: AtomicUsize,
-    /// The worker, to wake, once it runs.
-    thread: OnceLock<Thread>,
-}
-
-impl Shared {
-    fn wake(&self) {
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
-        }
-    }
 }
 
 struct Instance {
@@ -439,16 +429,12 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
             .map(|_| AtomicU32::new(f32::NAN.to_bits()))
             .collect(),
         control_out: w.control_out.iter().map(|_| AtomicU32::new(0)).collect(),
-        thread: OnceLock::new(),
     });
     let thread = {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("deferred".into())
-            .spawn(move || {
-                let _ = shared.thread.set(std::thread::current());
-                work(&shared, worker);
-            })
+            .spawn(move || work(&shared, worker))
     };
     let thread = match thread {
         Ok(thread) => thread,
@@ -501,7 +487,7 @@ unsafe extern "C" fn activate(h: *mut c_void) {
     instance.generation = s.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     instance.synced = false;
     instance.started = false;
-    instance.shared.wake();
+    instance.wake();
 }
 
 unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
@@ -528,6 +514,12 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
 }
 
 impl Instance {
+    fn wake(&self) {
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
     /// Frames `start..start + n` of the host's buffers; whether the inbox
     /// took them.
     ///
@@ -576,7 +568,7 @@ impl Instance {
         // A full inbox means a worker seconds behind: what does not fit is lost.
         let queued = s.inbox.push(&self.frames_in[..n * channels_in]);
         if s.inbox.len() >= w.least * channels_in {
-            s.wake();
+            self.wake();
         }
 
         let processed = w.audio_out.len();
@@ -860,7 +852,7 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     // SAFETY: the host calls cleanup once with a handle from `instantiate`.
     let mut instance = unsafe { Box::from_raw(h.cast::<Instance>()) };
     instance.shared.stop.store(true, Ordering::Release);
-    instance.shared.wake();
+    instance.wake();
     if let Some(worker) = instance.worker.take() {
         let _ = worker.join();
     }

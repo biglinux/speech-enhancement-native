@@ -1,5 +1,6 @@
 use super::*;
 use plugin_guard::ladspa::{PORT_CONTROL, PortNames};
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
 #[path = "../../testdata/heap_calls.rs"]
@@ -10,6 +11,10 @@ mod heap_calls;
 const INNER_PORTS: usize = 4;
 static STALL_MS: AtomicU64 = AtomicU64::new(0);
 static BURN_MS: AtomicU64 = AtomicU64::new(0);
+/// While set, a run waits in the inner plugin.
+static HELD: AtomicBool = AtomicBool::new(false);
+/// The frames of every run together.
+static FRAMES_RUN: AtomicUsize = AtomicUsize::new(0);
 /// The longest and the shortest run the inner plugin was given.
 static LONGEST_RUN: AtomicUsize = AtomicUsize::new(0);
 static SHORTEST_RUN: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -42,6 +47,10 @@ unsafe extern "C" fn inner_connect(h: *mut c_void, port: c_ulong, data: *mut f32
 unsafe extern "C" fn inner_run(h: *mut c_void, n: c_ulong) {
     LONGEST_RUN.fetch_max(n as usize, Ordering::Relaxed);
     SHORTEST_RUN.fetch_min(n as usize, Ordering::Relaxed);
+    FRAMES_RUN.fetch_add(n as usize, Ordering::Relaxed);
+    while HELD.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let stall = STALL_MS.load(Ordering::Relaxed);
     if stall > 0 {
         std::thread::sleep(Duration::from_millis(stall));
@@ -127,6 +136,17 @@ enum Pace {
     Drain,
     /// Each run comes one block of real time after the last.
     RealTime,
+    /// Each run follows the last at once, whatever the worker has done.
+    AtOnce,
+}
+
+/// Waits for a worker to bring about what `done` tells.
+fn wait_until(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "the worker stopped");
+        std::thread::sleep(Duration::from_micros(200));
+    }
 }
 
 /// One host and one deferred instance.
@@ -210,17 +230,12 @@ impl Host {
         // SAFETY: a live instance.
         let instance = unsafe { &*self.h.cast::<Instance>() };
         let (shared, least) = (&instance.shared, instance.w.least);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
+        wait_until(|| {
             let pushed = shared.outbox.written.load(Ordering::Acquire) / 2;
             let taken = shared.inbox.read.load(Ordering::Acquire);
             let fed = shared.inbox.written.load(Ordering::Acquire);
-            if fed - taken < least && pushed == taken {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the worker stopped");
-            std::thread::sleep(Duration::from_micros(200));
-        }
+            fed - taken < least && pushed == taken
+        });
     }
 }
 
@@ -471,6 +486,93 @@ fn behind_worker_batches_blocks() {
     assert!(rest.iter().all(|&v| v == 0.5), "a frame was lost or late");
 }
 
+/// Input overdue past [`MAX_DELAY`] is dropped down to half of it.
+#[test]
+fn overdue_input_goes_unprocessed() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(1.0);
+    // SAFETY: a live instance.
+    let shared = unsafe { &*host.h.cast::<Instance>() }.shared.clone();
+    FRAMES_RUN.store(0, Ordering::Relaxed);
+    HELD.store(true, Ordering::Relaxed);
+    host.play(&[0.5; WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
+    wait_until(|| FRAMES_RUN.load(Ordering::Relaxed) > 0);
+    host.play(&[0.5; MAX_DELAY + WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
+    HELD.store(false, Ordering::Relaxed);
+    wait_until(|| shared.inbox.len() < WORK_BLOCK);
+    // Joins the worker, so the last run has counted its frames.
+    drop(host);
+    let ran = FRAMES_RUN.load(Ordering::Relaxed);
+    assert_eq!(ran, WORK_BLOCK + MAX_DELAY / 2);
+}
+
+/// Output further behind than [`MAX_DELAY`] past the slack skips ahead at once,
+/// through sound.
+#[test]
+fn overdue_output_skips_through_sound() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(1.0);
+    host.play(&vec![0.5; 9_600], WORK_BLOCK, Pace::Drain);
+    host.drain();
+    // SAFETY: a live instance, between runs.
+    let instance = unsafe { &mut *host.h.cast::<Instance>() };
+    let shared = instance.shared.clone();
+    shared.stop.store(true, Ordering::Release);
+    instance.wake();
+    instance.worker.take().unwrap().join().unwrap();
+    let allowed = instance.slack + WORK_BLOCK;
+    // The stand-in's output and the delayed input, interleaved.
+    let waiting = vec![0.5; 2 * (allowed + 2 * MAX_DELAY)];
+    assert!(shared.outbox.push(&waiting));
+    host.play(&[0.5; WORK_BLOCK], WORK_BLOCK, Pace::AtOnce);
+    let behind = shared.inbox.len() + shared.outbox.len() / 2;
+    assert_eq!(behind, allowed + MAX_DELAY / 2);
+}
+
+/// A NaN control, as one the host left unconnected travels, is a null port to
+/// the inner plugin.
+#[test]
+fn nan_control_reaches_unconnected() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut host = Host::new(f32::NAN);
+    let (out, _) = host.play(&[0.5; 9_600], 480, Pace::Drain);
+    assert_eq!(out.last(), Some(&0.5));
+}
+
+#[test]
+fn full_queue_refuses_samples() {
+    let ring = Ring::new();
+    assert!(ring.push(&vec![0.5; RING]));
+    assert!(!ring.push(&[0.25]));
+    let mut first = [0.0];
+    assert!(ring.peek(&mut first));
+    assert_eq!((first, ring.len()), ([0.5], RING));
+}
+
+/// Both threads of the team compute at once; only the worker's is flushed, as
+/// the caller's floating-point environment is the host's.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn team_workers_flush_denormals() {
+    use std::hint::black_box;
+    let team = team::Team::new(1, "team-test");
+    let both = std::sync::Barrier::new(2);
+    let halves = [const { AtomicU32::new(u32::MAX) }; 2];
+    team.run(2, &|_, thread| {
+        both.wait();
+        let half = black_box(f32::MIN_POSITIVE) * black_box(0.5);
+        halves[thread].store(half.to_bits(), Ordering::Relaxed);
+    });
+    let [caller, worker] = halves.map(|half| f32::from_bits(half.into_inner()));
+    assert_eq!((caller, worker), (f32::MIN_POSITIVE / 2.0, 0.0));
+}
+
 /// A plugin wrapped to run on at least four blocks never runs on fewer, and
 /// its output comes that and its computing's blocks late, exactly.
 #[test]
@@ -632,4 +734,29 @@ fn inputless_plugin_refused() {
     });
     // SAFETY: the descriptor `wrap` made, as a host passes it.
     assert!(unsafe { instantiate(w.descriptor(), 48_000) }.is_null());
+}
+
+/// The worker calls these three; one the inner plugin lacks is refused before a
+/// worker starts.
+#[test]
+fn missing_entry_point_refused() {
+    static LACKING: [Descriptor; 3] = [
+        Descriptor {
+            instantiate: None,
+            ..INNER
+        },
+        Descriptor {
+            connect_port: None,
+            ..INNER
+        },
+        Descriptor { run: None, ..INNER },
+    ];
+    for (k, inner) in LACKING.iter().enumerate() {
+        // SAFETY: a static descriptor of the stand-in's own callbacks.
+        let w = unsafe { wrap(inner, c"lacking_deferred", 5, Pacing::PER_BLOCK) };
+        let w: &'static Deferred = Box::leak(Box::new(w));
+        // SAFETY: the descriptor `wrap` made, as a host passes it.
+        let h = unsafe { instantiate(w.descriptor(), 48_000) };
+        assert!(h.is_null(), "descriptor {k}");
+    }
 }

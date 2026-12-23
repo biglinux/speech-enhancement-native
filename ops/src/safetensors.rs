@@ -100,7 +100,8 @@ impl Tensors {
     /// The f32 tensor `name`, which must have exactly `shape`.
     ///
     /// # Errors
-    /// If the tensor is missing, is not F32 of exactly `shape`, or cannot be read.
+    /// If the tensor is missing, is not F32 of exactly `shape`, cannot be read, or holds
+    /// a value that is not finite.
     pub fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
         #[cfg(any(test, feature = "synthetic-weights"))]
         if self.synthetic {
@@ -123,13 +124,17 @@ impl Tensors {
                 })
                 .collect());
         }
-        Ok(self
+        let values: Vec<f32> = self
             .bytes(name, "F32", shape, 4)?
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
-            .collect())
+            .collect();
+        if !crate::all_finite(&values) {
+            return Err(format!("tensor {name} holds a value that is not finite"));
+        }
+        Ok(values)
     }
 
     /// The matrix `name` shaped `shape`, its axes after the first taken as columns,
@@ -191,7 +196,7 @@ impl Tensors {
     ) -> Result<Int8, String> {
         let q = self.bytes(q_name, "I8", &[rows, cols], 1)?;
         let scale = self.get(&format!("{name}.scale"), &[rows])?;
-        if !scale.iter().all(|s| s.is_finite() && *s > 0.0) || q.contains(&0x80) {
+        if !scale.iter().all(|s| *s > 0.0) || q.contains(&0x80) {
             return Err(format!("tensor {name}: not int8 rows of the engine"));
         }
         Ok(Int8 {
@@ -461,6 +466,12 @@ mod tests {
         assert_eq!(t.metadata("config"), None);
         assert!(t.get("a", &[1, 2]).is_err());
         assert!(t.get("b", &[2]).is_err());
+        for bad in [f32::NAN, f32::INFINITY] {
+            let data = [1.5f32.to_le_bytes(), bad.to_le_bytes()].concat();
+            let header = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+            let t = Tensors::parse(file(header, &data)).unwrap();
+            assert!(t.get("a", &[2]).unwrap_err().contains("not finite"));
+        }
     }
 
     #[test]
@@ -495,6 +506,7 @@ mod tests {
             let dims = t.entries()[0].2.to_vec();
             assert_eq!(t.get("a", &dims).is_ok(), readable, "{shape}");
             assert!(t.int8("a", &dims).is_err(), "{shape}");
+            assert!(t.int8_rotated("a", &dims).is_err(), "{shape}");
         }
     }
 
@@ -556,6 +568,62 @@ mod tests {
             let refused = bundle(q, scale).int8("a", &[1, 2]).is_err();
             assert!(refused, "{q:?} at scale {scale}");
         }
+    }
+
+    /// Each damaged file is refused by the check made for it, so none stands in
+    /// for another that is gone.
+    #[test]
+    fn damaged_files_name_their_defect() {
+        let entry = |dtype: &str, start: usize| {
+            format!(r#"{{"a":{{"dtype":"{dtype}","shape":[2],"data_offsets":[{start},8]}}}}"#)
+        };
+        let read = |header: &str| Tensors::parse(file(header, &[0; 8]))?.get("a", &[2]);
+        let good = entry("F32", 0);
+        assert_eq!(read(&good).unwrap(), [0.0, 0.0]);
+        let padded = good.clone() + &" ".repeat(HEADER_LIMIT);
+        let reversed = good.replace("[0,8]", "[8,0]");
+        for (defect, header) in [
+            ("header length out of range", padded),
+            ("byte range outside the file", reversed),
+            ("expected F32", entry("I32", 0)),
+            ("does not match its shape", entry("F32", 4)),
+        ] {
+            let error = read(&header).err().unwrap_or_default();
+            assert!(error.contains(defect), "{defect}: got {error:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_file_refused_unread() {
+        let path = std::env::temp_dir().join(format!("ops-oversized-{}", std::process::id()));
+        std::fs::write(&path, file("{}", &[])).unwrap();
+        assert!(Tensors::read(&path).is_ok());
+        let sparse = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        sparse.set_len(FILE_LIMIT + 1).unwrap();
+        let refused = Tensors::read(&path).err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.is_some_and(|e| e.contains("not a model of these engines")));
+    }
+
+    /// Only an f32 matrix is stored as int8 rows.
+    #[test]
+    fn bundle_refuses_non_matrix_as_int8() {
+        let dir = std::env::temp_dir().join(format!("ops-bundle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("model.safetensors"), dir.join("bundle"));
+        let mut errors = Vec::new();
+        for (dtype, shape) in [("I32", "[1,2]"), ("F32", "[2]")] {
+            let h =
+                format!(r#"{{"a":{{"dtype":"{dtype}","shape":{shape},"data_offsets":[0,8]}}}}"#);
+            std::fs::write(&src, file(&h, &[0; 8])).unwrap();
+            errors.push(write_bundle(&src, &out, |_, _, _| Stored::Int8));
+        }
+        let written = out.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for error in errors {
+            assert!(error.is_err_and(|e| e.contains("is no f32 matrix")));
+        }
+        assert!(!written);
     }
 
     #[test]
