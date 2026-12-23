@@ -209,6 +209,11 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
   keeps working, until `clear`. It also writes
   `$XDG_RUNTIME_DIR/bigsound/faults/<pid>-<instance>` holding `spa_aec_gtcrn`,
   which `clear` removes.
+- Late reference: when the echo keeps arriving before its reference,
+  `module-echo-cancel` read its reference ring past what was written, and only
+  loading the module again realigns it. The plugin then leaves an empty file,
+  `$XDG_RUNTIME_DIR/bigsound/canceler/<pid>-<instance>`, at most once per start,
+  for BigSound to load the module again. `clear` removes a file nobody took.
 
 `Engine::run`, `Streamer::process_hop` and the DAF allocate nothing after
 warm-up, also on the first call from a thread other than the one that built

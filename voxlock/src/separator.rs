@@ -12,7 +12,7 @@ use crate::presence::Presence;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, GAIN, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use ops::linear::{Int8, Linear, Work};
 use ops::safetensors::Tensors;
-use plugin_deferred::team::{caller_priority, share_priority};
+use plugin_deferred::team::{caller_priority, futex_wait, futex_wake, share_priority};
 use plugin_guard::no_unwind;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
@@ -527,39 +527,6 @@ impl Job<'_> {
             }
             self.sleepers.fetch_sub(1, Ordering::AcqRel);
         }
-    }
-}
-
-/// Sleeps while `word` holds `seen`, at most a millisecond, so a missed wake or
-/// a failure flag costs no more.
-fn futex_wait(word: &AtomicU32, seen: u32) {
-    let timeout = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000,
-    };
-    // SAFETY: `word` is a live, aligned u32 and `timeout` a valid timespec; the
-    // kernel only reads them. Any return, a wake, a timeout or a changed word,
-    // sends the caller back to its checks.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            seen,
-            &raw const timeout,
-        );
-    }
-}
-
-fn futex_wake(word: &AtomicU32) {
-    // SAFETY: `word` is a live, aligned u32.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            i32::MAX,
-        );
     }
 }
 

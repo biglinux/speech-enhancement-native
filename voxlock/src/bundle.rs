@@ -4,31 +4,36 @@
 //! first where its layer takes a rotated input. The engine
 //! loads either file to the same bits.
 
-use ops::safetensors::Stored;
-#[cfg(test)]
-use ops::safetensors::Tensors;
+use ops::safetensors::{Stored, Tensors};
 use std::path::Path;
 
 /// Writes the bundle of `checkpoint` to `out`, replacing it.
 ///
 /// # Errors
-/// If the checkpoint cannot be read or lacks a tensor of the expected shape, or
-/// writing `out` fails.
+/// If the checkpoint cannot be read or is not one the engine loads, or writing
+/// `out` fails.
 pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
-    ops::safetensors::write_bundle(checkpoint, out, |name, dtype, shape| {
-        if unread(name) {
-            Stored::Dropped
-        } else if dtype == "F32" && shape.len() >= 2 && crate::separator::rotated(name) {
-            Stored::RotatedInt8
-        } else if (name.starts_with("sep_model.") || HEAD.contains(&name))
-            && dtype == "F32"
-            && shape.len() >= 2
-        {
-            Stored::Int8
-        } else {
-            Stored::Copied
-        }
-    })
+    let t = Tensors::read(checkpoint)?;
+    crate::separator::Weights::load(&t)
+        .and_then(|_| crate::enroll::Weights::load(&t, true))
+        .map_err(|e| format!("{}: not a VoxLock checkpoint: {e}", checkpoint.display()))?;
+    ops::safetensors::write_bundle(checkpoint, out, stored)
+}
+
+/// How the engine reads tensor `name`, of `dtype` and `shape`.
+fn stored(name: &str, dtype: &str, shape: &[usize]) -> Stored {
+    if unread(name) {
+        Stored::Dropped
+    } else if dtype == "F32" && shape.len() >= 2 && crate::separator::rotated(name) {
+        Stored::RotatedInt8
+    } else if (name.starts_with("sep_model.") || HEAD.contains(&name))
+        && dtype == "F32"
+        && shape.len() >= 2
+    {
+        Stored::Int8
+    } else {
+        Stored::Copied
+    }
 }
 
 /// The embedding head's matrices, read as int8 rows.
@@ -75,7 +80,10 @@ mod tests {
             dir.join("bundle.safetensors"),
         );
         std::fs::write(&src, file).unwrap();
-        write_bundle(&src, &out).unwrap();
+        let refused = write_bundle(&src, &out).unwrap_err();
+        assert!(refused.contains("not a VoxLock checkpoint"), "{refused}");
+        assert!(!out.exists(), "a refused checkpoint left a file");
+        ops::safetensors::write_bundle(&src, &out, stored).unwrap();
         let t = Tensors::read(&out).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let names: Vec<&str> = t.entries().iter().map(|e| e.0).collect();

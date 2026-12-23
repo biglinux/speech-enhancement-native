@@ -4,7 +4,8 @@
 //! ffmpeg -i in.m4a -ar 48000 -f f32le - | dpdfnet-enhance --channels 2 |
 //!     ffmpeg -f f32le -ar 48000 -ac 2 -i - out.flac
 use dpdfnet_native::{Bundle, offline};
-use std::{io::IsTerminal, process::ExitCode};
+use ops::args::number;
+use std::{ffi::OsString, io::IsTerminal, process::ExitCode};
 
 const USAGE: &str = "\
 usage: dpdfnet-enhance [--channels N] [--threads N] [--attenuation DB] [--speech-only]
@@ -29,90 +30,54 @@ struct Options {
     speech_only: Option<u8>,
 }
 
-fn value<T: std::str::FromStr>(
-    args: &mut impl Iterator<Item = String>,
-    name: &str,
-) -> Result<T, String> {
-    let v = args.next().ok_or_else(|| format!("{name} needs a value"))?;
-    v.parse()
-        .map_err(|_| format!("{name}: not a number: {v:?}"))
-}
-
 /// The options, `None` for `--help`, or a usage error.
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
-    let mut channels = 1usize;
+fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Options>, String> {
+    let mut channels = 1;
     let mut threads = None;
-    let mut attenuation = 100.0f32;
+    let mut attenuation = 100.0;
     let mut speech_only = false;
-    let mut sensitivity = 3u8;
+    let mut sensitivity = None;
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--channels" => channels = value(&mut args, "--channels")?,
-            "--threads" => threads = Some(value(&mut args, "--threads")?),
-            "--attenuation" => attenuation = value(&mut args, "--attenuation")?,
-            "--speech-only" => speech_only = true,
-            "--voice-sensitivity" => sensitivity = value(&mut args, "--voice-sensitivity")?,
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(None),
+            Some("--channels") => channels = number(args, "--channels", 1..=64)?,
+            Some("--threads") => threads = Some(number(args, "--threads", 1..=256)?),
+            Some("--attenuation") => {
+                attenuation = number(args, "--attenuation", 0.0..=100.0)?;
+            }
+            Some("--speech-only") => speech_only = true,
+            Some("--voice-sensitivity") => {
+                sensitivity = Some(number(args, "--voice-sensitivity", 1..=5)?);
+            }
             _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
-    let threads = threads.unwrap_or_else(offline::default_threads);
-    if !(1..=64).contains(&channels) {
-        return Err("--channels must be 1-64".into());
+    if sensitivity.is_some() && !speech_only {
+        return Err("--voice-sensitivity needs --speech-only".into());
     }
-    if !(1..=256).contains(&threads) {
-        return Err("--threads must be 1-256".into());
-    }
-    if !(0.0..=100.0).contains(&attenuation) {
-        return Err("--attenuation must be 0-100 dB".into());
-    }
-    if !(1..=5).contains(&sensitivity) {
-        return Err("--voice-sensitivity must be 1-5".into());
+    if std::io::stdout().is_terminal() {
+        return Err("raw f32 samples do not go to a terminal: redirect stdout".into());
     }
     Ok(Some(Options {
         channels,
-        threads,
+        threads: threads.unwrap_or_else(offline::default_threads),
         attenuation,
-        speech_only: speech_only.then_some(sensitivity),
+        speech_only: speech_only.then_some(sensitivity.unwrap_or(3)),
     }))
 }
 
+fn enhance(options: Options) -> Result<(), String> {
+    offline::enhance(
+        &Bundle::open(Bundle::default_dir())?,
+        std::io::stdin(),
+        std::io::stdout().lock(),
+        options.channels,
+        options.threads,
+        options.attenuation,
+        options.speech_only,
+    )
+}
+
 fn main() -> ExitCode {
-    let options = match parse(std::env::args().skip(1)) {
-        Ok(Some(options)) => options,
-        Ok(None) => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Err(message) => {
-            eprintln!("dpdfnet-enhance: {message}\nTry 'dpdfnet-enhance --help'.");
-            // The conventional status for a usage error.
-            return ExitCode::from(2);
-        }
-    };
-    let stdout = std::io::stdout().lock();
-    if stdout.is_terminal() {
-        eprintln!(
-            "dpdfnet-enhance: refusing to write raw f32 samples to a terminal; redirect stdout"
-        );
-        return ExitCode::from(2);
-    }
-    let result = Bundle::open(Bundle::default_dir()).and_then(|bundle| {
-        offline::enhance(
-            &bundle,
-            std::io::stdin(),
-            stdout,
-            options.channels,
-            options.threads,
-            options.attenuation,
-            options.speech_only,
-        )
-    });
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("dpdfnet-enhance: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    ops::args::run("dpdfnet-enhance", USAGE, parse, enhance)
 }

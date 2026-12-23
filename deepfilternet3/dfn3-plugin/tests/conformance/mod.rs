@@ -8,9 +8,9 @@ use std::os::raw::c_ulong;
 use super::{DESCRIPTOR, ENGINE_DELAY, Net};
 #[path = "../../../../testdata/heap_calls.rs"]
 mod heap_calls;
-use dfn3_plugin::ladspa::{Descriptor, Handle};
 use dfn3_plugin::{Denoiser, HOP, SILENCE_SKIP_MAX};
 use heap_calls::heap_calls;
+use plugin_guard::ladspa::{Descriptor, Handle};
 use silero_vad::VoiceGate;
 
 const ATTEN: c_ulong = 2;
@@ -20,6 +20,8 @@ const MAX_DB_DF: c_ulong = 5;
 const DEPTH: c_ulong = 6;
 const POST_FILTER: c_ulong = 7;
 const STARTUP_MS: c_ulong = 8;
+/// The first of the silence-floor ports, which end at the voice gate's.
+const ANCHORS: c_ulong = 9;
 const VOICE_GATE: c_ulong = 19;
 const LATENCY: c_ulong = 20;
 const VOICE_DETECTOR: c_ulong = 21;
@@ -28,9 +30,10 @@ const GATE_ON: (c_ulong, f32) = (VOICE_GATE, 40.0);
 const GATE_OFF: (c_ulong, f32) = (VOICE_GATE, 0.0);
 const NO_STARTUP_MUTE: (c_ulong, f32) = (STARTUP_MS, 0.0);
 
-/// The bare engine over `input` in hops, with default settings.
-fn engine(input: &[f32]) -> Vec<f32> {
+/// The bare engine over `input` in hops, with `set` applied to its default settings.
+fn engine(input: &[f32], set: impl Fn(&mut Denoiser<Net>)) -> Vec<f32> {
     let mut e = Denoiser::<Net>::new();
+    set(&mut e);
     let mut out = vec![0.0; input.len() / HOP * HOP];
     for (x, y) in input
         .as_chunks::<HOP>()
@@ -191,11 +194,53 @@ fn zero_startup_mute_passes_everything() {
 #[test]
 fn output_is_engine_one_hop_late() {
     let input = speech();
-    let out = run_with(&[], &input);
+    let out = run_with(&[GATE_OFF, (DEPTH, 0.0)], &input);
     let mut bare = vec![0.0; HOP - 1];
-    bare.extend(engine(&input));
+    bare.extend(engine(&input, |_| ()));
     assert!(out[48000..].iter().any(|v| v.abs() > 0.01));
     assert!(out[48000..] == bare[48000..out.len()]);
+}
+
+/// The engine with the same setting is the oracle; the default output, that the
+/// setting changes something here.
+#[test]
+fn engine_controls_reach_their_setting() {
+    type Set = fn(&mut Denoiser<Net>);
+    let input = noisy_speech();
+    let default = engine(&input, |_| ());
+    let settings: [(c_ulong, f32, Set); 4] = [
+        (MIN_DB, 0.0, |e| e.min_db = 0.0),
+        (MAX_DB_ERB, 5.0, |e| e.max_db_erb = 5.0),
+        (MAX_DB_DF, 5.0, |e| e.max_db_df = 5.0),
+        (POST_FILTER, 0.5, |e| e.post_filter_beta = 0.5),
+    ];
+    for (port, value, set) in settings {
+        let bare = engine(&input, set);
+        assert!(bare != default, "port {port} changes nothing");
+        let controls = [NO_STARTUP_MUTE, GATE_OFF, (DEPTH, 0.0), (port, value)];
+        let out = run_with(&controls, &input);
+        assert!(
+            out[HOP - 1..] == bare[..out.len() - (HOP - 1)],
+            "port {port}"
+        );
+    }
+}
+
+/// A silence floor no speech reaches keeps the expander closed.
+#[test]
+fn silence_floor_ducks_speech_below_it() {
+    let input = speech();
+    let peak = |floor: f32| {
+        let mut controls = vec![NO_STARTUP_MUTE, GATE_OFF, (DEPTH, 40.0)];
+        controls.extend((ANCHORS..VOICE_GATE).map(|port| (port, floor)));
+        let out = run_with(&controls, &input);
+        out[96_000..].iter().fold(0.0f32, |a, v| a.max(v.abs()))
+    };
+    let (off, high) = (peak(-200.0), peak(0.0));
+    assert!(
+        high < 0.02 * off,
+        "peak {high} under the floor, {off} without"
+    );
 }
 
 #[test]
@@ -237,8 +282,12 @@ fn controls_tolerate_non_finite_values() {
         f32::NEG_INFINITY,
     ] {
         let controls: Vec<_> = (2..DESCRIPTOR.port_count).map(|port| (port, v)).collect();
-        let out = run_with(&controls, &input[..48000 * 2]);
+        let run = Run::new(&controls);
+        run.activate();
+        let out = run.process(&input[..48000 * 2], 480, false);
         assert!(out.iter().all(|y| y.is_finite()), "controls {v}");
+        // A failed instance reports 0.
+        assert!(run.controls[LATENCY as usize - 2] > 0.0, "controls {v}");
     }
 }
 
@@ -309,8 +358,8 @@ fn attenuation_limit_sets_noise_removal() {
     let input = lcg_noise(480 * 300, 0.2);
     let energy =
         |out: Vec<f32>| -> f64 { out[480 * 100..].iter().map(|v| f64::from(*v).powi(2)).sum() };
-    let bypass = energy(run_with(&[(ATTEN, 0.0)], &input));
-    let full = energy(run_with(&[(ATTEN, 100.0)], &input));
+    let bypass = energy(run_with(&[(ATTEN, 0.0), GATE_OFF], &input));
+    let full = energy(run_with(&[(ATTEN, 100.0), GATE_OFF], &input));
     assert!(bypass > full * 2.0, "{bypass:.4} vs {full:.4}");
 }
 
@@ -646,16 +695,32 @@ fn run_never_allocates() {
 /// The value a host that applies the hints starts a control at.
 fn hint_default(port: c_ulong) -> f32 {
     // SAFETY: `port_range_hints` has `port_count` entries.
-    let h = unsafe { *DESCRIPTOR.port_range_hints.add(port as usize) };
-    let (l, u) = (h.lower, h.upper);
-    match h.hint_descriptor & 0x3C0 {
-        0x40 => l,
-        0x80 => 0.75 * l + 0.25 * u,
-        0xC0 => 0.5 * l + 0.5 * u,
-        0x100 => 0.25 * l + 0.75 * u,
-        0x140 => u,
-        other => panic!("port {port}: default hint {other:#x}"),
-    }
+    let hint = unsafe { *DESCRIPTOR.port_range_hints.add(port as usize) };
+    hint.default_value()
+        .expect("a control's hint has a default")
+}
+
+/// A host that leaves the controls unconnected gets what one that applies the hints
+/// does.
+#[test]
+fn unconnected_controls_follow_hints() {
+    let input = noisy_speech();
+    let latency = (LATENCY, -1.0);
+    let hinted: Vec<_> = (ATTEN..DESCRIPTOR.port_count)
+        .map(|port| match port {
+            LATENCY => latency,
+            _ => (port, hint_default(port)),
+        })
+        .collect();
+    let [unconnected, connected] = [&[latency][..], &hinted].map(|controls| {
+        let run = Run::new(controls);
+        run.activate();
+        let out = run.process(&input, 480, false);
+        let at = controls.iter().position(|c| c.0 == LATENCY).unwrap();
+        (out, run.controls[at])
+    });
+    assert_eq!(unconnected.1, VoiceGate::LAG as f32);
+    assert!(unconnected == connected);
 }
 
 #[test]

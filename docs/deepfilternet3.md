@@ -92,7 +92,7 @@ applies the port hints starts from.
 
 ## Voice gate
 
-The plugin runs a voice detector on the raw input and attenuate the denoised
+The plugin runs a voice detector on the raw input and attenuates the denoised
 output while it hears no speech. It removes the noise bursts the denoiser lets
 through when nobody talks. The detector is Silero VAD (`silero-vad/`, a native
 f32 port of the 16 kHz model) unless the Voice detector control chooses
@@ -221,7 +221,7 @@ target/release/dfn3_cli bench
 It uses the embedded weights; `DFN3_WEIGHTS` at build time embeds another blob.
 `denoise` takes optional post-filter beta, attenuation limit, Min SNR gate,
 Skip-all and Skip-DF values after the file names. The input must be 48 kHz mono,
-16-bit PCM or 32-bit float.
+16-bit PCM or 32-bit float; the output has its length, each sample in its place.
 
 `deepfilternet3/dfn3-ladspa/fuzz` (nightly toolchain, outside the workspace)
 fuzzes the plugin's `run()` as a host drives it, with any block size, in-place

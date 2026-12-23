@@ -9,8 +9,9 @@
 //! would report it, and a panic that escapes the guard aborts the child, which
 //! fails the test instead of the whole binary.
 
+use plugin_guard::ladspa::{self, Descriptor, PORT_AUDIO, PORT_INPUT};
 use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_ulong, c_void};
+use std::ffi::{CStr, c_ulong};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -42,10 +43,10 @@ pub fn hit(state: &mut [f32]) {
 /// A plugin as its tests hand it to the checks.
 pub struct Plugin {
     /// Its `ladspa_descriptor` entry.
-    pub descriptor: *const c_void,
+    pub descriptor: &'static Descriptor,
     /// Builds a guarded instance instead of the descriptor's `instantiate`, for a
     /// plugin whose model is a file the tests do not have.
-    pub instantiate: Option<fn() -> *mut c_void>,
+    pub instantiate: Option<fn() -> ladspa::Handle>,
     /// Control values, by port; the other input controls get their hint's default.
     pub controls: &'static [(c_ulong, f32)],
     /// Environment of the child process, such as a model's path.
@@ -68,57 +69,10 @@ pub trait Instance {
 }
 const CHILD: &str = "PLUGIN_FAULTS_CHILD";
 
-#[repr(C)]
-struct Hint {
-    descriptor: i32,
-    lower: f32,
-    upper: f32,
-}
-
-/// `LADSPA_Descriptor` as a host reads it.
-#[repr(C)]
-struct Descriptor {
-    unique_id: c_ulong,
-    label: *const c_char,
-    properties: i32,
-    name: *const c_char,
-    maker: *const c_char,
-    copyright: *const c_char,
-    port_count: c_ulong,
-    port_descriptors: *const i32,
-    port_names: *const *const c_char,
-    port_range_hints: *const Hint,
-    implementation_data: *mut c_void,
-    instantiate: Option<unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void>,
-    connect_port: Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut f32)>,
-    activate: Option<unsafe extern "C" fn(*mut c_void)>,
-    run: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    run_adding: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    set_run_adding_gain: Option<unsafe extern "C" fn(*mut c_void, f32)>,
-    deactivate: Option<unsafe extern "C" fn(*mut c_void)>,
-    cleanup: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
-/// The value a host that applies the hints starts a control at (ladspa.h).
-fn hint_default(h: &Hint) -> f32 {
-    let (l, u) = (h.lower, h.upper);
-    match h.descriptor & 0x3C0 {
-        0x40 => l,
-        0x80 => 0.75 * l + 0.25 * u,
-        0xC0 => 0.5 * l + 0.5 * u,
-        0x100 => 0.25 * l + 0.75 * u,
-        0x140 => u,
-        0x240 => 1.0,
-        0x280 => 100.0,
-        0x2C0 => 440.0,
-        _ => 0.0,
-    }
-}
-
 /// One instance, every port connected, activated.
 struct Host {
     d: &'static Descriptor,
-    h: *mut c_void,
+    h: ladspa::Handle,
     // Boxed so the buffers stay put while connected.
     _controls: Box<[f32]>,
     input: Box<[f32; BLOCK]>,
@@ -127,8 +81,7 @@ struct Host {
 
 impl Host {
     fn new(plugin: &Plugin) -> Self {
-        // SAFETY: a plugin's descriptor is a static `LADSPA_Descriptor`.
-        let d = unsafe { &*plugin.descriptor.cast::<Descriptor>() };
+        let d = plugin.descriptor;
         let h = match plugin.instantiate {
             Some(instantiate) => instantiate(),
             // SAFETY: `d` is the plugin's own descriptor.
@@ -147,7 +100,7 @@ impl Host {
                     &*d.port_range_hints.add(port),
                 )
             };
-            let (is_input, is_audio) = (kind & 0x1 != 0, kind & 0x8 != 0);
+            let (is_input, is_audio) = (kind & PORT_INPUT != 0, kind & PORT_AUDIO != 0);
             let buffer = match (is_audio, is_input) {
                 (true, true) => input.as_mut_ptr(),
                 (true, false) => output.as_mut_ptr(),
@@ -156,7 +109,7 @@ impl Host {
                         .controls
                         .iter()
                         .find(|&&(p, _)| p as usize == port)
-                        .map_or_else(|| hint_default(hint), |&(_, v)| v);
+                        .map_or_else(|| hint.default_value().unwrap_or(0.0), |&(_, v)| v);
                     &raw mut controls[port]
                 }
             };

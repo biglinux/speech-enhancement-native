@@ -303,7 +303,10 @@ impl Stream {
                 Engine::Gpu(gpu) => {
                     // SAFETY: as above.
                     if let Err(e) = unsafe { gpu.run(&model.weights, spectra, raw) } {
-                        eprintln!("voice-isolator: {e}; the input passes as it is");
+                        plugin_guard::log(
+                            c"voice-isolator",
+                            &format!("{e}; the input passes as it is"),
+                        );
                         self.failed = true;
                         raw.fill(0.0);
                     }

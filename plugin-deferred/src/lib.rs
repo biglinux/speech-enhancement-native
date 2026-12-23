@@ -40,6 +40,7 @@
 //! [`team`] spreads one model call over threads that follow the caller's
 //! real-time priority.
 
+use plugin_guard::ladspa::{Descriptor, Hint, PORT_AUDIO, PORT_INPUT, PORT_OUTPUT};
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -50,10 +51,6 @@ use std::time::{Duration, Instant};
 mod realtime;
 pub mod team;
 pub use realtime::Realtime;
-
-const PORT_INPUT: c_int = 0x1;
-const PORT_OUTPUT: c_int = 0x2;
-const PORT_AUDIO: c_int = 0x8;
 
 /// Frames the worker hands the inner plugin at once: 10 ms.
 pub const WORK_BLOCK: usize = 480;
@@ -75,44 +72,12 @@ const MAX_BLOCK: usize = 8192;
 /// The longest a worker that is behind computes without sleeping.
 pub const BLOCK_AT_LEAST: Duration = Duration::from_millis(50);
 
-/// LADSPA 1.1's port range hint.
-#[repr(C)]
-pub struct Hint {
-    descriptor: c_int,
-    lower: f32,
-    upper: f32,
-}
-
-/// LADSPA 1.1's descriptor, which every plugin of this repository declares
-/// with this layout.
-#[repr(C)]
-pub struct Descriptor {
-    pub unique_id: c_ulong,
-    pub label: *const c_char,
-    pub properties: c_int,
-    pub name: *const c_char,
-    pub maker: *const c_char,
-    pub copyright: *const c_char,
-    pub port_count: c_ulong,
-    pub port_descriptors: *const c_int,
-    pub port_names: *const *const c_char,
-    pub port_range_hints: *const Hint,
-    pub implementation_data: *mut c_void,
-    pub instantiate: Option<unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void>,
-    pub connect_port: Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut f32)>,
-    pub activate: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub run: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    pub run_adding: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    pub set_run_adding_gain: Option<unsafe extern "C" fn(*mut c_void, f32)>,
-    pub deactivate: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub cleanup: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
 /// An inner plugin and the descriptor that publishes it deferred. The
 /// descriptor comes first, so the host's pointer to it is one to this.
 #[repr(C)]
 pub struct Deferred {
     desc: Descriptor,
+    label: &'static CStr,
     inner: &'static Descriptor,
     audio_in: Vec<usize>,
     audio_out: Vec<usize>,
@@ -208,7 +173,7 @@ pub unsafe fn wrap(
             (
                 *inner.port_descriptors.add(port),
                 CStr::from_ptr(*inner.port_names.add(port)),
-                &*inner.port_range_hints.add(port),
+                *inner.port_range_hints.add(port),
             )
         };
         match (kind & PORT_AUDIO != 0, kind & PORT_INPUT != 0) {
@@ -224,22 +189,14 @@ pub unsafe fn wrap(
         }
         kinds.push(kind);
         strings.push(name.to_owned());
-        hints.push(Hint {
-            descriptor: hint.descriptor,
-            lower: hint.lower,
-            upper: hint.upper,
-        });
+        hints.push(hint);
     }
     for &port in &audio_in {
         let mut delayed = strings[port].as_bytes().to_vec();
         delayed.extend_from_slice(b" (delayed)");
         strings.push(CString::new(delayed).expect("port names hold no NUL"));
         kinds.push(PORT_OUTPUT | PORT_AUDIO);
-        hints.push(Hint {
-            descriptor: 0,
-            lower: 0.0,
-            upper: 0.0,
-        });
+        hints.push(Hint::NONE);
     }
     let names: Vec<*const c_char> = strings.iter().map(|name| name.as_ptr()).collect();
     let least_blocks = pacing.least_blocks.clamp(1, BATCH_BLOCKS);
@@ -270,6 +227,7 @@ pub unsafe fn wrap(
     };
     Deferred {
         desc,
+        label,
         inner,
         audio_in,
         audio_out,
@@ -437,9 +395,11 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     let (Some(inner_instantiate), Some(_), Some(_)) =
         (w.inner.instantiate, w.inner.connect_port, w.inner.run)
     else {
+        plugin_guard::log(w.label, "the plugin lacks an entry point");
         return std::ptr::null_mut();
     };
     if w.audio_in.is_empty() {
+        plugin_guard::log(w.label, "the plugin has no audio input");
         return std::ptr::null_mut();
     }
     // SAFETY: the inner descriptor's own entry point, with its descriptor.
@@ -490,12 +450,16 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
                 work(&shared, worker);
             })
     };
-    let Ok(thread) = thread else {
-        if let Some(inner_cleanup) = w.inner.cleanup {
-            // SAFETY: the worker never started, so the instance is unused.
-            unsafe { inner_cleanup(handle) };
+    let thread = match thread {
+        Ok(thread) => thread,
+        Err(error) => {
+            plugin_guard::log(w.label, &format!("cannot start its worker: {error}"));
+            if let Some(inner_cleanup) = w.inner.cleanup {
+                // SAFETY: the worker never started, so the instance is unused.
+                unsafe { inner_cleanup(handle) };
+            }
+            return std::ptr::null_mut();
         }
-        return std::ptr::null_mut();
     };
     let channels_out = w.audio_out.len() + w.audio_in.len();
     let instance = Box::new(Instance {

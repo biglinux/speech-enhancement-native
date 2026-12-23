@@ -7,6 +7,9 @@
 - Intel Core i5-13400: AVX2, FMA, AVX-VNNI, hybrid P/E cores. Measure on a P-core.
 - AMD Ryzen 7 5700U: AVX2 and FMA without VNNI, the second machine of the
   [VoxLock](voxlock.md) figures, which the i3 cannot run.
+- The [VoxLock](voxlock.md) and [Voice Isolator](voice-isolator.md) figures also name
+  an AMD Ryzen 5 5600H (AVX2 and FMA without VNNI) and, for Vulkan, an NVIDIA
+  GTX 1660 Ti.
 
 ## Current cost
 
@@ -34,10 +37,11 @@ taskset -c 4 perf stat -e task-clock,cycles:u,instructions:u -- <command>
 
 ## Build rules
 
-- **No `target-cpu`.** The packages run on any x86-64, except `voxlock-native`,
-  whose engine refuses a CPU without AVX2 and FMA. Wider SIMD is reached only
+- **No `target-cpu`.** The packages run on any x86-64, except `voxlock-native`
+  and `voice-isolator-native`, whose engines refuse a CPU without AVX2 and FMA. Wider SIMD is reached only
   through `#[target_feature]` functions chosen at runtime by `simd_tier()`
   (0 scalar, 1 SSE4.1, 2 AVX, 3 AVX2+FMA), which is resolved once and cached.
+  The 8-bit products ask `simd_levels()` for AVX-VNNI besides, with AVX2.
   The diagnostic features `force-sse41` and `force-avx1` cap that tier, to
   compare tiers on one machine; packages never enable them.
 - **f32 reductions do not autovectorize** without fast-math, so every dot

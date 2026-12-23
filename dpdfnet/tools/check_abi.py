@@ -55,7 +55,7 @@ def main() -> None:
         "--lib", type=Path, default=Path("target/release/libdpdfnet_native.so")
     )
     p.add_argument("--bundle", type=Path, required=True)
-    p.add_argument("--report", type=Path, default=Path("abi-results.json"))
+    p.add_argument("--report", type=Path, help="Also write the results to this file")
     args = p.parse_args()
     rng = np.random.default_rng(915)
     x = rng.normal(0, 0.02, 10000).astype(np.float32)
@@ -136,8 +136,8 @@ def main() -> None:
         "descriptor_size": C.sizeof(Descriptor),
         "unsigned_long_size": C.sizeof(C.c_ulong),
     }
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report, indent=2) + "\n")
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 
 

@@ -40,17 +40,15 @@ impl Plan {
     pub(crate) fn select() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
-            if !cfg!(feature = "force-sse41")
-                && !cfg!(feature = "force-avx1")
-                && std::is_x86_feature_detected!("avx2")
-            {
+            let cpu = ops::simd_levels();
+            if cpu.avx2 {
                 return Self {
                     one: wide::avx2_one,
                     four: wide::avx2_four,
                 };
             }
-            if std::is_x86_feature_detected!("sse4.1") {
-                if !cfg!(feature = "force-sse41") && std::is_x86_feature_detected!("avx") {
+            if cpu.sse41 {
+                if cpu.avx {
                     return Self {
                         one: xmm::vex_one,
                         four: wide::vex_broadcast_four,

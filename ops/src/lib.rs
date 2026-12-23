@@ -3,7 +3,8 @@
 //! the int8 layers over them (`linear`), GRU cells, convolutions on the frequency
 //! axis, activation quantization and the Hadamard rotation that eases it
 //! (`rotation`), the 48/16 kHz resamplers, and the safetensors
-//! reader and bundle writer of the checkpoints the engines load (`safetensors`).
+//! reader and bundle writer of the checkpoints the engines load (`safetensors`);
+//! also the command line their file tools share (`args`).
 //!
 //! [`simd_tier`] picks each kernel once per CPU: scalar, SSE4.1, AVX or AVX2+FMA;
 //! the integer products read [`simd_levels`], where AVX2 needs no FMA, and the
@@ -34,6 +35,7 @@ macro_rules! fma_sel {
     };
 }
 
+pub mod args;
 mod conv;
 pub mod cpus;
 mod gru;
