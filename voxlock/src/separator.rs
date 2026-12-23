@@ -523,7 +523,8 @@ impl Job<'_> {
             }
             self.sleepers.fetch_add(1, Ordering::AcqRel);
             if self.finished[p].load(Ordering::Acquire) < tasks {
-                futex_wait(&self.progress, seen);
+                // `failed` is raised without a wake.
+                futex_wait(&self.progress, seen, Some(Duration::from_millis(1)));
             }
             self.sleepers.fetch_sub(1, Ordering::AcqRel);
         }

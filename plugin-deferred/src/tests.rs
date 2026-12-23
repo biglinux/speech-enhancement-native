@@ -1,5 +1,6 @@
 use super::*;
 use plugin_guard::ladspa::{PORT_CONTROL, PortNames};
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
 #[path = "../../testdata/heap_calls.rs"]

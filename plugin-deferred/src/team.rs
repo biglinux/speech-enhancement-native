@@ -231,7 +231,7 @@ fn serve(shared: &Shared, thread: usize) {
             }
             shared.sleepers.fetch_add(1, Ordering::SeqCst);
             if shared.generation.load(Ordering::SeqCst) == seen {
-                futex_wait(&shared.generation, seen);
+                futex_wait(&shared.generation, seen, None);
             }
             shared.sleepers.fetch_sub(1, Ordering::SeqCst);
         }
@@ -293,14 +293,18 @@ pub fn share_priority(
         .or_else(|| may_block.then(|| Realtime::request(tid, priority)));
 }
 
-/// Sleeps while `word` holds `seen`, at most a millisecond, so a missed wake or a
-/// flag set without one costs no more; it may return sooner for no reason.
-pub fn futex_wait(word: &AtomicU32, seen: u32) {
-    let timeout = libc::timespec {
+/// Sleeps while `word` holds `seen`, until [`futex_wake`] or, with a `limit` under a
+/// second, that long; it may return sooner for no reason. Without a limit, whoever
+/// changes `word` must wake it.
+pub fn futex_wait(word: &AtomicU32, seen: u32, limit: Option<Duration>) {
+    let timeout = limit.map(|limit| libc::timespec {
         tv_sec: 0,
-        tv_nsec: 1_000_000,
-    };
-    // SAFETY: `word` is a live, aligned u32 and `timeout` a valid timespec; the
+        tv_nsec: limit.subsec_nanos().into(),
+    });
+    let timeout = timeout
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: `word` is a live, aligned u32 and `timeout` null or a valid timespec; the
     // kernel only reads them. Any return sends the caller back to its checks.
     unsafe {
         libc::syscall(
@@ -308,7 +312,7 @@ pub fn futex_wait(word: &AtomicU32, seen: u32) {
             word.as_ptr(),
             libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
             seen,
-            &raw const timeout,
+            timeout,
         );
     }
 }
@@ -352,6 +356,25 @@ mod tests {
         for _ in 0..50 {
             drop(Team::new(4, "team-test"));
         }
+    }
+
+    /// Guards: idle cost: a timed wait woke each worker a thousand times a second.
+    #[test]
+    fn idle_worker_stays_asleep() {
+        let team = Team::new(1, "team-test");
+        team.run(2, &|_, _| {});
+        let sleeps = || {
+            let tid = team.shared.tids[0].load(Ordering::Acquire);
+            let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
+            let count = status
+                .lines()
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+            count.unwrap().trim().parse::<u64>().unwrap()
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let before = sleeps();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(sleeps() - before, 0, "wakes of an idle worker");
     }
 
     #[test]
