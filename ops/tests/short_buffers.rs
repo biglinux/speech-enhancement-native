@@ -25,8 +25,12 @@ fn f(len: usize) -> Vec<f32> {
 
 #[test]
 fn integer_products_refuse_short_buffers() {
+    let (rows, cols) = (24, 12);
+    refuses_short("matvec_w8a16", &[rows, rows * cols, rows, cols], |l| {
+        let (w, q) = (vec![1i8; l[1]], vec![1i16; l[3]]);
+        ops::matvec_w8a16(&mut f(l[0]), &w, &f(l[2]), &q, 0.5, rows, cols);
+    });
     for n in [1, 4, 7] {
-        let (rows, cols) = (24, 12);
         let (y, q) = ((n - 1) * 32 + rows, (n - 1) * 16 + cols);
         refuses_short("matmul_w8a16", &[y, rows * cols, rows, q], |l| {
             let (w, q) = (vec![1i8; l[1]], vec![1i16; l[3]]);
