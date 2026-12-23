@@ -117,13 +117,14 @@ mixing step to the next block's, is one phase of token ranges, one range per
 thread, whose int8 products share each weight load among the range's tokens;
 each mixing step is a phase of its own, by band for the time attention and the
 time Mamba (46 tasks), by frame and head for the attention across bands and by
-frame and direction for the Mamba across bands. The threads are kept together on
-one hardware thread of each fast core, the caller during each call: free to run
-anywhere, two of them met on the hardware threads of one core, and four threads
-ran 10 ms blocks slower than two. Which core each takes is the scheduler's choice,
-so that a real-time thread moves off one that another stream, or the audio server,
-keeps busy. The workers follow the caller's real-time priority and flush denormals
-as it does. No sum runs in another order with another split, so the output does
+frame and direction for the Mamba across bands. The threads are kept together
+on one hardware thread of each fast core, the caller during each call: free to
+run anywhere, two of them met on the hardware threads of one core, and four
+threads ran 10 ms blocks slower than two. More threads than fast cores take
+slower ones too. Which core each takes is the scheduler's choice, so that a
+real-time thread moves off one that another stream, or the audio server, keeps
+busy. The workers follow the caller's real-time priority and flush denormals as
+it does. No sum runs in another order with another split, so the output does
 not depend on the threads.
 
 On the i5-13400, once the 12 s window is full, CPU time per minute of audio by
@@ -151,7 +152,7 @@ strides whose loads waited on the stores before them. A stream holds about
 a model, and the attention's keys and values, 242 MB.
 
 Two streams at once need more fast cores than the six of the i5-13400: a 40 ms call
-of each takes 43 to 51 ms at the median, so neither keeps up.
+of each takes 43 to 51 ms at the median, at ordinary priority, so neither keeps up.
 
 `voice-isolator-enhance` streams raw f32 48 kHz mono from stdin to stdout;
 `--threads` sets its threads, by default one per core of the fastest kind, at

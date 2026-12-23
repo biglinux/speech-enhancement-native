@@ -164,7 +164,8 @@ impl Network {
     /// hardware threads of one core, where each runs the products at about half
     /// speed, and a token range on a slower core holds up its phase. Which core
     /// each takes is the scheduler's choice, so that a stream leaves the cores that
-    /// another keeps busy.
+    /// another keeps busy. More threads than fast cores take the next CPUs of
+    /// [`ops::cpus::by_speed`] too, and one alone runs anywhere.
     pub fn new(weights: &Weights, capacity: usize, lookahead: usize, threads: usize) -> Self {
         let tokens = capacity * BANDS;
         let carried = weights
