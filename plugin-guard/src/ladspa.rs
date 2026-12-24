@@ -256,8 +256,8 @@ unsafe fn report_failure<P: Plugin>(plugin: &mut P) {
     }
 }
 
-/// `run`; without [`INPUT`] the output is silence, without [`OUTPUT`] nothing
-/// happens.
+/// `run`; without [`INPUT`] the output is silence, and without either the control
+/// outputs alone are written.
 ///
 /// # Safety
 /// As for [`crate::instance`], and the connected ports hold what [`Plugin::run`]
@@ -270,18 +270,16 @@ pub unsafe extern "C" fn run<P: Plugin>(h: Handle, n: c_ulong) {
     let ports = guarded.plugin().ports();
     let (input, output) = (ports[INPUT], ports[OUTPUT]);
     let n = n as usize;
-    if output.is_null() {
-        return;
-    }
-    if input.is_null() {
+    if input.is_null() && !output.is_null() {
         // SAFETY: the caller answers for the output's size.
         unsafe { std::ptr::write_bytes(output, 0, n) };
-        return;
     }
     guarded.run(
-        // SAFETY: both are connected, and the caller answers for the sizes.
+        // SAFETY: `run` has both buffers, and the caller answers for the sizes.
         |plugin| unsafe {
-            plugin.run(n);
+            if !input.is_null() && !output.is_null() {
+                plugin.run(n);
+            }
             report_latency(plugin);
         },
         |plugin| {
@@ -388,6 +386,19 @@ mod tests {
             cleanup::<Copies>(h);
         }
         assert_eq!(latency, 0.0);
+    }
+
+    #[test]
+    fn latency_needs_no_audio() {
+        let mut latency = -1.0f32;
+        let h = crate::instantiate(c"copies", || Ok(Copies([std::ptr::null_mut(); 4])));
+        // SAFETY: a live handle until its cleanup, and `latency` outlives it.
+        unsafe {
+            connect_port::<Copies>(h, DELAY as c_ulong, &raw mut latency);
+            run::<Copies>(h, 0);
+            cleanup::<Copies>(h);
+        }
+        assert_eq!(latency, 7.0);
     }
 
     #[test]
