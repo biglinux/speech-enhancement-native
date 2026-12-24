@@ -5,8 +5,8 @@
 //! ECAPA-TDNN kept frozen in training, also gives speaker embeddings through its
 //! own head, which the separator does not use.
 
-use crate::tensors::Tensors;
 use crate::{BANDS, FEAT, Fft, HEADS, HOP, N_FFT, N_FREQ, VOICE_LEN, reflect_pad};
+use ops::safetensors::Tensors;
 
 /// STFT frames of the padded 3 s sample.
 pub const SAMPLE_FRAMES: usize = 1 + VOICE_LEN / HOP;
@@ -34,12 +34,14 @@ pub struct Voice {
     pub(crate) spec: Vec<i16>,
     pub(crate) spec_t: Vec<i16>,
     pub(crate) spec_scale: Vec<f32>,
-    /// `[band][head][d][frame]` keys, one scale per `d`.
+    /// `[band][head][d / 2][frame][d % 2]` keys, one scale per `d`.
     pub(crate) k: Vec<i16>,
     pub(crate) k_scale: Vec<f32>,
-    /// `[band][head][frame][d]` values, one scale per frame.
+    /// `[band][head][frame / 2][d][frame % 2]` values, one scale per frame.
     pub(crate) v: Vec<i16>,
     pub(crate) v_scale: Vec<f32>,
+    /// The voice sample's level, as [`crate::presence::level`] gives it.
+    pub(crate) level: f32,
 }
 
 /// 1-D convolution over time-major `[t][channel]` activations, zero padded to
@@ -600,9 +602,7 @@ pub(crate) fn embed(w: &Weights, fft: &Fft, audio: &[f32]) -> Result<[f32; EMBED
     if audio.len() < MIN_EMBED {
         return Err(format!("embedding needs at least {MIN_EMBED} samples"));
     }
-    if !audio.iter().all(|v| v.is_finite()) {
-        return Err("the audio holds a non-finite value".into());
-    }
+    crate::check_samples("the audio", audio)?;
     let _denormals = ops::DenormalGuard::new();
     let feats = fbank(w, fft, audio);
     let frames = feats.len() / MELS;
@@ -620,7 +620,7 @@ pub(crate) fn embed(w: &Weights, fft: &Fft, audio: &[f32]) -> Result<[f32; EMBED
     Ok(head.embed(&joined, frames))
 }
 
-/// The shortest audio [`embed`] takes: two fbank frames, for the deviation.
+/// The shortest audio `embed` takes: two fbank frames, for the deviation.
 pub const MIN_EMBED: usize = FBANK_WIN + FBANK_HOP;
 
 /// Quantizes each `len`-long vector of `x` to int16, returning one scale per vector.
@@ -634,6 +634,23 @@ fn quantize_rows(x: &[f32], len: usize) -> (Vec<i16>, Vec<f32>) {
     (q, scales)
 }
 
+/// The `len`-long rows of `q` two by two, each pair's values side by side as
+/// `vpmaddwd` multiplies them.
+fn interleave_pairs(q: &[i16], len: usize) -> Vec<i16> {
+    let pairs = q.chunks_exact(2 * len);
+    assert!(pairs.remainder().is_empty());
+    pairs
+        .flat_map(|pair| {
+            let (even, odd) = pair.split_at(len);
+            even.iter().zip(odd).flat_map(|(&a, &b)| [a, b])
+        })
+        .collect()
+}
+
+/// Below any recording, -200 dBFS; from about 1e-22 a sample's normalization leaves
+/// the range of an f32, and every separated frame is NaN.
+const SILENCE: f32 = 1e-10;
+
 impl Voice {
     /// Enrolls exactly [`VOICE_LEN`] samples of the speaker at 16 kHz.
     pub(crate) fn enroll(
@@ -643,11 +660,8 @@ impl Voice {
         sample: &[f32],
     ) -> Result<Self, String> {
         assert_eq!(sample.len(), VOICE_LEN);
-        if sample.iter().all(|&v| v == 0.0) {
+        if sample.iter().all(|&v| v.abs() < SILENCE) {
             return Err("the voice sample is silent".into());
-        }
-        if !sample.iter().all(|v| v.is_finite()) {
-            return Err("the voice sample holds a non-finite value".into());
         }
         let _denormals = ops::DenormalGuard::new();
 
@@ -721,10 +735,11 @@ impl Voice {
             spec,
             spec_t,
             spec_scale,
-            k,
+            k: interleave_pairs(&k, SPK_FRAMES),
             k_scale,
-            v,
+            v: interleave_pairs(&v, DH),
             v_scale,
+            level: crate::presence::level(sample),
         })
     }
 }

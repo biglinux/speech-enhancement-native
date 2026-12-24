@@ -1,0 +1,79 @@
+#version 460
+#include "common.glsl"
+
+// One token a workgroup: x += y1 + y2, that sum normalized first with POST;
+// then out = x, scaled and shifted with FILM and normalized with NORM.
+layout(local_size_x = 32) in;
+
+const uint ADD = 1, ADD2 = 2, POST = 4, FILM = 8, NORM = 16, BANDED = 32;
+
+layout(push_constant) uniform Push {
+    Float4 x;
+    Half4 y1;
+    Half4 y2;
+    Float4 post; // 128 gains, 128 biases, as `norm`
+    Float4 film;
+    Float4 norm;
+    Half4 o;
+    uint mode;
+};
+
+shared float part[32];
+
+float total(vec4 v[4]) {
+    uint i = gl_LocalInvocationID.x;
+    part[i] = dot(v[0] + v[1] + v[2] + v[3], vec4(1));
+    barrier();
+    float s = 0;
+    for (uint k = 0; k < 32; k++) {
+        s += part[k];
+    }
+    barrier();
+    return s;
+}
+
+void normalize512(inout vec4 v[4], Float4 weights, uint base) {
+    float mean = total(v) / 512.0;
+    vec4 squares[4];
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        v[k] -= mean;
+        squares[k] = v[k] * v[k];
+    }
+    float inv = inversesqrt(total(squares) / 512.0 + 1e-5);
+    uint i = base + gl_LocalInvocationID.x * 4;
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        v[k] = v[k] * inv * weights.v[i + k] + weights.v[i + 128 + k];
+    }
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationID.x * 4;
+    uint at = t * 128 + i;
+    vec4 v[4];
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        v[k] = vec4(0);
+        if ((mode & ADD) != 0) {
+            v[k] += vec4(y1.v[at + k]);
+        }
+        if ((mode & ADD2) != 0) {
+            v[k] += vec4(y2.v[at + k]);
+        }
+    }
+    if ((mode & POST) != 0) {
+        normalize512(v, post, 0);
+    }
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        v[k] += x.v[at + k];
+        x.v[at + k] = v[k];
+        if ((mode & FILM) != 0) {
+            v[k] = v[k] * film.v[i + k] + film.v[i + 128 + k];
+        }
+    }
+    if ((mode & NORM) != 0) {
+        normalize512(v, norm, (mode & BANDED) != 0 ? t % BANDS * 256 : 0);
+    }
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        o.v[at + k] = f16vec4(v[k]);
+    }
+}

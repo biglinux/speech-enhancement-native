@@ -193,6 +193,8 @@ impl Silence {
 }
 
 impl AudioProcessor {
+    /// # Errors
+    /// If the bundle's weights do not build the model or its analysis and synthesis windows.
     pub fn new(bundle: Arc<Bundle>) -> Result<Self> {
         let mut model = Model::new(&bundle)?;
         model.set_input_floor(true);
@@ -435,8 +437,8 @@ mod tests {
         assert_eq!(p.dry_mix.to_bits(), ops::atten_lim_from_db(48.0).to_bits());
     }
 
-    // A NaN in the front's running mean leaves the output finite, since the int16
-    // activations read it as zero, but would degrade every later hop.
+    // A NaN in the front's running mean can leave the output finite, since the gates'
+    // clamps turn it into a finite gate, but would degrade every later hop.
     #[test]
     fn poisoned_model_state_restarts() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16");

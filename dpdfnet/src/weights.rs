@@ -158,6 +158,9 @@ impl Bundle {
             Into::into,
         )
     }
+    /// # Errors
+    /// If `manifest.json` or `weights.bin` cannot be read or exceeds its size cap, or
+    /// the manifest does not describe these weights.
     pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Self>> {
         let dir = dir.as_ref();
         let m = read_bounded(&dir.join("manifest.json"), MANIFEST_LIMIT)?;
@@ -222,6 +225,9 @@ impl Bundle {
         Ok(widened)
     }
     /// Parses the manifest again; for construction, never for processing.
+    ///
+    /// # Errors
+    /// If the stored manifest is not JSON.
     pub fn manifest(&self) -> Result<Value> {
         serde_json::from_slice(&self.manifest_json).map_err(|e| e.to_string())
     }
@@ -306,6 +312,45 @@ mod tests {
             b.i8s(&serde_json::json!({"dtype":"i8","offset":0,"len":1}), 1)
                 .is_err()
         );
+    }
+    /// Each damaged bundle or tensor entry is refused by the check made for it,
+    /// so none stands in for another that is gone.
+    #[test]
+    fn damaged_bundles_name_their_defect() {
+        let blob = [0u8; 16];
+        let b = bundle(&blob);
+        let manifest = b.manifest().unwrap();
+        let open = |m: &Value, pad: usize| {
+            let mut m = serde_json::to_vec(m).unwrap();
+            m.resize(m.len().max(pad), b' ');
+            Bundle::from_bytes(&m, &blob).map(drop)
+        };
+        assert_eq!(open(&manifest, 0), Ok(()));
+        let mut foreign = manifest.clone();
+        foreign["architecture"] = "dpdfnet-16k-v1".into();
+        let entry = |dtype: &str| serde_json::json!({"dtype":dtype,"offset":0,"len":4});
+        let short = b.i8s(&entry("i8"), 4).unwrap();
+        for (defect, refused) in [
+            ("model too large", open(&manifest, MANIFEST_LIMIT + 1)),
+            ("wrong model architecture", open(&foreign, 0)),
+            ("wrong tensor dtype", b.f32s(&entry("i8"), 4).map(drop)),
+            ("wrong tensor dtype", b.i8s(&entry("f32"), 4).map(drop)),
+            ("f32 tensor shape", b.f32s(&entry("f32"), 3).map(drop)),
+            ("i8 tensor shape", b.i8s(&entry("i8"), 5).map(drop)),
+            ("192x64", b.widened_recurrent(&short).map(drop)),
+        ] {
+            let error = refused.err().unwrap_or_default();
+            assert!(error.contains(defect), "{defect}: got {error:?}");
+        }
+    }
+    #[test]
+    fn oversized_file_refused_unread() {
+        let path = std::env::temp_dir().join(format!("dpdfnet-oversized-{}", std::process::id()));
+        std::fs::write(&path, [0; 9]).unwrap();
+        let (within, past) = (read_bounded(&path, 9), read_bounded(&path, 8));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(within, Ok(vec![0; 9]));
+        assert!(past.is_err_and(|e| e.contains("exceeds size limit")));
     }
     #[test]
     fn schema_1_gets_repacking_hint() {

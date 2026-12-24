@@ -75,8 +75,10 @@ project is not affiliated with or endorsed by the upstream authors.
    voxlock-native installs the file voxlock-bundle writes from it,
    /usr/share/voxlock-native/model.safetensors.
    Changes: the matrices of the separator and of the speaker embedding head
-   stored as int8 rows with per-row f32 scales, the batch-norm step counters
-   dropped, every other tensor unchanged (voxlock/src/bundle.rs). The engine
+   stored as int8 rows with per-row f32 scales, those of the time LSTMs, of the
+   projections and of the mask estimator first rotated by a randomized Hadamard
+   matrix (ops/src/rotation.rs), the batch-norm step counters dropped, every
+   other tensor unchanged (voxlock/src/bundle.rs). The engine
    also reads the checkpoint itself and quantizes it the same way as it loads.
    Architecture: BSRNN target-speaker extraction from WeSep and the ECAPA-TDNN
    speaker encoder from WeSpeaker (both Apache-2.0).
@@ -93,6 +95,33 @@ project is not affiliated with or endorsed by the upstream authors.
    Changes: the ONNX initializers written as raw little-endian f32, transposed
    to `[in][out]` and with each LSTM direction's two biases summed
    (pyannote-segmentation/tools/export_weights.py), values otherwise unchanged.
+
+8. Inworld Voice Isolator v1 realtime
+   Inworld AI. https://github.com/inworld-ai/voice-isolator
+   License: Apache-2.0.
+   Checkpoint denoiser_realtime.safetensors (voice-isolator-v1-realtime) from
+   https://huggingface.co/inworld/voice-isolator, revision
+   9b0285b3fe8403aa8e2f1dbb2165a80a4294c970, sha256
+   76598f05523c0669e76562a8b2f31c9d395fca316e80c907ee11775e7497ae0f.
+   Not in the repository: the package build downloads the checkpoint, and
+   voice-isolator-native installs the file voice-isolator-bundle writes from
+   it, /usr/share/voice-isolator-native/model.safetensors.
+   Changes: every matrix of a product stored as int8 rows with per-row f32
+   scales, those of the backbone's blocks first rotated by a randomized Hadamard
+   matrix (ops/src/rotation.rs), every other tensor and the metadata unchanged
+   (voice-isolator/src/lib.rs, write_bundle). The engine also reads the
+   checkpoint itself and quantizes it the same way as it loads. Third-party
+   datasets used to train the model are credited in the upstream NOTICE.
+
+9. Speaker presence detector
+   Part of this repository's VoxLock engine, under the repository's license
+   (MIT OR Apache-2.0).
+   File: voxlock/model/presence.bin
+   Trained on LibriSpeech, by Vassil Panayotov, Guoguo Chen, Daniel Povey and
+   Sanjeev Khudanpur, https://www.openslr.org/12, License: CC BY 4.0,
+   https://creativecommons.org/licenses/by/4.0/, over the activations of
+   VoxLock's separator (6).
+   How it was made: docs/voxlock.md, Resting without the speaker.
 
 Rust dependencies keep their own licenses; `cargo deny check licenses` lists
 them.

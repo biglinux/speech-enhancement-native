@@ -1,6 +1,10 @@
-//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC, Silero and
-//! VoxLock engines: f32, W8A16 and W8A8 matrix products, GRU cells, convolutions on
-//! the frequency axis, activation quantization and the 48/16 kHz resamplers.
+//! Numeric kernels shared by the DeepFilterNet3, DPDFNet, GTCRN-AEC, Silero,
+//! VoxLock and Voice Isolator engines: f32, W8A16 and W8A8 matrix products and
+//! the int8 layers over them (`linear`), GRU cells, convolutions on the frequency
+//! axis, activation quantization and the Hadamard rotation that eases it
+//! (`rotation`), the 48/16 kHz resamplers, and the safetensors
+//! reader and bundle writer of the checkpoints the engines load (`safetensors`);
+//! also the command line their file tools share (`args`).
 //!
 //! [`simd_tier`] picks each kernel once per CPU: scalar, SSE4.1, AVX or AVX2+FMA;
 //! the integer products read [`simd_levels`], where AVX2 needs no FMA, and the
@@ -8,8 +12,14 @@
 //! libm math; the SIMD GRU gates and `log10` use range-reduced polynomials. Each
 //! kernel's docs say which tiers give the same bits.
 
-#![allow(clippy::needless_range_loop)] // numeric kernels index by design
-#![allow(clippy::too_many_arguments)] // kernels take weights, bias and dimensions explicitly
+#![expect(
+    clippy::needless_range_loop,
+    reason = "numeric kernels index by design"
+)]
+#![expect(
+    clippy::too_many_arguments,
+    reason = "kernels take weights, bias and dimensions explicitly"
+)]
 
 /// Picks the multiply-add inside the 256-bit kernels: real FMA in the AVX2
 /// expansion, a separate multiply and add in the AVX one. A const generic cannot do
@@ -25,23 +35,27 @@ macro_rules! fma_sel {
     };
 }
 
+pub mod args;
 mod conv;
 pub mod cpus;
 mod gru;
+pub mod linear;
 mod matvec;
 pub mod pack_format;
 mod packed;
 mod quad;
 mod quant;
 pub mod resample;
+pub mod rotation;
+pub mod safetensors;
 
 pub use conv::{depthwise_1x3, dw_row_k3s1_accum, dw_row_k3s2_accum, pointwise_conv2d};
 #[cfg(target_arch = "x86_64")]
 pub use gru::{exp8, sigmoid8, tanh8};
 pub use gru::{gru_cell_packed, gru_update, gru8};
 pub use matvec::{grouped_linear, matmul_t, matvec_t};
-pub use packed::matmul as matmul_w8a16;
-pub use quad::{matmul_w8a8, pack_quads, quantize_u8};
+pub use packed::{matmul as matmul_w8a16, matvec as matvec_w8a16};
+pub use quad::{fast_peak, matmul_w8a8, pack_quads, quantize_u8};
 pub use quant::quantize_i16;
 
 /// Sets flush-to-zero and denormals-are-zero on the calling thread and restores
@@ -114,6 +128,13 @@ fn write_mxcsr(csr: u32) {
     unsafe {
         std::arch::asm!("ldmxcsr [{p}]", p = in(reg) &csr, options(nostack, readonly, preserves_flags));
     }
+}
+
+/// Whether no value of `x` is NaN or infinite, read to its end without a branch.
+#[must_use]
+pub fn all_finite(x: &[f32]) -> bool {
+    let magnitude = |v: &f32| (v.to_bits() & 0x7fff_ffff) as i32;
+    x.iter().fold(0, |m: i32, v| m.max(magnitude(v))) < f32::INFINITY.to_bits() as i32
 }
 
 #[inline]
@@ -369,6 +390,9 @@ unsafe fn vdot_avx(a: &[f32], b: &[f32]) -> f32 {
 
 /// f32 dot product. The SIMD tiers reassociate the sum, so they are not
 /// bit-identical to each other or to [`vdot`].
+///
+/// # Panics
+/// If `a` and `b` differ in length.
 #[must_use]
 pub fn vdot_f32(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "vdot_f32: shape mismatch");
@@ -427,6 +451,9 @@ unsafe fn axpy_avx(y: &mut [f32], x: &[f32], a: f32) {
 }
 
 /// In-place AXPY `y += a*x` over equal-length slices.
+///
+/// # Panics
+/// If `y` and `x` differ in length.
 pub fn axpy_f32(y: &mut [f32], x: &[f32], a: f32) {
     assert_eq!(y.len(), x.len(), "axpy_f32: shape mismatch");
     #[cfg(target_arch = "x86_64")]
@@ -446,7 +473,7 @@ pub fn axpy_f32(y: &mut [f32], x: &[f32], a: f32) {
 
 /// 8-wide log10 for normal positive input. Splits off the IEEE exponent with
 /// 128-bit integer halves, so AVX suffices, then a degree-7 atanh series gives
-/// log2 of the mantissa. About 1e-4 relative error.
+/// log2 of the mantissa. Within 1.1e-5 of the logarithm, absolute.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 fn log10_8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
@@ -481,7 +508,7 @@ fn log10_8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 }
 
 /// In-place `out[i] = log10(out[i])`. On tiers 2 and 3, groups of eight normal
-/// positive values take the AVX polynomial (about 1e-4 relative error); everything
+/// positive values take the AVX polynomial (within 1.1e-5, absolute); everything
 /// else keeps libm's result and IEEE edge cases. Callers that need exact log10
 /// must use `f32::log10`.
 pub fn log10_slice(out: &mut [f32]) {
@@ -524,6 +551,19 @@ mod tests {
         assert!(is_silent_parts(&[&rest, &pulse]));
         assert!(!is_silent(&pulse));
         assert!(!is_silent_parts(&[&[0.1; 128], &rest[..128]]));
+    }
+
+    #[test]
+    fn any_non_finite_value_is_found() {
+        assert!(all_finite(&[]));
+        assert!(all_finite(&[f32::MAX, f32::MIN, -0.0, 1e-40]));
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in [0, 5, 16] {
+                let mut x = [1.0; 17];
+                x[at] = bad;
+                assert!(!all_finite(&x), "{bad} at {at}");
+            }
+        }
     }
 
     /// -70 dBFS RMS is the edge; a non-finite sample is never sound.
@@ -646,11 +686,18 @@ mod tests {
             1.0,
             10.0,
         ];
-        let mut output = input;
-        log10_slice(&mut output);
-        for (got, x) in output.into_iter().zip(input) {
-            let expected = x.log10();
-            assert!(got == expected || (got.is_nan() && expected.is_nan()));
+        // Alone among ones, so no other edge sends its group to libm.
+        for x in input {
+            let mut group = [1.0f32; 8];
+            group[3] = x;
+            log10_slice(&mut group);
+            let (got, expected) = (group[3], x.log10());
+            assert!(
+                got == expected
+                    || (got.is_nan() && expected.is_nan())
+                    || (got - expected).abs() <= 1.1e-5,
+                "log10 {x}: {got} vs {expected}"
+            );
         }
     }
 }

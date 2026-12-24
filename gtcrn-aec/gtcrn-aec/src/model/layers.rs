@@ -3,7 +3,10 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a kernel takes its buffers, weights and dimensions explicitly"
+)]
 pub(super) fn conv2d<'a>(
     arena: &'a Workspace,
     x: &GTensor,
@@ -212,7 +215,7 @@ pub(super) fn erb_bs<'a>(arena: &'a Workspace, x: &GTensor, bsw: &[f32]) -> GTen
 }
 
 /// One GRU step over `x`, carrying `h` in place (PyTorch layout, gate order
-/// [r,z,n]). Shared with the DAF controllers.
+/// `[r,z,n]`). Shared with the DAF controllers.
 pub(crate) fn gru_cell(
     x: &[f32],
     h: &mut [f32],
@@ -536,7 +539,7 @@ pub(super) fn dpgrnn<'a>(arena: &'a Workspace, x: &GTensor, d: &DpGrnn) -> GTens
     out
 }
 
-/// One spectrum `(257,T,2)` -> feature `(9,T,129)`: [mag,re,im] -> ERB merge -> SFE.
+/// One spectrum `(257,T,2)` -> feature `(9,T,129)`: `[mag,re,im]` -> ERB merge -> SFE.
 pub(super) fn feat<'a>(
     arena: &'a Workspace,
     spec: &[f32],

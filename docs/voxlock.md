@@ -31,30 +31,58 @@ in the layers it leaves unquantized.
 
 ## Numerics
 
-The engine follows the DeepFilterNet3 scheme on every matrix product: weights
-int8 per output row, activations int16 per vector, exact `i32` sums.
+Every matrix product takes int8 weights, one scale per output row, and sums
+exactly in `i32`. The activations are of one of three kinds:
+
+| Layers | Activations |
+|---|---|
+| Time LSTM, both projections, masker | uint8 per vector, rotated first |
+| Band BiLSTM | uint8 per vector |
+| Subband encoders, attention query and output | int16 per vector |
 
 ```text
 w scale[i] = max(|w[i,:]|) / 127      q in [-127, 127]
-x scale    = max(|x|) / 16383         xq in [-16383, 16383], rounded half away from zero
-y[i]       = (Σj q[i,j] · xq[j]) · w scale[i] · x scale
+
+int16: x scale = max(|x|) / 16383     xq in [-16383, 16383], rounded half away from zero
+       y[i]    = (Σj q[i,j] · xq[j]) · w scale[i] · x scale
+
+uint8: x scale = (max(x) - min(x)) / peak     zero = round(-min(x) / x scale)
+       xq      = clamp(round(x / x scale) + zero, 0, peak)
+       y[i]    = (Σj q[i,j] · xq[j] - zero · Σj q[i,j]) · w scale[i] · x scale
 ```
 
-- All linear layers are quantized this way: LSTM input and recurrent matrices,
-  projections, subband encoders, attention query and output, masker.
-- The attention keys and values are int16 per vector, with their scale folded
-  into the other operand; softmax and the weighted sum stay in f32. This halves
-  the 9.8 MB the keys and values take in f32.
-- `exp` is the polynomial of `ops/src/gru.rs` (degree 5 after range
-  reduction), also in sigmoid and tanh.
+- `peak` is 255 on a CPU with AVX-VNNI, whose `vpdpbusd` sums four such products
+  exactly, and 127 on plain AVX2, whose `vpmaddubsw` adds them in pairs in 16
+  bits: activations of 7 bits never saturate it.
+- The rotation is a Hadamard transform with fixed random signs
+  (`ops/src/rotation.rs`). It spreads a vector's peaks over all its values, so 8
+  bits hold them, and the same rotation of the weight rows keeps every product.
+  The band BiLSTM goes without: rotated, it is 2 dB further from f32 on the worst
+  excerpt with 7 bits and 4 dB with 8.
+- The attention keys and values are int16 per vector, half the 9.8 MB they take
+  in f32. The query and the softmax weights are scaled to int16 so that their
+  sums over them stay within `i32`.
+- `exp` is the polynomial of `ops/src/gru.rs` (degree 5 after range reduction)
+  in the softmax and the masker's sigmoid and tanh, and a cubic within 8e-5 in the
+  LSTM gates.
 - Biases, layer norms, group norms and the complex mask stay in f32.
 
-int16 activations, the polynomial `exp` and int16 keys and values each change
-the output by less than the weights do: alone, each matches f32 to 83–87 dB on
-the hardest recordings. All the remaining error comes from the int8 weights,
-and it is not chaotic error growing through the recurrent state.
-
 ### Fidelity
+
+SNR of the output against ORT f32 over 20 excerpts of 20 s, eight of AMI meetings
+and twelve of mixtures of LibriSpeech voices, half of these through DeepFilterNet3:
+
+| Activations | CPU | Mean | 10th percentile | Minimum |
+|---|---|---|---|---|
+| The engine's | i5 (8 bits) | 47.3 dB | 34.1 dB | 31.6 dB |
+| The engine's | Ryzen 5 5600H (7 bits) | 44.5 dB | 32.1 dB | 29.1 dB |
+| int16 throughout | Ryzen 5 5600H | 47.4 dB | 33.1 dB | 32.6 dB |
+
+The other measurements of this section and the next take int16 activations in every
+layer, or in all but the band BiLSTM where a table says so. int16 activations, the degree-5 `exp` and int16 keys and
+values each change the output by less than the weights do: alone, each matches f32
+to 83–87 dB on the hardest recordings. What error remains comes from the int8
+weights, and it is not chaotic error growing through the recurrent state.
 
 SNR of the output against ORT f32, on the Krisp Voice Isolation benchmark
 (265 recordings, 5.6 h, the voice sample taken from the loudest 3 s of the first
@@ -62,10 +90,10 @@ SNR of the output against ORT f32, on the Krisp Voice Isolation benchmark
 
 | Numerics | Mean | 5th percentile | Minimum |
 |---|---|---|---|
-| Engine scheme | 45.7 dB | 33.4 dB | 19.5 dB |
-| Engine scheme, band BiLSTM activations int8 | 45.6 dB | 33.4 dB | 19.1 dB |
+| int16 | 45.7 dB | 33.4 dB | 19.5 dB |
+| int16, band BiLSTM uint8 | 45.6 dB | 33.4 dB | 19.1 dB |
 
-On the first 60 s of 30 recordings, the engine scheme scores 43.6 dB mean and
+On the first 60 s of 30 recordings, int16 scores 43.6 dB mean and
 24.0 dB minimum against 42.0 and 22.0 for the published `int8`, 30.5 and 19.4
 for `int8-full` and 40.6 and 0.2 for `fp16`, which loses one recording
 (`phone_calls/116`) entirely. The 5700U gives the published `int8` the same
@@ -80,26 +108,19 @@ WER:
 |---|---|---|
 | Mixture | 23.21% | 66.49 |
 | ORT f32 | 5.23% | 0.07 |
-| Engine scheme | 5.24% | 0.07 |
-| Engine scheme, band BiLSTM activations int8 | 5.24% | 0.07 |
+| int16 | 5.24% | 0.07 |
+| int16, band BiLSTM uint8 | 5.24% | 0.07 |
 
 The model card reports 4.95% for f32 and 5.11% for the published `int8`. The
 mixture scores the same here, so the f32 gap most likely comes from the voice
 sample; the rows of this table share one and compare with each other.
 
-On CPUs with AVX-VNNI, the engine gives the band BiLSTM's input and recurrent
-products uint8 activations, asymmetric per vector, multiplied exactly by
-`vpdpbusd`. Plain AVX2 keeps them int16, since `pmaddubsw` saturates.
-
-```text
-x scale = (max(x) - min(x)) / 255     zero = round(-min(x) / x scale)
-xq      = clamp(round(x / x scale) + zero, 0, 255)
-y[i]    = (Σj q[i,j] · xq[j] - zero · Σj q[i,j]) · w scale[i] · x scale
-```
-
 ### Rejected
 
-- int8 activations on the time LSTM inputs: −7 dB on the worst recording.
+- 8-bit activations on the time LSTM inputs without the rotation: −7 dB on the
+  worst recording.
+- Tiles of 5 vectors in the uint8 product, for the 5 frames of a deferred run: no
+  faster than one of 4 and one of 1.
 - f32 weights for one group of layers: at most +1.5 dB mean, and no group fixes
   the worst recordings.
 - Vulkan compute: a call is about 240 dependent recurrent steps, and a step of
@@ -127,24 +148,36 @@ sets its threads, by default one per core of the fastest kind, at most 8:
 
 ```sh
 ffmpeg -i call.m4a -ar 16000 -ac 1 -f f32le - |
-    voxlock-isolate --model model.safetensors | ffmpeg -f f32le -ar 16000 -i - out.flac
+    voxlock-isolate | ffmpeg -f f32le -ar 16000 -i - out.flac
 ```
 
+Without `--voice`, a file as the [plugin](#plugin) takes, it enrolls the loudest
+3 s in the first 15 s of the call. This command and `voxlock-diarize` load the
+model the plugin does unless `--model` names a release checkpoint or a bundle, and
+every command ends with one of these statuses, the reason on stderr:
+
+| Status | Meaning |
+|---|---|
+| 0 | done, or `--help` printed |
+| 1 | the work failed: a file, the model, the audio or the output |
+| 2 | usage error: nothing was read or written |
+
 `voxlock-bundle CHECKPOINT OUT` writes the engine's own model file, 42 MB
-against the checkpoint's 109 MB (36 MB with xz): the matrices of the separator
-and of the speaker encoder's embedding head as the int8 rows the engine
-quantizes them to, the rest in f32 as the engine reads it. Either file loads to
-the same output and the same embeddings, bit for bit, with int16 and with uint8
-band activations.
+against the checkpoint's 109 MB (37.5 MB with `xz -6`), and refuses a file that
+is not a VoxLock checkpoint: the matrices of the separator and of the speaker
+encoder's embedding head as the int8 rows the engine quantizes them to, rotated
+where the layer is, the rest in f32 as the engine reads it. Either file loads
+to the same output and the same embeddings, bit for bit, with activations of 8
+bits and of 7.
 
 The frames of one call share each weight load: every layer except the time
 LSTM's recurrence takes all bands of all frames as one batch
 (`ops::matmul_w8a16`, `ops::matmul_w8a8`), and the time LSTM 16 bands of each
 frame. The integer sums are exact, so the number of frames per call does not
-change the output. The LSTM gates, softmax and masker `tanh` run 8 lanes wide
-on the polynomial `exp`.
+change the output. The LSTM gates, softmax and masker `tanh` run 8 lanes wide.
 
-Each `Separator` keeps a second thread. A call runs in 15 phases, each split
+Each `Separator` keeps a second thread. A call runs in 15 phases, or 17 with the
+presence detector below, each split
 into two tasks (a half of the bands, or a direction of the band BiLSTM) or one
 per frame, and either thread takes the next task of the current phase. The
 worker sleeps between calls; a task it does not reach in time, the caller runs,
@@ -166,8 +199,8 @@ For whole recordings, `Separator::with_threads` splits each phase into one task
 per thread, a group of bands or a direction of the BiLSTM over a group of
 frames, and takes three frames per thread in a call, so that each thread's
 products keep the rows per weight load of two threads at six frames. Every
-thread is pinned to its own physical core, fastest first, the caller at its
-first call; no sum is split, so the output is the same for any thread count.
+thread is pinned to its own physical core, fastest first, the caller during
+each call only, and a thread that works alone is not pinned; no sum is split, so the output is the same for any thread count.
 Over a 132 s call on the 5700U:
 
 | Threads | Wall time | CPU |
@@ -177,8 +210,9 @@ Over a 132 s call on the 5700U:
 | 6 | 20.3–21.1 s | 113–118 s |
 | 8 | 17.3–17.4 s | 133–135 s |
 
-On the first 60 s of the 30 recordings, the engine on plain AVX2 matches the
-numpy reference of the same numerics to 94.6 dB mean and 71.4 dB minimum
+`tools/reference.py` has the network in numpy with int16 or uint8 activations,
+not rotated. On the first 60 s of the 30 recordings, the engine with int16
+activations matches it to 94.6 dB mean and 71.4 dB minimum
 (`phone_calls/116`), where either one is 24 to 50 dB from f32: what separates
 them is float rounding (sum order, FFT), far below the quantization error. With
 uint8 band activations, the reference of those numerics matches the engine to
@@ -186,7 +220,8 @@ uint8 band activations, the reference of those numerics matches the engine to
 activation across a rounding boundary costs a whole uint8 step; against f32 both
 score 43.4 dB mean, 25.1 and 25.0 dB minimum.
 
-CPU time per minute of audio on one core, by frames per call:
+CPU time per minute of audio on one core with int16 activations, uint8 ones in
+the band BiLSTM on the i5, by frames per call:
 
 | CPU | 2 frames | 3 frames | 6 frames |
 |---|---|---|---|
@@ -198,10 +233,68 @@ CPU than the published `int8` at 20 ms on the i5, and 29–35% less on the 5700U
 where it runs in real time and `int8` does not. At 6 frames it costs what `int8`
 does at 80 ms on the i5, and 11% less on the 5700U.
 
+Against that, the engine's activations take 23% fewer cycles at 6 frames a call on
+the 5600H, 103 G per minute of audio, and 26% fewer instructions on the i5. One i5
+P-core then spends 20.7 s per minute of audio at 2 frames a call, 18.7 s at 3 and
+16.0 s at 6.
+
 Loading the model and enrolling a voice take 0.15 s more. The products
 take about two thirds of the cycles. Each call streams the weights it uses
 from memory once, the masker's 10.6 MB among them, so fewer frames per call cost
 more.
+
+### Resting without the speaker
+
+`Separator::rest_absent`, off by default and experimental, stops a frame after the
+second of the six blocks while the enrolled speaker is absent, and gives silence for
+it. The decision comes from the activations there (`voxlock/src/presence.rs`): each
+band's 128 values, normalized, become 16, and a GRU of 96 over all bands and the
+frame's level against the voice sample's scores every fourth frame, 32 ms. The
+speaker stays present for 320 ms after the last score above the threshold. It hears
+no later frame, so it adds no delay; the overlap-add fades each edge. Blocks 3 to 6
+keep their state across the frames that skip them.
+
+The detector learned from 1200 conversations of 30 s of an enrolled person and one other
+made of LibriSpeech voices: turns alone, together and silent, a simulated room for
+each voice, the other of the same sex in three of four and 0 to 20 dB below, noise
+20 to 45 dB below, and 70% of the conversations through DeepFilterNet3. The
+threshold misses 2% of the person's audible speech on conversations of voices held
+out. [Tools](#tools) tells how to make it again.
+
+Over 29 stretches of 2.5 min of AMI meetings on the 5600H, 5 frames a call:
+
+| | Whole network | Resting |
+|---|---|---|
+| Cycles | 100% | 58% |
+| Frames past the detector | 100% | 35% |
+| The person's speech lowered by more than 10 dB | 2.7% | 2.3% |
+| Others' speech lowered by less than 10 dB | 12.3% | 12.1% |
+
+It saves work and does not isolate better: which other voice leaks changes from
+stretch to stretch, since the later blocks resume from an old state. Against the
+whole network's output, resting lowers 1.2% of the person's speech by more than 10
+dB, 10.8% in the worst stretch, and matches the rest to 27 dB on average. While the
+person speaks it saves nothing.
+
+### Keeping some of the original
+
+`Separator::keep_original`, off by default, mixes a share of the input into each
+frame in which the detector above hears the speaker, in place of as much of the
+separated voice. What the network cuts from their speech then stays audible at that
+level; the frames without them are the network's alone. The overlap-add fades each
+change, and the detector costs 1% more cycles. Over the same 29 stretches:
+
+| Original | The person's speech lowered by more than 20 dB | By more than 10 dB | Others' speech away from the person's, median | Within 0.5 s of it |
+|---|---|---|---|---|
+| none | 1.87% | 2.7% | -46 dB | -23 dB |
+| -20 dB | 0.20% | 2.5% | -41 dB | -17 dB |
+| -15 dB | 0.08% | 2.3% | -41 dB | -13 dB |
+| -12 dB | 0.08% | 1.8% | -41 dB | -11 dB |
+| -9 dB | 0.08% | 0.1% | -41 dB | -8 dB |
+
+The price is the others around the person's words, and wherever the detector takes
+them for the person: at -9 dB a third of their speech away from the person's is
+lowered by less than 10 dB, against 12% with none.
 
 ## Plugin
 
@@ -265,17 +358,19 @@ read at the first run.
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `latency` | control out | 1725 samples (35.9 ms): 511 at 16 kHz for the overlap-add and the hop, and 96 for each resampler |
 | 3 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`. A non-finite separator output instead restarts the separator and fades to the input |
-| 4 `Isolating` | control out | 1 once a voice is enrolled; 0 while the input passes through |
+| 4 `Isolating` | control out | 1 once a voice is enrolled, also in the pauses the speech gate passes through; 0 before that and while a worker that fell behind passes the input |
 | 5 `Speech gate` | control in | 1 (default): the separator rests while no one speaks; 0: it also works on the pauses, where alone it lowers the noise |
 | 6 `Raw` | audio in | `voxlock_native_raw` only, as are the ports below: the microphone before the denoiser, for the voice gate; may stay unconnected |
 | 7 `Raw lead (samples)` | control in | how far `Input` lags `Raw`: the denoiser's delay without its gate |
 | 8 `Voice gate depth (dB)` | control in | 0 (default): no gate; above 0, the gate on `Raw` and how far it lowers the pauses |
 | 9 `Voice detector (0 Silero, 1 FireRedVAD)` | control in | the gate's detector |
 | 10 `Voice sensitivity (1 sensitive, 3 normal, 5 strict)` | control in | the gate's sensitivity, 3 by default |
+| 11 `Rest while the voice is absent (experimental)` | control in | 1: silence, at less cost, while the enrolled voice is absent ([above](#resting-without-the-speaker)); 0 by default |
+| 12 `Original kept with the voice (dB, -40 none)` | control in | -40 (default): none; up to -9, the level at which the input joins the output while the enrolled voice is present ([above](#keeping-some-of-the-original)), read at every run |
 
 `voxlock_native_deferred` and `voxlock_native_raw_deferred` run the capture
-plugins on a worker thread (README) and end with one audio output per audio
-input, `Input (delayed)` and `Raw (delayed)`: that input delayed by the
+plugins on a [worker thread](deferred-plugins.md) and end with one audio output
+per audio input, `Input (delayed)` and `Raw (delayed)`: that input delayed by the
 worker's queue as `Output` is, without VoxLock's own latency. Their `latency`
 adds the worker's starting delay, one host block and 50 ms: the worker runs
 the separator on 40 ms at a time, where it costs a fifth less per second than
@@ -307,7 +402,9 @@ loudest 3 s may be another's than the first speaker's, or hold more than one
 voice. The next stream starts with that voice; deleting the file makes the
 plugin learn the voice again. `voxlock_native_media` reads and writes no voice
 file: it learns a voice from the audio in the same way and keeps it for the
-instances the process makes later, as mpv does on each seek. Over a noisy call
+instances the process makes later, as mpv does on each seek. The next file of a
+playlist is one of those: it is separated for the voice of the file before until the
+process ends. Over a noisy call
 it learned the voice after 30–35 s; until then the audio passes through.
 
 ```text
@@ -365,7 +462,7 @@ than `voxlock-isolate` as each call holds only the frames of ffmpeg's block; a
 larger block (`asetnsamples`) saves nothing on two threads, as ffmpeg's 3072
 samples already complete a batch of six frames and one of two.
 
-Under `applyplugin` the plugin takes 23 s of CPU per minute of audio on an i5
+Under `applyplugin` the plugin takes 20 s of CPU per minute of audio on an i5
 P-core. In a PipeWire filter-chain on the 5700U, with a 2048-sample quantum, it
 keeps the audio thread busy 39–46% of each cycle, 70–85% on one thread, for 7%
 more CPU, and its output matches the plugin run offline on the input the filter
@@ -434,7 +531,7 @@ given, and writes a track per speaker:
 
 ```sh
 ffmpeg -i meeting.m4a -ar 16000 -ac 1 -f f32le - |
-    voxlock-diarize --model model.safetensors --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
+    voxlock-diarize --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
 ```
 
 It runs [pyannote's segmentation](pyannote-segmentation.md) over 10 s windows
@@ -479,10 +576,15 @@ dB under the wearer to -4.0, -13.7, -14.9 and -42.3 dB.
 
 ## Tools
 
-`voxlock/tools` holds a numpy reimplementation of `chunk.onnx` built from
-`model.safetensors` (`reference.py`, 127 dB against ORT f32) and the scorer
-(`fidelity.py`). They need `numpy` on OpenBLAS (netlib's reference BLAS is
-too slow), `onnxruntime`, `soundfile` and the `voxlock` Python package.
+`voxlock/tools` holds a program for the engine's fidelity and those that made the
+presence detector.
+
+### Scoring the numerics
+
+`reference.py` is a numpy reimplementation of `chunk.onnx` built from
+`model.safetensors`, 127 dB against ORT f32, and `fidelity.py` the scorer. They need
+`numpy` on OpenBLAS (netlib's reference BLAS is too slow), `onnxruntime`,
+`soundfile` and the `voxlock` Python package.
 
 ```sh
 fidelity.py --snapshot ~/.cache/huggingface/hub/models--arbazsiddiqui--voxlock/snapshots/<rev> \
@@ -491,13 +593,58 @@ fidelity.py --snapshot ~/.cache/huggingface/hub/models--arbazsiddiqui--voxlock/s
     --choice 'published:onnx=int8'
 ```
 
-A choice is `name:key=value,...`: `weights` (`f32`, `w8`), `activations` (`f32`,
-`a16`, `a8`), `exp` (`exact`, `poly`), `kv` (`f32`, `f16`, `i16`); `a8=`, `a16=`
-and `f32=` set the activations of the layers matching `+`-joined patterns
-(`block*.band_comm.ih`), `float_weights=` keeps those layers in f32.
+A choice is `name:key=value,...`: `weights` (`f32`, `w8`), `activations`
+(`f32`, `a16`, `a8`), `exp` (`exact`, `poly`), `kv` (`f32`, `f16`, `i16`);
+`a8=`, `a16=` and `f32=` set the activations of the layers matching `+`-joined
+patterns (`block*.band_comm.ih`), `float_weights=` keeps those layers in f32.
 `name:onnx=int8` scores a published ONNX file and `name:bin=PATH` the
 `voxlock-isolate` binary; `--against NAME` scores every choice against that one
-instead of ORT f32. `--write` saves each output next to its recording for the
-WER run. The reference sums
-dequantized values in f32, so it matches the engine to within rounding, not bit
-for bit.
+instead of ORT f32. `--limit N` scores the first N recordings of each glob, and
+`--log FILE` appends each recording's scores to FILE, one JSON line each.
+`--write` saves each output next to its recording for the WER run. The
+reference sums dequantized values in f32, so it matches the engine to within
+rounding, not bit for bit.
+
+### Making the presence detector
+
+This takes `numpy`, `soundfile`, PyTorch with a GPU, `ffmpeg` and the installed
+DeepFilterNet3 plugin, [LibriSpeech](https://www.openslr.org/12)'s `dev-clean`,
+`test-clean` and `train-clean-100`, and about 16 GB for the sounds and activations:
+
+```sh
+cd voxlock/tools
+./presence_sounds.py conversations LibriSpeech sounds
+PRESENCE_SOUNDS=$PWD/sounds cargo test --release -p voxlock --lib -- \
+    --ignored write_presence_activations
+./train_presence.py sounds detector.pt
+./export_presence.py detector.pt THRESHOLD ../model/presence.bin
+```
+
+- The engine itself writes the activations and the level, with the model of
+  `VOXLOCK_NATIVE_MODEL` or the installed one, so a detector is trained on what it
+  will hear.
+- `train_presence.py` prints the threshold; the shipped file has -1.6654.
+- A new training gives another file. The figures `train_presence.py` prints for the
+  `test` voices, which it neither learns from nor chooses by, compare the two: the
+  shipped one misses 2.8% of the person's speech there and takes 17.1% of the other's
+  alone for it, the 320 ms it holds the person for included. Seeds 0 to 2 miss 2.8 to
+  3.7% and take 15.2 to 17.7%, and over the AMI meetings below each misses more than
+  the shipped one: compare several seeds, on both.
+
+The measurements over AMI take the headset recordings of ES2004a, IS1009a, TS3003a
+and EN2002a and the manual annotations of the
+[AMI corpus](https://groups.inf.ed.ac.uk/ami/corpus/), under the names
+`presence_sounds.py --help` gives: two stretches of each wearer who speaks enough, 29
+in all.
+
+```sh
+./presence_sounds.py meetings ami meetings
+for mode in whole rest keep; do
+    cargo run --release -p voxlock --example presence -- $mode meetings/*.mix
+done
+./score_presence.py meetings
+```
+
+The 20 excerpts of [Fidelity](#fidelity) are the first 20 s of every fourth of these
+stretches by name, and of the conversations `test0`, `test20` and on to `test100`, with
+and without DeepFilterNet3.

@@ -4,9 +4,13 @@
 //!
 //! GGUF stores tensor dims fastest-first, reversed from PyTorch/numpy, over the
 //! same byte layout: a weight slice is indexed with numpy strides, and its numpy
-//! shape is the GGUF dims reversed (see [`Tensor`]).
+//! shape is the GGUF dims reversed (see `Tensor`).
 
-#![allow(clippy::needless_range_loop, clippy::too_many_arguments)] // numeric kernels index by design
+#![expect(
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    reason = "numeric kernels index by design and take their buffers, weights and dimensions explicitly"
+)]
 
 use crate::gguf::Gguf;
 use ops::sigmoid;
@@ -138,7 +142,7 @@ struct Conv {
     prelu: Box<[f32]>,
 }
 
-/// GRU weights, PyTorch layout, gate order [r,z,n].
+/// GRU weights, PyTorch layout, gate order `[r,z,n]`.
 struct Gru {
     wih: Box<[f32]>,
     whh: Box<[f32]>,

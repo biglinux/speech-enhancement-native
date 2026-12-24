@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# The fuzz target is shared between the plugins and names its plugin `plugin`.
+# The fuzz target names the plugin crate `plugin`.
 plugin = { package = "dfn3-ladspa", path = ".." }
 
 [[bin]]

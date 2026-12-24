@@ -84,7 +84,10 @@ pub fn conv_p_add(dst: &mut [f32], src: &[f32], skip: &[f32], w: &[f32], b: &[f3
 
 /// Transposed depthwise conv, stride 2 (pads `[0,1,0,1]`, output_padding `[0,1]`),
 /// reading `sio` at `w_in`, then pointwise + ReLU back into `sio` at `w_out`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a kernel takes its buffers, weights and dimensions explicitly"
+)]
 pub fn convt_up(
     sio: &mut [f32],
     scr: &mut [f32],

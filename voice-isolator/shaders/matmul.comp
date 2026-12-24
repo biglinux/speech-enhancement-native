@@ -1,0 +1,109 @@
+#version 460
+#extension GL_KHR_shader_subgroup_quad : require
+#include "common.glsl"
+
+// y = act(W x + bias): an invocation takes TOKENS vectors by a run of four rows,
+// from inputs the workgroup shares. The four invocations of a quad take the same
+// rows: each loads a quarter of the weights and hands it to the others. More
+// tokens an invocation take registers an AMD GPU would rather give to more
+// invocations at once. Constant offsets from a moving pointer spare each load
+// its 64-bit address.
+const uint TOKENS = 4;
+const uint WIDE = 4;
+// Vectors of eight columns a step, whose sums stay in half floats.
+const uint STEP = 8;
+layout(local_size_x = 64) in;
+
+// Eight half floats a load.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Half8 { uvec4 v[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Half2 { f16vec2 v[]; };
+
+layout(push_constant) uniform Push {
+    Half2 x;
+    Half8 w; // [rows / 4][cols][4]: a column's four rows together
+    Float4 bias;
+    Half4 y;
+    uint cols;
+    uint rows;
+    uint tokens;
+    uint x_stride;
+    uint y_stride;
+    uint gelu;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Columns { uvec4 v[STEP * 4]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Inputs { uvec4 v; };
+
+// A step's columns of every token, those the invocations read at once side by
+// side: a stride of 128 bytes would put them all in one bank.
+shared uvec4 inputs[STEP][TOKENS][WIDE];
+
+vec4 erf4(vec4 v) {
+    vec4 a = abs(v);
+    vec4 t = 1.0 / (1.0 + 0.3275911 * a);
+    vec4 p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return sign(v) * (1.0 - p * exp(-a * a));
+}
+
+f16vec4 half4(uvec2 v) {
+    return f16vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y));
+}
+
+// Row run `r` of token `t`, from its sums of products.
+void store(uint t, uint r, vec4 v) {
+    if (t >= tokens || r >= rows) {
+        return;
+    }
+    v += bias.v[r];
+    if (gelu != 0) {
+        v *= 0.5 + 0.5 * erf4(v * 0.70710678);
+    }
+    y.v[t * y_stride + r] = f16vec4(v);
+}
+
+void main() {
+    // Quads are of neighbors in the subgroup, which is full.
+    uint i = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint wide = i % WIDE;
+    uint first = gl_WorkGroupID.x * TOKENS * WIDE;
+    uint r = gl_WorkGroupID.y * gl_WorkGroupSize.x / WIDE + i / WIDE;
+    vec4 acc[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; t++) {
+        acc[t] = vec4(0);
+    }
+    // An invocation past the last row or token reads the last one's.
+    Columns columns = Columns(w) + min(r, rows - 1) * cols / (STEP * 2);
+    for (uint c0 = 0; c0 < cols / 2; c0 += STEP) {
+        [[unroll]] for (uint n = i; n < STEP * TOKENS * WIDE; n += gl_WorkGroupSize.x) {
+            uint token = n / STEP, run = n % STEP;
+            Inputs from = Inputs(x) + min(first + token, tokens - 1) * x_stride / 2 + run;
+            inputs[run][token % TOKENS][token / TOKENS] = from[c0].v;
+        }
+        barrier();
+        f16vec4 part[TOKENS];
+        [[unroll]] for (uint t = 0; t < TOKENS; t++) {
+            part[t] = f16vec4(0);
+        }
+        [[unroll]] for (uint run = 0; run < STEP; run++) {
+            uvec4 quarter = columns.v[run * 4 + wide];
+            [[unroll]] for (uint c = 0; c < 4; c++) {
+                uvec4 a = subgroupQuadBroadcast(quarter, c);
+                f16vec4 w0 = half4(a.xy), w1 = half4(a.zw);
+                [[unroll]] for (uint t = 0; t < TOKENS; t++) {
+                    f16vec2 v = unpackFloat2x16(inputs[run][t][wide][c]);
+                    part[t] = fma(w0, f16vec4(v.x), part[t]);
+                    part[t] = fma(w1, f16vec4(v.y), part[t]);
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0; t < TOKENS; t++) {
+            acc[t] += vec4(part[t]);
+        }
+        columns = columns + 1;
+        barrier();
+    }
+    [[unroll]] for (uint t = 0; t < TOKENS; t++) {
+        store(first + wide * TOKENS + t, r, acc[t]);
+    }
+}

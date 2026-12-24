@@ -1,0 +1,58 @@
+#version 460
+#include "common.glsl"
+
+// One token a workgroup: turns its queries and keys by their frame's rotary
+// angles, the queries in place, and stores keys and values in the past, each
+// head's as bytes of its own scale.
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+    Position now;
+    Half4 qkv;
+    Bytes4 keys; // [band][head][slot][16]
+    Byte values; // [band][head][slot / 16][64][16]: a component's slots together
+    Scales scales;
+    uint stride;
+};
+
+shared vec2 peaks[64];
+
+vec2 largest(vec4 key, vec4 value) {
+    key = abs(key);
+    value = abs(value);
+    return vec2(max(max(key.x, key.y), max(key.z, key.w)), max(max(value.x, value.y), max(value.z, value.w)));
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint f = t / BANDS, b = t % BANDS;
+    uint h = gl_LocalInvocationID.x / 8, d = gl_LocalInvocationID.x % 8;
+    uint at = t * stride + h * 16 + d;
+    vec4 c = now.rotation[f * 16 + d], s = now.rotation[f * 16 + 8 + d];
+    vec4 q1 = vec4(qkv.v[at]), q2 = vec4(qkv.v[at + 8]);
+    qkv.v[at] = f16vec4(q1 * c - q2 * s);
+    qkv.v[at + 8] = f16vec4(q1 * s + q2 * c);
+    vec4 k1 = vec4(qkv.v[at + 128]), k2 = vec4(qkv.v[at + 136]);
+    vec4 key1 = k1 * c - k2 * s, key2 = k1 * s + k2 * c;
+    vec4 value1 = vec4(qkv.v[at + 256]), value2 = vec4(qkv.v[at + 264]);
+    peaks[gl_LocalInvocationID.x] = max(largest(key1, value1), largest(key2, value2));
+    barrier();
+    vec2 peak = vec2(0);
+    for (uint i = h * 8; i < h * 8 + 8; i++) {
+        peak = max(peak, peaks[i]);
+    }
+    vec2 inverse = mix(vec2(0), 1 / peak, greaterThan(peak, vec2(0)));
+    uint slot = (b * 8 + h) * SLOTS + (now.slot + f) % SLOTS;
+    uint to = slot * 16 + d;
+    keys.v[to] = packSnorm4x8(key1 * inverse.x);
+    keys.v[to + 8] = packSnorm4x8(key2 * inverse.x);
+    ivec4 bytes1 = ivec4(round(value1 * inverse.y * 127)), bytes2 = ivec4(round(value2 * inverse.y * 127));
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        uint byte = (slot / 16 * 64 + d * 4 + e) * 16 + slot % 16;
+        values.v[byte] = int8_t(bytes1[e]);
+        values.v[byte + 32 * 16] = int8_t(bytes2[e]);
+    }
+    if (d == 0) {
+        scales.v[slot] = peak;
+    }
+}

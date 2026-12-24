@@ -6,7 +6,10 @@
 //! mask and a deep filter on the lowest bins, iSTFT. Standard NN ops, `realfft` for
 //! the transform, exact libm math.
 
-#![allow(clippy::needless_range_loop)] // numeric kernels index by design
+#![expect(
+    clippy::needless_range_loop,
+    reason = "numeric kernels index by design"
+)]
 
 mod expander;
 pub mod ladspa;
@@ -55,6 +58,9 @@ pub trait Network {
     fn embedded() -> Self;
     /// Returns the network's state to what `embedded` gives, without allocating.
     fn reset(&mut self);
+    /// Whether every recurrent state is finite. The SIMD GRU gates turn a
+    /// NaN state into a finite output, so the output alone does not tell.
+    fn state_is_finite(&self) -> bool;
     /// Runs the encoder and both decoders on one hop's features: fills the ERB mask
     /// and the deep-filter coefficients and returns the local SNR estimate in dB.
     fn infer(
@@ -371,7 +377,12 @@ impl<N: Network> Denoiser<N> {
     /// speech, so the output is always finite.
     pub fn process(&mut self, input: &[f32; HOP], out: &mut [f32; HOP]) {
         self.enhance(input, out);
-        if !self.lsnr.is_finite() || out.iter().any(|v| !v.is_finite()) {
+        let finite = self.lsnr.is_finite()
+            && ops::all_finite(out)
+            && ops::all_finite(&self.erb_norm)
+            && ops::all_finite(&self.unit_norm)
+            && self.net.state_is_finite();
+        if !finite {
             self.reset();
             for (y, &x) in out.iter_mut().zip(input) {
                 *y = plugin_guard::input_sample(x);
@@ -554,14 +565,21 @@ mod tests {
 
     /// Keeps the spectrum, its deep filter reading only the oldest tap: the
     /// longest the engine holds a sound.
-    struct OldestTap;
+    struct OldestTap {
+        poisoned: bool,
+    }
 
     impl Network for OldestTap {
         const LOOKAHEAD: usize = 2;
         fn embedded() -> Self {
-            Self
+            Self { poisoned: false }
         }
-        fn reset(&mut self) {}
+        fn reset(&mut self) {
+            self.poisoned = false;
+        }
+        fn state_is_finite(&self) -> bool {
+            !self.poisoned
+        }
         fn infer(
             &mut self,
             _: &[f32; NB_ERB],
@@ -575,6 +593,28 @@ mod tests {
                 coefs[f * 2 * DF_ORDER] = 1.0;
             }
             0.0
+        }
+    }
+
+    /// A state that turned non-finite behind a finite output starts the engine over.
+    #[test]
+    fn poisoned_state_resets_engine() {
+        let mut e = Denoiser::<OldestTap>::new();
+        let (input, mut out) = ([0.25; HOP], [0.0; HOP]);
+        e.process(&input, &mut out);
+        assert_ne!(out, input, "a healthy hop");
+        let poisons: [fn(&mut Denoiser<OldestTap>); 3] = [
+            |e| e.net.poisoned = true,
+            |e| e.erb_norm[3] = f32::NAN,
+            |e| e.unit_norm[7] = f32::INFINITY,
+        ];
+        for (state, poison) in poisons.into_iter().enumerate() {
+            poison(&mut e);
+            e.process(&input, &mut out);
+            assert_eq!(out, input, "state {state}: the hop that found it");
+            assert!(!e.net.poisoned, "state {state}: the network was not reset");
+            e.process(&input, &mut out);
+            assert_ne!(out, input, "state {state}: a hop after the reset");
         }
     }
 

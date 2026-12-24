@@ -39,11 +39,20 @@ fn a64(n: usize) -> usize {
     (n + 63) & !63
 }
 fn u32at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    let mut bytes = [0; 4];
+    bytes.copy_from_slice(&b[o..o + 4]);
+    u32::from_le_bytes(bytes)
 }
 fn u64at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(bytes)
 }
+/// The byte ranges of the floats, integers and scales of a raw or `DFNPAIR1` file.
+///
+/// # Errors
+/// A raw file of another length than `g` gives, or a `DFNPAIR1` header that is
+/// truncated, has another geometry, noncanonical offsets or nonzero padding.
 pub fn sections(b: &[u8], g: Geometry) -> Result<Sections, String> {
     if !b.starts_with(MAGIC) {
         if b.len() != g.raw_len() {
@@ -98,6 +107,11 @@ pub fn sections(b: &[u8], g: Geometry) -> Result<Sections, String> {
         packed: true,
     })
 }
+/// Reorders a row-major `rows × cols` int8 matrix into 8-row, 2-column tiles.
+///
+/// # Errors
+/// If `rows` is not a positive multiple of 8, `cols` not a positive even number,
+/// or `src` not `rows × cols` long.
 pub fn pack_matrix(src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
     if rows == 0
         || cols == 0
@@ -133,6 +147,10 @@ pub(crate) fn unpack_matrix(src: &[u8], rows: usize, cols: usize) -> Result<Vec<
     }
     Ok(dst)
 }
+/// A raw weight file as `DFNPAIR1`; a `DFNPAIR1` file is returned as it is.
+///
+/// # Errors
+/// What [`sections`] refuses.
 pub fn convert(raw: &[u8], g: Geometry) -> Result<Vec<u8>, String> {
     let old = sections(raw, g)?;
     if old.packed {
@@ -177,27 +195,58 @@ mod tests {
 
     #[test]
     fn roundtrip_and_header_validation() {
-        for g in [Geometry::DFN3] {
-            let raw: Vec<u8> = (0..g.raw_len()).map(|i| (i * 79 % 256) as u8).collect();
-            let packed = convert(&raw, g).unwrap();
-            let s = sections(&packed, g).unwrap();
-            let old = sections(&raw, g).unwrap();
-            assert_eq!(&packed[s.f], &raw[old.f]);
-            assert_eq!(&packed[s.s], &raw[old.s]);
-            for m in 0..g.matrices() {
-                let k = m * g.matrix_len();
-                let u = unpack_matrix(
-                    &packed[s.i.start + k..s.i.start + k + g.matrix_len()],
-                    3 * g.hidden,
-                    g.hidden,
-                )
-                .unwrap();
-                assert_eq!(u, raw[old.i.start + k..old.i.start + k + g.matrix_len()]);
-            }
-            let mut broken = packed.clone();
-            broken[16] ^= 1;
-            assert!(sections(&broken, g).is_err());
-            assert!(sections(&packed[..packed.len() - 1], g).is_err());
+        let g = Geometry::DFN3;
+        let raw: Vec<u8> = (0..g.raw_len()).map(|i| (i * 79 % 256) as u8).collect();
+        let packed = convert(&raw, g).unwrap();
+        let s = sections(&packed, g).unwrap();
+        let old = sections(&raw, g).unwrap();
+        assert_eq!(&packed[s.f], &raw[old.f]);
+        assert_eq!(&packed[s.s], &raw[old.s]);
+        for m in 0..g.matrices() {
+            let k = m * g.matrix_len();
+            let u = unpack_matrix(
+                &packed[s.i.start + k..s.i.start + k + g.matrix_len()],
+                3 * g.hidden,
+                g.hidden,
+            )
+            .unwrap();
+            assert_eq!(u, raw[old.i.start + k..old.i.start + k + g.matrix_len()]);
+        }
+        let mut broken = packed.clone();
+        broken[16] ^= 1;
+        assert!(sections(&broken, g).is_err());
+        assert!(sections(&packed[..packed.len() - 1], g).is_err());
+    }
+
+    /// Each damaged file is refused by the check made for it, so none stands in
+    /// for another that is gone.
+    #[test]
+    fn damaged_files_name_their_defect() {
+        let g = Geometry {
+            hidden: 8,
+            floats: 3,
+            integers: 192,
+            scales: 24,
+        };
+        let raw = vec![1u8; g.raw_len()];
+        let packed = convert(&raw, g).unwrap();
+        assert!(sections(&packed, g).is_ok());
+        let flipped = |at: usize| {
+            let mut b = packed.clone();
+            b[at] ^= 1;
+            b
+        };
+        let mut damaged = vec![
+            ("raw weight length", raw[1..].to_vec()),
+            ("truncated DFNPAIR1 header", packed[..63].to_vec()),
+            ("nonzero DFNPAIR1 padding", flipped(64 + 4 * g.floats)),
+            ("noncanonical offsets/length", [&packed[..], &[0]].concat()),
+        ];
+        damaged.extend([8, 12, 16, 20, 24, 28].map(|at| ("geometry/version", flipped(at))));
+        damaged.extend([32, 40, 48, 56].map(|at| ("noncanonical offsets/length", flipped(at))));
+        for (k, (defect, bytes)) in damaged.iter().enumerate() {
+            let error = sections(bytes, g).err().unwrap_or_default();
+            assert!(error.contains(defect), "row {k}, {defect}: got {error:?}");
         }
     }
 }

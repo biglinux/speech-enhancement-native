@@ -1,0 +1,48 @@
+#version 460
+#include "common.glsl"
+
+// One head of one frame a workgroup, one band's query an invocation: attention
+// across the bands.
+layout(local_size_x = 46) in;
+
+layout(push_constant) uniform Push {
+    Half4 qkv;
+    Half4 o;
+    uint stride;
+};
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint frame = gl_WorkGroupID.x * BANDS, h = gl_WorkGroupID.y;
+    f16vec4 q[16];
+    [[unroll]] for (uint d = 0; d < 16; d++) {
+        q[d] = qkv.v[(frame + i) * stride + h * 16 + d];
+    }
+    float score[BANDS];
+    float peak = -1e30;
+    for (uint j = 0; j < BANDS; j++) {
+        uint key = (frame + j) * stride + 128 + h * 16;
+        float s = 0;
+        [[unroll]] for (uint d = 0; d < 16; d++) {
+            s += float(dot(q[d], qkv.v[key + d]));
+        }
+        score[j] = s * 0.125;
+        peak = max(peak, score[j]);
+    }
+    vec4 sum[16];
+    [[unroll]] for (uint d = 0; d < 16; d++) {
+        sum[d] = vec4(0);
+    }
+    float total = 0;
+    for (uint j = 0; j < BANDS; j++) {
+        float w = exp(score[j] - peak);
+        total += w;
+        uint value = (frame + j) * stride + 256 + h * 16;
+        [[unroll]] for (uint d = 0; d < 16; d++) {
+            sum[d] += w * vec4(qkv.v[value + d]);
+        }
+    }
+    [[unroll]] for (uint d = 0; d < 16; d++) {
+        o.v[(frame + i) * 128 + h * 16 + d] = f16vec4(sum[d] / total);
+    }
+}

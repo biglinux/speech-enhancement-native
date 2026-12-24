@@ -2,7 +2,6 @@
 //! 16 kHz, the band above through a linear adaptive filter, recombined at 48 kHz.
 
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -264,9 +263,10 @@ impl Engine {
                 };
                 // The direct read holds an echo too short for the margin; a
                 // delay that drifts past it moves to the aligned read once,
-                // which then holds while the delay stays locked. Weights learned at one read mean nothing at
-                // another, a phase off at these frequencies: a mode change, or
-                // a move of the read faster than drift's, starts them afresh.
+                // which then holds while the delay stays locked. Weights learned
+                // at one read mean nothing at another, a phase off at these
+                // frequencies: a mode change, or a move of the read faster than
+                // drift's, starts them afresh.
                 let aligned = delay.is_some_and(|d| self.hb_delay.is_some() || d >= LOOKAHEAD);
                 let delay = delay.filter(|_| aligned);
                 let moved = match (delay, self.hb_delay) {
@@ -323,7 +323,7 @@ impl Engine {
     /// and only loading it again realigns the ring, which BigSound does on
     /// the notice. The one file `run` writes, once per start; the path was
     /// made at init, short enough for the open to need no allocation (see
-    /// [`crate::LONGEST_NOTICE`]).
+    /// [`crate::LONGEST_NOTICE`]); only the report of a failed open allocates.
     fn tell_late(&mut self) {
         let Some(path) = &self.late_notice else {
             return;
@@ -341,10 +341,10 @@ impl Engine {
             }
             Err(error) => {
                 // The PipeWire log, as for a fault; a failed write must not abort.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "spa-aec-gtcrn: cannot leave the late reference notice {}: {error}",
-                    path.display()
+                let path = path.display();
+                plugin_guard::log(
+                    crate::LABEL,
+                    &format!("cannot leave the late reference notice {path}: {error}"),
                 );
             }
         }
@@ -475,11 +475,8 @@ impl Drop for Engine {
             // BigSound took it already.
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            let _ = writeln!(
-                std::io::stderr(),
-                "spa-aec-gtcrn: cannot remove {}: {error}",
-                path.display()
-            );
+            let path = path.display();
+            plugin_guard::log(crate::LABEL, &format!("cannot remove {path}: {error}"));
         }
     }
 }

@@ -1,7 +1,11 @@
 //! Where each tensor sits in the weight blob, in the order
 //! `deepfilternet3/scripts/quantize_int8.py` wrote them. Names follow the upstream
-//! ONNX tensors.
-#![allow(non_snake_case)]
+//! ONNX tensors. Nothing reads the value at 165122 nor the 256 from 168305 on: by their
+//! sizes, the bias and weights of upstream's `df_fc_a`, an output the engine leaves out.
+#![expect(
+    non_snake_case,
+    reason = "accessors keep the upstream ONNX tensor names"
+)]
 
 pub(crate) struct W(pub(crate) dfn3_plugin::Tensors);
 

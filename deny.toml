@@ -10,7 +10,7 @@ ignore = []
 version = 2
 # Only the permissive licenses the dependency tree uses today; a new license
 # fails the check until it is reviewed and added here.
-allow = ["Apache-2.0", "MIT"]
+allow = ["Apache-2.0", "ISC", "MIT"]
 confidence-threshold = 0.8
 
 [bans]

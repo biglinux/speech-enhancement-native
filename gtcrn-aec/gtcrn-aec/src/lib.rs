@@ -25,6 +25,9 @@ use gguf::Gguf;
 /// run the DAF adaptive front-end, AGC-normalize, GTCRN mask, iSTFT, un-gain.
 /// Unlike LocalVQE, the DAF neither filters nor adapts on a silent microphone
 /// block ([`ops::is_silent`]).
+///
+/// # Errors
+/// If the model lacks a DAF tensor.
 pub fn run_aec(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f32>, String> {
     const MBLK: usize = 128; // DAF block
     let n = (mic.len().min(reference.len()) / MBLK) * MBLK;
@@ -124,6 +127,8 @@ pub fn clips(previous: f32, samples: &[f32]) -> impl Iterator<Item = usize> + '_
 impl Streamer {
     pub const HOP: usize = 256;
 
+    /// # Errors
+    /// If the model lacks a DAF tensor or its `stft.win2` is not 512 samples.
     pub fn new(m: &Model) -> Result<Self, String> {
         let _ = ops::simd_tier(); // resolve ISA dispatch off the callback
         let [.., win2] = m.stft_tensors();
@@ -211,9 +216,9 @@ impl Streamer {
             0
         };
         // The overlap-add still takes the resting hop's window, so the hops
-        // around it are scaled as before. A fault in the adaptive filter or
-        // the level runs the network, so the output check below sees it.
-        let sound = self.pow.is_finite() && yh.iter().all(|v| v.is_finite());
+        // around it are scaled as before. A fault in the adaptive filter runs
+        // the network, so the output check below sees it.
+        let sound = yh.iter().all(|v| v.is_finite());
         let ft = if self.resting() && sound {
             [0.0; 512]
         } else {
@@ -241,9 +246,13 @@ impl Streamer {
         self.acc[H..].fill(0.0);
         self.wenv.copy_within(H.., 0);
         self.wenv[H..].fill(0.0);
-        // Every stage feeds the overlap-add, so checking its output and
-        // carried tail catches a non-finite value anywhere in this hop.
-        if out.iter().chain(&self.acc).any(|v| !v.is_finite()) {
+        // Every stage feeds the overlap-add, so its output and carried tail show
+        // a non-finite value, but for the level, which the gain's clamp hides, and
+        // what the adaptive filter hides behind its gates and its delay's choice.
+        if out.iter().chain(&self.acc).any(|v| !v.is_finite())
+            || !self.pow.is_finite()
+            || !self.daf.hidden_state_is_finite()
+        {
             self.reset();
             return [0.0; H];
         }
@@ -325,6 +334,9 @@ impl Streamer {
 
 /// Whole-signal convenience over the streaming path (16 kHz), for offline use and
 /// parity with `localvqe --stream`.
+///
+/// # Errors
+/// What [`Streamer::new`] refuses.
 pub fn run_aec_stream(m: &Model, mic: &[f32], reference: &[f32]) -> Result<Vec<f32>, String> {
     let n = mic.len().min(reference.len());
     let mut s = Streamer::new(m)?;
@@ -444,6 +456,10 @@ fn validate_geometry(geometry: &Geometry) -> Result<(), String> {
 
 impl Model {
     /// Load and check the weights of a GTCRN-AEC `.gguf`.
+    ///
+    /// # Errors
+    /// If the file is not a GGUF file, lacks a hyperparameter or tensor of the schema,
+    /// or its STFT matrices are not a sine-windowed real DFT.
     pub fn load(path: &str) -> Result<Self, String> {
         let mut w = Gguf::load(path)?;
         let size = |key: &str| -> Result<usize, String> {
@@ -650,6 +666,16 @@ mod tests {
         let erle = erle_db(&mic, &out);
         eprintln!("run_aec_cancels_echo ERLE = {erle:.1} dB");
         assert!(erle > 10.0, "echo not cancelled, ERLE {erle:.1} dB");
+    }
+
+    #[test]
+    fn infinite_level_resets_the_streamer() {
+        let m = test_model::model();
+        let mut s = Streamer::new(&m).unwrap();
+        s.process_hop(&m, &[0.1; Streamer::HOP], &[0.0; Streamer::HOP]);
+        s.pow = f32::INFINITY;
+        s.process_hop(&m, &[0.1; Streamer::HOP], &[0.0; Streamer::HOP]);
+        assert!(s.pow.is_finite());
     }
 
     #[test]

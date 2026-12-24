@@ -4,7 +4,10 @@
 //! a GCC-PHAT coarse delay estimate. It produces the error `e` and the echo
 //! estimate `yhat` that feed the GTCRN core.
 
-#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+#![expect(
+    clippy::needless_range_loop,
+    reason = "numeric kernels index by design"
+)]
 
 mod block;
 mod drift;
@@ -160,6 +163,8 @@ pub struct Daf {
 }
 
 impl Daf {
+    /// # Errors
+    /// If the model lacks a DAF tensor.
     pub fn new(gg: &Gguf) -> Result<Self, String> {
         let g = |n: &str| {
             gg.tensor(n)
@@ -254,6 +259,15 @@ impl Daf {
         self.hg.fill(0.0);
         self.hb.fill(0.0);
         self.hp.fill(0.0);
+    }
+
+    /// Whether the states the output does not show are finite: with a broken one
+    /// the filter's steps freeze, or the delay never locks.
+    pub fn hidden_state_is_finite(&self) -> bool {
+        [&self.hg, &self.hb, &self.hp]
+            .into_iter()
+            .all(|h| ops::all_finite(h))
+            && self.estimator.is_finite()
     }
 
     fn apply_estimate(&mut self, e: gcc::DelayEstimate) {
@@ -538,6 +552,9 @@ impl Daf {
     }
 
     /// Whole-clip GCC to freeze the bulk delay before filtering (removes onset).
+    ///
+    /// # Panics
+    /// If `n` exceeds the length of `mic` or `ref`.
     pub fn prime_delay(&mut self, mic: &[f32], r#ref: &[f32], n: usize) {
         self.reset();
         let (mut best, mut best_conf) = (gcc::DelayEstimate::default(), 0.0f32);
@@ -566,5 +583,32 @@ impl Daf {
             self.gcc_locked = true;
             self.lock_drift(best);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Streamer, test_model};
+
+    #[test]
+    fn hidden_fault_resets_the_streamer() {
+        let m = test_model::model();
+        let mut s = Streamer::new(&m).unwrap();
+        for value in [f32::NAN, f32::INFINITY] {
+            for at in 0..8 + 16 + 8 {
+                s.reset();
+                match at {
+                    0..8 => s.daf.hg[at] = value,
+                    8..24 => s.daf.hb[at - 8] = value,
+                    _ => s.daf.hp[at - 24] = value,
+                }
+                s.process_hop(&m, &[0.1; Streamer::HOP], &[0.1; Streamer::HOP]);
+                let mut states = s.daf.hg.iter().chain(&s.daf.hb).chain(&s.daf.hp);
+                assert!(states.all(|v| v.is_finite()), "{value} at {at}");
+            }
+        }
+        s.daf.estimator.estimate.confidence = f32::NAN;
+        s.process_hop(&m, &[0.1; Streamer::HOP], &[0.1; Streamer::HOP]);
+        assert!(s.daf.estimator.is_finite());
     }
 }

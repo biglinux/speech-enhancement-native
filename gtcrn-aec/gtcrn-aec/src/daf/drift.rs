@@ -627,7 +627,7 @@ mod tests {
             f64::from(seed >> 9) / 8_388_608.0 - 1.0
         };
         let tail: Vec<f64> = (0..4000)
-            .map(|i| noise() * (-(i as f64) / 900.0).exp())
+            .map(|i| noise() * (-f64::from(i) / 900.0).exp())
             .collect();
         let gain = (10f64.powf(1.8) / tail.iter().map(|v| v * v).sum::<f64>()).sqrt();
         let mut taps = vec![0.0; N * M];

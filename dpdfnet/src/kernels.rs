@@ -13,7 +13,6 @@ pub struct Matrix {
     pub rows: usize,
     pub cols: usize,
     storage: Storage,
-    plan: crate::packed::Plan,
     widened: Option<I16s>,
 }
 impl Matrix {
@@ -45,7 +44,6 @@ impl Matrix {
             rows,
             cols,
             storage,
-            plan: crate::packed::Plan::select(),
             widened: None,
         })
     }
@@ -67,7 +65,7 @@ impl Matrix {
         #[cfg(target_arch = "x86_64")]
         if let (Some(w), Storage::Packed(_, s)) = (&self.widened, &self.storage) {
             let scale = ops::quantize_i16(x, &mut q[..self.cols]);
-            crate::packed::widened_one(y, w, s, &q[..self.cols], scale);
+            crate::widened::matvec(y, w, s, &q[..self.cols], scale);
             return;
         }
         match &self.storage {
@@ -78,13 +76,12 @@ impl Matrix {
             }
             Storage::Packed(w, s) => {
                 let scale = ops::quantize_i16(x, &mut q[..self.cols]);
-                self.plan
-                    .apply(y, w, s, &q[..self.cols], &[scale], self.rows, self.cols, 1);
+                ops::matvec_w8a16(y, w, s, &q[..self.cols], scale, self.rows, self.cols);
             }
         }
     }
     /// Contiguous `[frequency, channel]` vectors. Only 4*cols i16 scratch is needed.
-    /// Each 16-byte weight load serves four independent vectors on AVX2.
+    /// The SIMD tiers share each weight load among the four vectors.
     pub fn batch(&self, x: &[f32], y: &mut [f32], count: usize, q: &mut [i16]) {
         debug_assert_eq!(x.len(), count * self.cols);
         debug_assert_eq!(y.len(), count * self.rows);
@@ -100,16 +97,8 @@ impl Matrix {
                         &mut q[k * n..(k + 1) * n],
                     );
                 }
-                self.plan.apply(
-                    &mut y[pos * m..(pos + 4) * m],
-                    w,
-                    s,
-                    &q[..4 * n],
-                    &sx,
-                    m,
-                    n,
-                    4,
-                );
+                let y = &mut y[pos * m..(pos + 4) * m];
+                ops::matmul_w8a16(y, m, w, s, &q[..4 * n], n, &sx, m, n);
                 pos += 4;
             }
         }
@@ -135,35 +124,7 @@ impl Matrix {
         assert_eq!(q.len(), count * self.cols);
         assert_eq!(sx.len(), count);
         assert_eq!(y.len(), count * self.rows);
-        let n = self.cols;
-        let m = self.rows;
-        let mut pos = 0;
-        while pos + 4 <= count {
-            self.plan.apply(
-                &mut y[pos * m..(pos + 4) * m],
-                w,
-                s,
-                &q[pos * n..(pos + 4) * n],
-                &sx[pos..pos + 4],
-                m,
-                n,
-                4,
-            );
-            pos += 4;
-        }
-        while pos < count {
-            self.plan.apply(
-                &mut y[pos * m..(pos + 1) * m],
-                w,
-                s,
-                &q[pos * n..(pos + 1) * n],
-                &sx[pos..pos + 1],
-                m,
-                n,
-                1,
-            );
-            pos += 1;
-        }
+        ops::matmul_w8a16(y, self.rows, w, s, q, self.cols, sx, self.rows, self.cols);
     }
 }
 

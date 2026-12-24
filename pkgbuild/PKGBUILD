@@ -1,7 +1,7 @@
 # Maintainer: Bruno Gonçalves <www.biglinux.com.br>
 
 pkgbase=speech-enhancement-native
-pkgname=(deepfilternet3-native dpdfnet-native gtcrn-aec-native voxlock-native)
+pkgname=(deepfilternet3-native dpdfnet-native gtcrn-aec-native voxlock-native voice-isolator-native)
 # Read once: makepkg sources this file again in its fakeroot pass, minutes
 # later for this build, and both passes must name the same package.
 export BIG_PKGSTAMP="${BIG_PKGSTAMP:-$(date +%y.%m.%d-%H%M)}"
@@ -9,14 +9,20 @@ pkgver=${BIG_PKGSTAMP%-*}
 pkgrel=${BIG_PKGSTAMP#*-}
 arch=('x86_64')
 url="https://github.com/biglinux/${pkgbase}"
-makedepends=('git' 'rust' 'libpipewire')
+# shaderc: glslc compiles the Voice Isolator's Vulkan shaders.
+makedepends=('git' 'rust' 'libpipewire' 'shaderc')
 # VoxLock's checkpoint, Apache-2.0 (NOTICE, item 6), turned into the engine's
 # own model file by voxlock-bundle in build().
 _voxlock_rev=2413b292bc2c337bfc19a9802aaf3e011e68e9c4
+# Inworld Voice Isolator v1 realtime, Apache-2.0 (NOTICE, item 8), turned into
+# the engine's own model file by voice-isolator-bundle in build().
+_voice_isolator_rev=9b0285b3fe8403aa8e2f1dbb2165a80a4294c970
 source=("git+${url}.git"
-        "voxlock-checkpoint.safetensors::https://huggingface.co/arbazsiddiqui/voxlock/resolve/${_voxlock_rev}/model.safetensors")
+        "voxlock-checkpoint.safetensors::https://huggingface.co/arbazsiddiqui/voxlock/resolve/${_voxlock_rev}/model.safetensors"
+        "voice-isolator-checkpoint.safetensors::https://huggingface.co/inworld/voice-isolator/resolve/${_voice_isolator_rev}/denoiser_realtime.safetensors")
 sha256sums=('SKIP'
-            'c90815e7cdd1a859029d2a7e8e9b30616b23d3abb183cbd38e4f79daab98ac42')
+            'c90815e7cdd1a859029d2a7e8e9b30616b23d3abb183cbd38e4f79daab98ac42'
+            '76598f05523c0669e76562a8b2f31c9d395fca316e80c907ee11775e7497ae0f')
 
 prepare() {
     cd "${srcdir}/${pkgbase}" || return
@@ -26,9 +32,12 @@ prepare() {
 build() {
     cd "${srcdir}/${pkgbase}" || return
     cargo build --frozen --release \
-        -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock
+        -p dfn3-ladspa -p limiter-ladspa -p dpdfnet-native -p spa-aec-gtcrn -p voxlock \
+        -p voice-isolator
     target/release/voxlock-bundle "${srcdir}/voxlock-checkpoint.safetensors" \
         "${srcdir}/voxlock-model.safetensors"
+    target/release/voice-isolator-bundle "${srcdir}/voice-isolator-checkpoint.safetensors" \
+        "${srcdir}/voice-isolator-model.safetensors"
 }
 
 check() {
@@ -38,15 +47,34 @@ check() {
     cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libspa-0.2) \
         gtcrn-aec/tools/spa-aec-abi-check.c -ldl -o "${srcdir}/spa-aec-abi-check"
     "${srcdir}/spa-aec-abi-check" target/release/libspa_aec_gtcrn.so
+    # Each model file must give its checkpoint's output, bit for bit. Both engines
+    # refuse a CPU without AVX2 and FMA, which the other packages run on.
+    [[ $(grep -m1 '^flags' /proc/cpuinfo) == *' fma '*' avx2 '* ]] || return 0
+    perl -0777 -ne 'print pack "f<*", map { $_ / 32768 } unpack "s<*"' \
+        testdata/speech.pcm testdata/continuous-speech.pcm > "${srcdir}/speech.f32"
+    local tool model
+    for tool in voxlock-isolate voice-isolator-enhance; do
+        for model in checkpoint model; do
+            "target/release/${tool}" --model "${srcdir}/${tool%-*}-${model}.safetensors" \
+                < "${srcdir}/speech.f32" > "${srcdir}/${tool}-${model}.f32"
+        done
+        cmp "${srcdir}/${tool}-checkpoint.f32" "${srcdir}/${tool}-model.f32"
+    done
 }
 
 _licenses() {
     install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" LICENSE-MIT LICENSE-APACHE NOTICE
 }
 
+# For each package whose binaries embed the voice detectors (silero-vad, firered-vad).
+_detector_licenses() {
+    install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" \
+        silero-vad/model/LICENSE-Silero firered-vad/model/LICENSE-FireRedVAD
+}
+
 package_deepfilternet3-native() {
     pkgdesc='DeepFilterNet3 noise suppression with a Silero or FireRedVAD voice gate, native int8/SIMD Rust engine (LADSPA plugins)'
-    license=('MIT OR Apache-2.0')
+    license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
     optdepends=('rtkit: real-time priority for the worker thread')
     # Transition from deepfilternet-quantized-ladspa, which also held the AEC:
@@ -63,15 +91,12 @@ package_deepfilternet3-native() {
     _licenses
     install -Dm644 deepfilternet3/LICENSE-DeepFilterNet-MIT \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-DeepFilterNet-MIT"
-    install -Dm644 silero-vad/model/LICENSE-Silero \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-Silero"
-    install -Dm644 firered-vad/model/LICENSE-FireRedVAD \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-FireRedVAD"
+    _detector_licenses
 }
 
 package_dpdfnet-native() {
     pkgdesc='DPDFNet-2 48 kHz HR noise suppression, native int8/SIMD Rust engine (LADSPA plugin and multithreaded file tool)'
-    license=('MIT OR Apache-2.0' 'Apache-2.0')
+    license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
     optdepends=('rtkit: real-time priority for the worker thread')
 
@@ -82,9 +107,7 @@ package_dpdfnet-native() {
         dpdfnet/model/dpdfnet2_48khz_hr-w8a16/{manifest.json,packing.json,weights.bin}
     _licenses
     install -Dm644 dpdfnet/model/LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-DPDFNet"
-    # dpdfnet-enhance --speech-only embeds the FireRedVAD AED.
-    install -Dm644 firered-vad/model/LICENSE-FireRedVAD \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-FireRedVAD"
+    _detector_licenses
 }
 
 package_gtcrn-aec-native() {
@@ -103,7 +126,7 @@ package_gtcrn-aec-native() {
 }
 
 package_voxlock-native() {
-    pkgdesc='VoxLock target-speaker extraction and pyannote speaker diarization, native int8/SIMD Rust engine (LADSPA plugin and file tools)'
+    pkgdesc='VoxLock target-speaker extraction and pyannote speaker diarization, native int8/SIMD Rust engine (LADSPA plugin and file tools; needs AVX2 and FMA)'
     license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
     depends=('libgcc' 'glibc')
     optdepends=('rtkit: real-time priority for the worker thread')
@@ -116,12 +139,24 @@ package_voxlock-native() {
     install -Dm644 "${srcdir}/voxlock-model.safetensors" \
         "${pkgdir}/usr/share/voxlock-native/model.safetensors"
     _licenses
-    # The voice gate embeds Silero VAD and FireRedVAD; voxlock-diarize embeds
-    # pyannote's segmentation model.
-    install -Dm644 silero-vad/model/LICENSE-Silero \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-Silero"
-    install -Dm644 firered-vad/model/LICENSE-FireRedVAD \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-FireRedVAD"
+    _detector_licenses
+    # voxlock-diarize embeds pyannote's segmentation model.
     install -Dm644 pyannote-segmentation/model/LICENSE-pyannote \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-pyannote"
+}
+
+package_voice-isolator-native() {
+    pkgdesc='Inworld Voice Isolator v1 realtime voice isolation, native int8/SIMD and Vulkan Rust engine (LADSPA plugin and file tool; needs AVX2 and FMA)'
+    license=('MIT OR Apache-2.0' 'Apache-2.0' 'MIT')
+    depends=('libgcc' 'glibc')
+    optdepends=('rtkit: real-time priority for the worker threads'
+                'vulkan-icd-loader: the network on the GPU')
+
+    cd "${srcdir}/${pkgbase}" || return
+    install -Dm755 target/release/libvoice_isolator.so "${pkgdir}/usr/lib/ladspa/libvoice_isolator.so"
+    install -Dm755 target/release/voice-isolator-enhance "${pkgdir}/usr/bin/voice-isolator-enhance"
+    install -Dm644 "${srcdir}/voice-isolator-model.safetensors" \
+        "${pkgdir}/usr/share/voice-isolator-native/model.safetensors"
+    _licenses
+    _detector_licenses
 }

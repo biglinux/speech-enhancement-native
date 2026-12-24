@@ -9,8 +9,9 @@ mod ladspa;
 mod layers;
 mod model;
 pub mod offline;
-mod packed;
 mod weights;
+#[cfg(target_arch = "x86_64")]
+mod widened;
 pub use audio::AudioProcessor;
 pub use model::HOP;
 pub use weights::{Bundle, Error, Result};

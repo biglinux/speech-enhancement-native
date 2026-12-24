@@ -134,6 +134,9 @@ pub struct RealFft {
 
 impl RealFft {
     /// `win` is the window [`dft_window`] returned, `N_FFT` samples.
+    ///
+    /// # Panics
+    /// If `win` is not `N_FFT` samples long.
     #[must_use]
     pub fn new(win: &[f32]) -> Self {
         assert_eq!(win.len(), N_FFT);

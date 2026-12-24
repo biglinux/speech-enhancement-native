@@ -274,6 +274,9 @@ pub fn dw_row_k3s2_accum(out: &mut [f32], src: &[f32], w0: f32, w1: f32, w2: f32
 
 /// Pointwise (1x1) conv: `input[c_in][width]`, `weight[c_out][c_in]`,
 /// `bias[c_out]` -> `out[c_out][width]`.
+///
+/// # Panics
+/// If a slice is shorter than the dimensions need or they overflow `usize`.
 pub fn pointwise_conv2d(
     out: &mut [f32],
     input: &[f32],

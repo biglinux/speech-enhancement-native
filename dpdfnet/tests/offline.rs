@@ -1,13 +1,8 @@
 //! The offline pipeline against the plugin, with the shipped model or the
 //! bundle in DPDFNET_TEST_MODEL.
-use dpdfnet_native::{AudioProcessor, Bundle, audio::LATENCY, offline};
-fn load() -> std::sync::Arc<Bundle> {
-    let dir = std::env::var_os("DPDFNET_TEST_MODEL").map_or_else(
-        || concat!(env!("CARGO_MANIFEST_DIR"), "/model/dpdfnet2_48khz_hr-w8a16").into(),
-        std::path::PathBuf::from,
-    );
-    Bundle::open(dir).expect("valid model bundle")
-}
+use bundle::load;
+use dpdfnet_native::{AudioProcessor, audio::LATENCY, offline};
+mod bundle;
 fn signal(n: usize, phase: f32) -> Vec<f32> {
     (0..n)
         .map(|i| 0.1 * (i as f32 * 0.077 + phase).sin() + 0.02 * (i as f32 * 0.413).cos())
@@ -29,7 +24,7 @@ fn ladspa_chain(x: &[f32]) -> Vec<f32> {
     input.reverse();
     input.extend_from_slice(x);
     input.resize(input.len() + LATENCY, 0.0);
-    let mut p = AudioProcessor::new(load()).unwrap();
+    let mut p = AudioProcessor::new(load()).expect("a processor of the test bundle");
     p.set_attenuation_db(48.0);
     p.reset();
     let mut y = vec![0.0; input.len()];
@@ -82,6 +77,20 @@ fn recording_shorter_than_the_lead_in() {
 fn empty_input_and_partial_frames() {
     assert_eq!(enhance(&[], 2, 2).unwrap(), Vec::<u8>::new());
     assert!(enhance(&[0; 12], 2, 2).is_err());
+}
+#[test]
+fn unusable_options_refused_at_once() {
+    for (channels, threads, level, option) in [
+        (0, 1, None, "channels and threads"),
+        (1, 0, None, "channels and threads"),
+        (1, 1, Some(0), "sensitivity"),
+        (1, 1, Some(6), "sensitivity"),
+    ] {
+        let mut out = Vec::new();
+        let refused = offline::enhance(&load(), &[][..], &mut out, channels, threads, 48.0, level);
+        let error = refused.expect_err("an unusable option");
+        assert!(error.contains(option), "{option}: got {error}");
+    }
 }
 #[test]
 fn speech_only_filters_the_enhanced_output() {

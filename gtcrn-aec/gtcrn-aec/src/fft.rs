@@ -1,7 +1,10 @@
 //! Radix-2 FFTs on precomputed f32 twiddle tables, shared by the DAF front end
 //! and the high-band canceller. Callers own every buffer, so no call allocates.
 
-#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+#![expect(
+    clippy::too_many_arguments,
+    reason = "a kernel takes its buffers, twiddles and dimensions explicitly"
+)]
 
 /// In-place complex FFT of `re`/`im` (power-of-two length `n`). `twc`/`tws` is
 /// the forward table from [`fill_twiddles`]; the inverse conjugates it and
@@ -229,10 +232,10 @@ mod tests {
     // Naive DFT ground truth for real input: X[k] = Σ_t x[t] e^{-2πi k t/n}.
     fn naive(x: &[f32], n: usize, k: usize) -> (f64, f64) {
         let (mut re, mut im) = (0.0f64, 0.0f64);
-        for t in 0..n {
+        for (t, &v) in x[..n].iter().enumerate() {
             let a = -2.0 * std::f64::consts::PI * k as f64 * t as f64 / n as f64;
-            re += x[t] as f64 * a.cos();
-            im += x[t] as f64 * a.sin();
+            re += f64::from(v) * a.cos();
+            im += f64::from(v) * a.sin();
         }
         (re, im)
     }
@@ -265,7 +268,7 @@ mod tests {
             for k in 0..=n / 2 {
                 let (re, im) = naive(&x, n, k);
                 assert!(
-                    (outr[k] as f64 - re).abs() < tol && (outi[k] as f64 - im).abs() < tol,
+                    (f64::from(outr[k]) - re).abs() < tol && (f64::from(outi[k]) - im).abs() < tol,
                     "n={n} k={k}: ({},{}) vs naive ({re:.2},{im:.2})",
                     outr[k],
                     outi[k]

@@ -5,20 +5,19 @@
 //! `plugin_faults` (tests only, from `testdata/`) injects a panic or a NaN state where
 //! the model runs and checks the fault contract through the C ABI.
 
-#![allow(clippy::needless_range_loop)] // numeric kernels index by design
-
 #[cfg(test)]
 #[path = "../../../testdata/plugin_faults.rs"]
 mod plugin_faults;
 mod weights;
 
-use dfn3_plugin::ladspa::{Descriptor, descriptor};
+use dfn3_plugin::ladspa::descriptor;
 use dfn3_plugin::layers::{DfConvp, conv_p_add, convt_up, df_conv0, erb_conv0};
 use dfn3_plugin::{AlignedBlob, CH, DF_COEFS, Denoiser, NB_DF, NB_ERB, Tensors};
 use ops::gru_cell_packed as gru;
 use ops::{dw_row_k3s1_accum, dw_row_k3s2_accum, grouped_linear, pointwise_conv2d};
 use ops::{relu_inplace, sigmoid, vadd};
-use std::os::raw::c_ulong;
+use plugin_guard::ladspa::Descriptor;
+use std::ffi::c_ulong;
 use std::sync::OnceLock;
 use weights::W;
 
@@ -53,15 +52,12 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     match index {
         0 => &raw const DESCRIPTOR,
         1 => {
-            // SAFETY: `Descriptor` has LADSPA 1.1's layout, `plugin_deferred`'s
-            // too, and `DESCRIPTOR` is static.
-            let inner = unsafe { &*(&raw const DESCRIPTOR).cast::<plugin_deferred::Descriptor>() };
             DEFERRED
                 .get_or_init(|| {
                     // SAFETY: this library's own LADSPA descriptor, static.
                     unsafe {
                         plugin_deferred::wrap(
-                            inner,
+                            &DESCRIPTOR,
                             c"deep_filter_net3_rs_mono_deferred",
                             0x00DF_3144,
                             plugin_deferred::Pacing::PER_BLOCK,
@@ -69,7 +65,6 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
                     }
                 })
                 .descriptor()
-                .cast()
         }
         _ => std::ptr::null(),
     }
@@ -208,6 +203,18 @@ impl dfn3_plugin::Network for Dfn3Network {
         convp.reset();
     }
 
+    fn state_is_finite(&self) -> bool {
+        [
+            &self.enc_h,
+            &self.erb0_h,
+            &self.erb1_h,
+            &self.df0_h,
+            &self.df1_h,
+        ]
+        .into_iter()
+        .all(|h| ops::all_finite(h))
+    }
+
     fn infer(
         &mut self,
         feat_erb: &[f32; NB_ERB],
@@ -216,7 +223,7 @@ impl dfn3_plugin::Network for Dfn3Network {
         coefs: &mut [f32; DF_COEFS],
     ) -> f32 {
         #[cfg(test)]
-        crate::plugin_faults::hit(&mut self.enc_h);
+        crate::plugin_faults::hit(&mut self.df0_h);
         let lsnr = self.encoder(feat_erb, feat_spec);
         self.erb_decoder(erb_mask);
         self.df_decoder(coefs);
@@ -524,7 +531,10 @@ impl Dfn3Network {
 }
 
 /// Separable conv: depthwise kernel 3 stride 2 (pad 1), pointwise, ReLU.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a kernel takes its buffers, weights and dimensions explicitly"
+)]
 fn sep_s2(
     dst: &mut [f32],
     scr: &mut [f32],
@@ -579,18 +589,20 @@ fn convt_dw_pw(sio: &mut [f32], scr: &mut [f32], dw: &[f32], pw: &[f32], pb: &[f
 
 #[cfg(test)]
 mod tests {
-    use crate::DESCRIPTOR;
     use crate::plugin_faults::{self, Plugin};
+    use crate::{DESCRIPTOR, Dfn3Network};
+    use dfn3_plugin::Network;
 
     const STARTUP_MS: std::ffi::c_ulong = 8;
 
     fn plugin() -> Plugin {
         Plugin {
-            descriptor: (&raw const DESCRIPTOR).cast(),
+            descriptor: &DESCRIPTOR,
             instantiate: None,
             controls: &[(STARTUP_MS, 0.0)],
             env: &[],
             recovery_blocks: 100,
+            recovery_error: 0.08,
         }
     }
 
@@ -608,6 +620,24 @@ mod tests {
             &plugin(),
             concat!(module_path!(), "::hostile_input_stays_finite"),
         );
+    }
+
+    #[test]
+    fn every_gru_state_is_checked() {
+        let states: [fn(&mut Dfn3Network) -> &mut Vec<f32>; 5] = [
+            |n| &mut n.enc_h,
+            |n| &mut n.erb0_h,
+            |n| &mut n.erb1_h,
+            |n| &mut n.df0_h,
+            |n| &mut n.df1_h,
+        ];
+        let mut network = Dfn3Network::embedded();
+        assert!(network.state_is_finite());
+        for (k, state) in states.into_iter().enumerate() {
+            state(&mut network)[17] = f32::NAN;
+            assert!(!network.state_is_finite(), "state {k}");
+            network.reset();
+        }
     }
 
     #[test]

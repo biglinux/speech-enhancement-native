@@ -58,6 +58,9 @@ impl HbAec {
     /// `block` samples per call, `partitions` covering the echo tail
     /// (`partitions*block` samples). At 48 kHz, block 256 / 64 partitions ≈
     /// 341 ms of coverage.
+    ///
+    /// # Panics
+    /// If `block` is not a power of two of at least 2 or `partitions` is 0.
     pub fn new(block: usize, partitions: usize) -> Self {
         assert!(
             block.is_power_of_two() && block >= 2,
@@ -155,6 +158,9 @@ impl HbAec {
     /// Cancel the high-band echo in one block: `mic`, `refb` and `out` hold
     /// `block` samples each. `adapt` permits weight updates. A non-finite result
     /// resets the filter and emits silence for the block.
+    ///
+    /// # Panics
+    /// If `mic`, `refb` or `out` does not hold `block` samples.
     pub fn process_block(&mut self, mic: &[f32], refb: &[f32], adapt: bool, out: &mut [f32]) {
         let (b, bins, p, nfft) = (self.b, self.bins, self.p, self.nfft);
         assert!(mic.len() == b && refb.len() == b && out.len() == b);

@@ -16,6 +16,9 @@ pub struct Tensors {
 impl Tensors {
     /// Views a blob that `build.rs` packed, and locks it into RAM (best effort):
     /// a page fault in the audio callback is an xrun.
+    ///
+    /// # Panics
+    /// If `blob` is not the packed `DFNPAIR1` file of `g` that `build.rs` writes.
     pub fn embedded<const N: usize>(blob: &'static AlignedBlob<N>, g: Geometry) -> Self {
         const {
             assert!(

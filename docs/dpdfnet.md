@@ -165,8 +165,8 @@ the `Processing fault` port, in this order:
 
 One aligned allocation holds the weights; tensors are `Arc` views into it. The
 file is read, not mapped. int8 matrices are never expanded to f32. Instances in
-one process share the weights through a weak cache whose mutex is only taken in
-instantiate and cleanup. State and scratch buffers belong to each instance. `run`
+one process share the weights through a weak cache whose mutex only
+instantiate takes. State and scratch buffers belong to each instance. `run`
 enables flush-to-zero and denormals-are-zero, so silence decaying through the
 recurrent state stays fast, and restores the host's MXCSR before returning.
 Warm-up touches the buffers and resolves the SIMD dispatch before the first
@@ -273,8 +273,7 @@ Reproduce it (Python with PyTorch, `dpdfnet/tools/requirements-validation.txt`;
 none of this is needed at runtime):
 
 ```sh
-python dpdfnet/tools/fetch_inputs.py --directory inputs \
-    --hf-revision dd6818d00f50c836fed43a6243ebe49116de5964
+python dpdfnet/tools/fetch_inputs.py --directory inputs
 python dpdfnet/tools/export_model.py --upstream inputs/upstream \
     --checkpoint inputs/checkpoints/dpdfnet2_48khz_hr.pth \
     --mode w8a16 --output row-major-w8a16
@@ -295,6 +294,15 @@ points that `dpdfnet_native_trace` exposes (listed in
 cargo run --release -p dpdfnet-native --example inspect -- BUNDLE
 cargo run --release -p dpdfnet-native --example benchmark -- BUNDLE [SECONDS]
 python dpdfnet/tools/check_abi.py --bundle BUNDLE
+```
+
+The streaming and whole-recording tests run on the bundle in `DPDFNET_TEST_MODEL`
+when it is set; the others always take the shipped one. The export tools have tests
+of their own:
+
+```sh
+DPDFNET_TEST_MODEL=/path/to/bundle cargo test --release -p dpdfnet-native
+python -m pytest dpdfnet/tests
 ```
 
 `inspect` prints why a bundle does not load. `benchmark` times every hop of the

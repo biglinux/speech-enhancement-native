@@ -10,61 +10,15 @@
 use crate::expander::SilenceExpander;
 use crate::{Denoiser, ERB_WIDTHS, FFT, HOP, NB_ERB, Network, SR};
 use ops::{DenormalGuard, atten_lim_from_db};
-use plugin_guard::{Guarded, input_sample};
+use plugin_guard::input_sample;
+use plugin_guard::ladspa::{
+    self, Descriptor, HINT_DEFAULT_HIGH, HINT_DEFAULT_MAXIMUM, HINT_DEFAULT_MIDDLE,
+    HINT_DEFAULT_MINIMUM, HINT_INTEGER, Handle, Hint, PORT_AUDIO, PORT_CONTROL, PORT_INPUT,
+    PORT_OUTPUT, PortNames, control,
+};
 use silero_vad::VoiceGate;
-use std::ffi::CStr;
-use std::os::raw::{c_char, c_ulong, c_void};
+use std::ffi::{CStr, c_int, c_ulong};
 use std::ptr;
-
-pub type Handle = *mut c_void;
-
-/// `LADSPA_PortRangeHint`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PortRangeHint {
-    pub hint_descriptor: i32,
-    pub lower: f32,
-    pub upper: f32,
-}
-
-/// `LADSPA_Descriptor`. The fields are public so the tests and fuzz targets can
-/// drive a plugin the way a host does.
-#[repr(C)]
-pub struct Descriptor {
-    pub unique_id: c_ulong,
-    pub label: *const c_char,
-    pub properties: i32,
-    pub name: *const c_char,
-    pub maker: *const c_char,
-    pub copyright: *const c_char,
-    pub port_count: c_ulong,
-    pub port_descriptors: *const i32,
-    pub port_names: *const *const c_char,
-    pub port_range_hints: *const PortRangeHint,
-    pub implementation_data: *mut c_void,
-    pub instantiate: Option<unsafe extern "C" fn(*const Descriptor, c_ulong) -> Handle>,
-    pub connect_port: Option<unsafe extern "C" fn(Handle, c_ulong, *mut f32)>,
-    pub activate: Option<unsafe extern "C" fn(Handle)>,
-    pub run: Option<unsafe extern "C" fn(Handle, c_ulong)>,
-    pub run_adding: Option<unsafe extern "C" fn(Handle, c_ulong)>,
-    pub set_run_adding_gain: Option<unsafe extern "C" fn(Handle, f32)>,
-    pub deactivate: Option<unsafe extern "C" fn(Handle)>,
-    pub cleanup: Option<unsafe extern "C" fn(Handle)>,
-}
-// SAFETY: immutable after construction; the pointers are to 'static data.
-unsafe impl Sync for Descriptor {}
-
-const PORT_INPUT: i32 = 0x1;
-const PORT_OUTPUT: i32 = 0x2;
-const PORT_CONTROL: i32 = 0x4;
-const PORT_AUDIO: i32 = 0x8;
-const HINT_BOUNDED: i32 = 0x1 | 0x2;
-const HINT_INTEGER: i32 = 0x20;
-// Defaults interpolate linearly between the bounds.
-const DEFAULT_MINIMUM: i32 = 0x40;
-const DEFAULT_MIDDLE: i32 = 0xC0;
-const DEFAULT_HIGH: i32 = 0x100; // 0.25 * lower + 0.75 * upper
-const DEFAULT_MAXIMUM: i32 = 0x140;
 
 // Port indices are public contract: hosts address controls by index, so new ports
 // are only appended.
@@ -96,7 +50,7 @@ const ANCHOR_HZ: [f32; NUM_ANCHORS] = [
 /// An anchor at or below this level is off; with every anchor off there is no curve.
 const ANCHOR_SENTINEL: f32 = -190.0;
 
-const NAMES: [&CStr; PORT_COUNT] = [
+static NAMES: PortNames<PORT_COUNT> = PortNames::new([
     c"Audio In",
     c"Audio Out",
     c"Attenuation Limit (dB)",
@@ -120,22 +74,9 @@ const NAMES: [&CStr; PORT_COUNT] = [
     c"latency",
     c"Voice detector (0 Silero, 1 FireRedVAD)",
     c"Voice sensitivity (1 sensitive, 3 normal, 5 strict)",
-];
+]);
 
-struct Names([*const c_char; PORT_COUNT]);
-// SAFETY: pointers to 'static C string literals.
-unsafe impl Sync for Names {}
-static PORT_NAMES: Names = Names({
-    let mut p = [ptr::null(); PORT_COUNT];
-    let mut i = 0;
-    while i < PORT_COUNT {
-        p[i] = NAMES[i].as_ptr();
-        i += 1;
-    }
-    p
-});
-
-static PORT_DESCRIPTORS: [i32; PORT_COUNT] = {
+static PORT_DESCRIPTORS: [c_int; PORT_COUNT] = {
     let mut d = [PORT_INPUT | PORT_CONTROL; PORT_COUNT];
     d[IN] = PORT_INPUT | PORT_AUDIO;
     d[OUT] = PORT_OUTPUT | PORT_AUDIO;
@@ -143,55 +84,49 @@ static PORT_DESCRIPTORS: [i32; PORT_COUNT] = {
     d
 };
 
-const fn bounded(default: i32, lower: f32, upper: f32) -> PortRangeHint {
-    PortRangeHint {
-        hint_descriptor: HINT_BOUNDED | default,
-        lower,
-        upper,
-    }
-}
-
-static PORT_HINTS: [PortRangeHint; PORT_COUNT] = {
+static PORT_HINTS: [Hint; PORT_COUNT] = {
     // Silence-floor anchors: dBFS, default -200, below the sentinel.
-    let mut h = [bounded(DEFAULT_MINIMUM, -200.0, 0.0); PORT_COUNT];
-    let audio = PortRangeHint {
-        hint_descriptor: 0,
-        lower: 0.0,
-        upper: 0.0,
-    };
-    h[IN] = audio;
-    h[OUT] = audio;
-    h[LATENCY] = audio;
+    let mut h = [Hint::bounded(HINT_DEFAULT_MINIMUM, -200.0, 0.0); PORT_COUNT];
+    h[IN] = Hint::NONE;
+    h[OUT] = Hint::NONE;
+    h[LATENCY] = Hint::LATENCY;
     // 100 dB is full noise reduction, 0 dB passes the input through.
-    h[ATTEN] = bounded(DEFAULT_MAXIMUM, 0.0, 100.0);
+    h[ATTEN] = Hint::bounded(HINT_DEFAULT_MAXIMUM, 0.0, 100.0);
     // -10 dB.
-    h[MIN_DB] = bounded(DEFAULT_HIGH, -40.0, 0.0);
+    h[MIN_DB] = Hint::bounded(HINT_DEFAULT_HIGH, -40.0, 0.0);
     // 40 dB: no stage is skipped (docs/deepfilternet3.md, Controls).
-    h[MAX_DB_ERB] = bounded(DEFAULT_MAXIMUM, 0.0, 40.0);
-    h[MAX_DB_DF] = bounded(DEFAULT_MAXIMUM, 0.0, 40.0);
+    h[MAX_DB_ERB] = Hint::bounded(HINT_DEFAULT_MAXIMUM, 0.0, 40.0);
+    h[MAX_DB_DF] = Hint::bounded(HINT_DEFAULT_MAXIMUM, 0.0, 40.0);
     // 20 dB; capped at run time by the attenuation limit, so a low limit, which
     // keeps wanted background, also limits the ducking. 0 is an exact pass-through.
-    h[DEPTH] = bounded(DEFAULT_MIDDLE, 0.0, 40.0);
+    h[DEPTH] = Hint::bounded(HINT_DEFAULT_MIDDLE, 0.0, 40.0);
     // Off: a host that applies the hints must not get a strong post filter.
-    h[POST_FILTER] = bounded(DEFAULT_MINIMUM, 0.0, 1.0);
+    h[POST_FILTER] = Hint::bounded(HINT_DEFAULT_MINIMUM, 0.0, 1.0);
     // 1000 ms, read once per activation.
-    h[STARTUP_MS] = bounded(DEFAULT_MAXIMUM, 0.0, 1000.0);
+    h[STARTUP_MS] = Hint::bounded(HINT_DEFAULT_MAXIMUM, 0.0, 1000.0);
     // 40 dB, on; 60 or more mutes completely, 0 is off. On, it adds the delay that
-    // brings either engine to `VoiceGate::LAG` (66 ms), read once per activation.
-    h[VOICE_GATE] = bounded(DEFAULT_MIDDLE, 0.0, 80.0);
+    // brings the engine to `VoiceGate::LAG` (66 ms), read once per activation.
+    h[VOICE_GATE] = Hint::bounded(HINT_DEFAULT_MIDDLE, 0.0, 80.0);
     // Silero, read once per activation like the gate.
-    h[VOICE_DETECTOR] = PortRangeHint {
-        hint_descriptor: HINT_BOUNDED | HINT_INTEGER | DEFAULT_MINIMUM,
-        lower: 0.0,
-        upper: 1.0,
-    };
+    h[VOICE_DETECTOR] = Hint::bounded(HINT_INTEGER | HINT_DEFAULT_MINIMUM, 0.0, 1.0);
     // 3, the normal level; read every run, so it follows a live change.
-    h[VOICE_SENSITIVITY] = PortRangeHint {
-        hint_descriptor: HINT_BOUNDED | HINT_INTEGER | DEFAULT_MIDDLE,
-        lower: 1.0,
-        upper: 5.0,
-    };
+    h[VOICE_SENSITIVITY] = Hint::bounded(HINT_INTEGER | HINT_DEFAULT_MIDDLE, 1.0, 5.0);
     h
+};
+
+/// What each control reads as while unconnected or not finite: its hint's default.
+const DEFAULTS: [f32; PORT_COUNT] = {
+    let mut defaults = [0.0; PORT_COUNT];
+    let mut port = 0;
+    while port < PORT_COUNT {
+        if PORT_DESCRIPTORS[port] == PORT_INPUT | PORT_CONTROL {
+            defaults[port] = PORT_HINTS[port]
+                .default_value()
+                .expect("a control's hint has a default");
+        }
+        port += 1;
+    }
+    defaults
 };
 
 /// The descriptor of a plugin over network `N`. Label, name and unique ID are what
@@ -212,17 +147,17 @@ pub const fn descriptor<N: Network>(
         copyright: c"Code: MIT OR Apache-2.0".as_ptr(),
         port_count: PORT_COUNT as c_ulong,
         port_descriptors: PORT_DESCRIPTORS.as_ptr(),
-        port_names: PORT_NAMES.0.as_ptr(),
+        port_names: NAMES.as_ptr(),
         port_range_hints: PORT_HINTS.as_ptr(),
         implementation_data: ptr::null_mut(),
         instantiate: Some(instantiate::<N>),
-        connect_port: Some(connect_port::<N>),
-        activate: Some(activate::<N>),
-        run: Some(run::<N>),
+        connect_port: Some(ladspa::connect_port::<Instance<N>>),
+        activate: Some(ladspa::activate::<Instance<N>>),
+        run: Some(ladspa::run::<Instance<N>>),
         run_adding: None,
         set_run_adding_gain: None,
         deactivate: None,
-        cleanup: Some(cleanup::<N>),
+        cleanup: Some(ladspa::cleanup::<Instance<N>>),
     }
 }
 
@@ -275,87 +210,79 @@ impl<N: Network> Instance<N> {
         }
     }
 
-    /// The value of a control port; unconnected and non-finite both read as `None`.
-    fn control(&self, port: usize) -> Option<f32> {
-        let p = self.ports[port];
-        // SAFETY: a connected port points at host control storage valid during run().
-        (!p.is_null())
-            .then(|| unsafe { *p })
-            .filter(|v| v.is_finite())
+    /// The setting of a control port: unconnected or not finite, the one its hint
+    /// gives a host.
+    fn setting(&self, port: usize) -> f32 {
+        // SAFETY: a connected port points at host control storage valid during
+        // activate() and run().
+        unsafe { control(self.ports[port]) }.unwrap_or(DEFAULTS[port])
     }
 
-    /// Applies the control ports for a run of `n` samples and writes the latency
-    /// port. Returns the expander depth and the silence-floor anchors.
+    /// Applies the control ports for a run of `n` samples. Returns the expander depth
+    /// and the silence-floor anchors.
     fn read_controls(&mut self, n: usize) -> (f32, [f32; NUM_ANCHORS]) {
-        if let Some(db) = self.control(ATTEN)
-            && db != self.last_atten_db
-        {
-            self.eng.atten_lim = atten_lim_from_db(db);
-            self.last_atten_db = db;
+        let atten_db = self.setting(ATTEN);
+        if atten_db != self.last_atten_db {
+            self.eng.atten_lim = atten_lim_from_db(atten_db);
+            self.last_atten_db = atten_db;
         }
-        if let Some(beta) = self.control(POST_FILTER) {
-            self.eng.post_filter_beta = beta.clamp(0.0, 1.0);
-        }
-        if let Some(v) = self.control(MIN_DB) {
-            self.eng.min_db = v;
-        }
-        if let Some(v) = self.control(MAX_DB_ERB) {
-            self.eng.max_db_erb = v;
-        }
-        if let Some(v) = self.control(MAX_DB_DF) {
-            self.eng.max_db_df = v;
-        }
-        if let Some(level) = self.control(VOICE_SENSITIVITY) {
-            self.gate
-                .set_sensitivity(level.round().clamp(1.0, 5.0) as u8);
-        }
-        let gate_db = self.control(VOICE_GATE).map_or(0.0, |v| v.max(0.0));
+        self.eng.post_filter_beta = self.setting(POST_FILTER).clamp(0.0, 1.0);
+        self.eng.min_db = self.setting(MIN_DB);
+        self.eng.max_db_erb = self.setting(MAX_DB_ERB);
+        self.eng.max_db_df = self.setting(MAX_DB_DF);
+        self.gate
+            .set_sensitivity(self.setting(VOICE_SENSITIVITY).round().clamp(1.0, 5.0) as u8);
+        let gate_db = self.setting(VOICE_GATE).max(0.0);
         // Read once, so a live control change neither restarts the mute nor changes
         // the delay the gate adds.
         if self.first_run && n > 0 {
-            if let Some(ms) = self.control(STARTUP_MS) {
-                self.startup_samples =
-                    (ms.clamp(0.0, 1000.0) * SR as f32 / 1000.0).round() as usize;
-            }
+            let startup_ms = self.setting(STARTUP_MS).clamp(0.0, 1000.0);
+            self.startup_samples = (startup_ms * SR as f32 / 1000.0).round() as usize;
             self.gate_on = gate_db > 0.0;
-            self.gate
-                .use_firered(self.control(VOICE_DETECTOR).is_some_and(|v| v >= 0.5));
+            self.gate.use_firered(self.setting(VOICE_DETECTOR) >= 0.5);
             self.first_run = false;
-        }
-        let p = self.ports[LATENCY];
-        if !p.is_null() {
-            let gate_on = if self.first_run {
-                gate_db > 0.0
-            } else {
-                self.gate_on
-            };
-            let delay = if gate_on {
-                VoiceGate::LAG
-            } else {
-                Self::ENGINE_DELAY
-            };
-            // SAFETY: a connected port points at host control storage valid during run().
-            unsafe { *p = delay as f32 };
         }
         if self.gate_on && gate_db != self.last_gate_db {
             self.gate.set_depth(gate_db);
             self.last_gate_db = gate_db;
         }
-        // The attenuation limit caps the expander's depth; NaN while it is unset.
-        let depth = self.control(DEPTH).unwrap_or(0.0).min(self.last_atten_db);
-        let anchors = std::array::from_fn(|k| self.control(ANCHORS + k).unwrap_or(ANCHOR_SENTINEL));
+        // The attenuation limit caps the expander's depth.
+        let depth = self.setting(DEPTH).min(atten_db);
+        let anchors = std::array::from_fn(|k| self.setting(ANCHORS + k));
         (depth, anchors)
     }
+}
 
-    /// Processes `n` samples.
-    ///
-    /// # Safety
-    /// Each connected audio port holds at least `n` samples, each control port one.
+impl<N: Network> ladspa::Plugin for Instance<N> {
+    const LATENCY: usize = LATENCY;
+    const FAILED: &'static [(usize, f32)] = &[(LATENCY, 0.0)];
+
+    fn ports(&mut self) -> &mut [*mut f32] {
+        &mut self.ports
+    }
+
+    unsafe fn reset(&mut self) {
+        let ports = self.ports;
+        *self = Self::new();
+        self.ports = ports;
+    }
+
+    /// The first run settles whether the gate is on: until then its control tells.
+    unsafe fn latency(&self) -> usize {
+        let gate_on = if self.first_run {
+            self.setting(VOICE_GATE) > 0.0
+        } else {
+            self.gate_on
+        };
+        if gate_on {
+            VoiceGate::LAG
+        } else {
+            Self::ENGINE_DELAY
+        }
+    }
+
     unsafe fn run(&mut self, n: usize) {
         let (input, output) = (self.ports[IN], self.ports[OUT]);
-        if input.is_null() || output.is_null() {
-            return;
-        }
         let _fp_env = DenormalGuard::new();
         let (depth, anchors) = self.read_controls(n);
 
@@ -470,66 +397,47 @@ fn floor_open(band_db: &[f32; NB_ERB], anchors: &[f32; NUM_ANCHORS]) -> bool {
 /// # Safety
 /// `d` is null or the descriptor [`descriptor`] built.
 unsafe extern "C" fn instantiate<N: Network>(d: *const Descriptor, sr: c_ulong) -> Handle {
-    // The model is fixed at 48 kHz; hosts resample around it.
-    if sr != SR as c_ulong {
-        return ptr::null_mut();
-    }
     // SAFETY: a descriptor from `descriptor` points at a static C string label.
     let label = unsafe { d.as_ref() }.map_or(c"unknown", |d| unsafe { CStr::from_ptr(d.label) });
-    plugin_guard::instantiate(label, || Some(Instance::<N>::new()))
+    plugin_guard::instantiate(label, || {
+        // The model is fixed at 48 kHz; hosts resample around it.
+        if sr != SR as c_ulong {
+            return Err(format!("the plugin runs at {SR} Hz, not {sr}"));
+        }
+        Ok(Instance::<N>::new())
+    })
 }
 
-/// The instance behind a handle from [`instantiate`].
-///
-/// # Safety
-/// `h` is null or a live handle from `instantiate::<N>`, not used concurrently.
-unsafe fn instance<'a, N: Network>(h: Handle) -> Option<&'a mut Guarded<Instance<N>>> {
-    // SAFETY: the caller's contract.
-    unsafe { plugin_guard::instance(h) }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-unsafe extern "C" fn connect_port<N: Network>(h: Handle, port: c_ulong, data: *mut f32) {
-    // SAFETY: the host passes a handle from instantiate(), alive until cleanup().
-    if let Some(inst) = unsafe { instance::<N>(h) }
-        && let Some(p) = inst.plugin().ports.get_mut(port as usize)
-    {
-        *p = data;
-    }
-}
-
-unsafe extern "C" fn activate<N: Network>(h: Handle) {
-    // SAFETY: the host passes a handle from instantiate(), alive until cleanup().
-    if let Some(inst) = unsafe { instance::<N>(h) } {
-        // A new stream: everything but the port connections starts over.
-        inst.activate(|inst| {
-            let ports = inst.ports;
-            *inst = Instance::new();
-            inst.ports = ports;
-        });
-    }
-}
-
-unsafe extern "C" fn run<N: Network>(h: Handle, n: c_ulong) {
-    // SAFETY: the host passes a handle from instantiate(), alive until cleanup().
-    let Some(inst) = (unsafe { instance::<N>(h) }) else {
-        return;
-    };
-    let n = n as usize;
-    inst.run(
-        // SAFETY: the host connected the audio ports to at least `n` samples.
-        |inst| unsafe { inst.run(n) },
-        |inst| {
-            // SAFETY: as above.
-            unsafe { plugin_guard::pass_through(inst.ports[IN], inst.ports[OUT], n) };
-            // SAFETY: a connected control port is one float.
-            if let Some(latency) = unsafe { inst.ports[LATENCY].as_mut() } {
-                *latency = 0.0;
+    /// Against a flat floor at -50 dB on the spectrum bars' scale, 8 dB above the
+    /// band levels: 3 dB of excess, or three bands in a row, open it, and bands
+    /// outside 200 to 4000 Hz count for a third.
+    #[test]
+    fn floor_opens_on_excess_or_run() {
+        type Levels<'a> = &'a [(usize, f32)];
+        let cases: [(&str, Levels, bool); 6] = [
+            ("nothing over", &[], false),
+            ("1 kHz by 2 dB", &[(9, -56.0)], false),
+            ("1 kHz by 4 dB", &[(9, -54.0)], true),
+            ("60 Hz by 4 dB", &[(0, -54.0)], false),
+            ("two bands by 1 dB", &[(9, -57.0), (10, -57.0)], false),
+            (
+                "three in a row",
+                &[(9, -57.0), (10, -57.0), (11, -57.0)],
+                true,
+            ),
+        ];
+        for (name, over, open) in cases {
+            let mut band_db = [-90.0; NB_ERB];
+            for &(band, level) in over {
+                band_db[band] = level;
             }
-        },
-    );
-}
-
-unsafe extern "C" fn cleanup<N: Network>(h: Handle) {
-    // SAFETY: the host passes a handle from instantiate() and never uses it again.
-    unsafe { plugin_guard::cleanup::<Instance<N>>(h) };
+            assert_eq!(floor_open(&band_db, &[-50.0; NUM_ANCHORS]), open, "{name}");
+        }
+        let off = [ANCHOR_SENTINEL; NUM_ANCHORS];
+        assert!(floor_open(&[-90.0; NB_ERB], &off), "no curve");
+    }
 }

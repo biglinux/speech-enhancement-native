@@ -1,0 +1,65 @@
+#version 460
+#include "common.glsl"
+
+// A Mamba's selective scan, four channels an invocation: along time for one
+// band (`order` 0), from the state it keeps, or across the bands of one frame,
+// up (1) or down (2).
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+    Half4 u; // [token][256]
+    Half4 projected; // [token][16]: 32 steps, 16 of B, 16 of C
+    Half4 z;
+    Float4 w; // [256][50]: 32 step weights, their bias, 16 decays, the skip
+    Float4 state; // [band][256][16]
+    Half4 o;
+    uint z_stride;
+    uint o_stride;
+    uint order;
+    uint frames;
+};
+
+vec4 softplus(vec4 v) {
+    vec4 e = exp(min(v, 20.0));
+    vec4 small = e * (1.0 - e * (0.5 - e * (1.0 / 3.0 - e * 0.25)));
+    return mix(mix(log(1.0 + e), small, lessThan(e, vec4(0.03))), v, greaterThan(v, vec4(20)));
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x, g = gl_GlobalInvocationID.y;
+    uint at = c * 50;
+    uint kept = (g * 256 + c) * 16;
+    vec4 h[16], decay[16];
+    [[unroll]] for (uint n = 0; n < 16; n++) {
+        h[n] = order == 0 ? state.v[kept + n] : vec4(0);
+        decay[n] = w.v[at + 33 + n];
+    }
+    vec4 skip = w.v[at + 49];
+    uint steps = order == 0 ? frames : BANDS;
+    for (uint i = 0; i < steps; i++) {
+        uint t = order == 0 ? i * BANDS + g : g * BANDS + (order == 1 ? i : BANDS - 1 - i);
+        vec4 p[16];
+        [[unroll]] for (uint k = 0; k < 16; k++) {
+            p[k] = vec4(projected.v[t * 16 + k]);
+        }
+        vec4 delta = w.v[at + 32];
+        [[unroll]] for (uint k = 0; k < 32; k++) {
+            delta += w.v[at + k] * p[k / 4][k % 4];
+        }
+        delta = softplus(delta);
+        vec4 x = vec4(u.v[t * 256 + c]);
+        vec4 dx = delta * x;
+        vec4 y = skip * x;
+        [[unroll]] for (uint n = 0; n < 16; n++) {
+            h[n] = exp(delta * decay[n]) * h[n] + dx * p[8 + n / 4][n % 4];
+            y += h[n] * p[12 + n / 4][n % 4];
+        }
+        vec4 gate = vec4(z.v[t * z_stride + c]);
+        o.v[t * o_stride + c] = f16vec4(y * gate / (1.0 + exp(-gate)));
+    }
+    if (order == 0) {
+        [[unroll]] for (uint n = 0; n < 16; n++) {
+            state.v[kept + n] = h[n];
+        }
+    }
+}

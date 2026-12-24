@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 plugin-deferred = { path = "../../plugin-deferred" }
+plugin-guard = { path = "../../plugin-guard" }
 ops = { path = "../../ops" }
 dfn3-plugin = { path = "../dfn3-plugin" }
 
