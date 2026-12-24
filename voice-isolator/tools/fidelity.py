@@ -118,9 +118,13 @@ def main() -> None:
             raise SystemExit(
                 f"{path}: {len(out)} samples out, the reference {len(ref)}"
             )
+        if not ref.any():
+            print(f"{path.name}: the reference is silent, not scored", flush=True)
+            continue
         scores.append(snr(ref, out))
         print(f"{path.name}: {scores[-1]:.1f} dB", flush=True)
-    print(f"mean {np.mean(scores):.1f} dB, minimum {np.min(scores):.1f} dB")
+    if scores:
+        print(f"mean {np.mean(scores):.1f} dB, minimum {np.min(scores):.1f} dB")
 
 
 if __name__ == "__main__":
