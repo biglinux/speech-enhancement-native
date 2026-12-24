@@ -47,7 +47,9 @@ check() {
     cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libspa-0.2) \
         gtcrn-aec/tools/spa-aec-abi-check.c -ldl -o "${srcdir}/spa-aec-abi-check"
     "${srcdir}/spa-aec-abi-check" target/release/libspa_aec_gtcrn.so
-    # Each model file must give its checkpoint's output, bit for bit.
+    # Each model file must give its checkpoint's output, bit for bit. Both engines
+    # refuse a CPU without AVX2 and FMA, which the other packages run on.
+    [[ $(grep -m1 '^flags' /proc/cpuinfo) == *' fma '*' avx2 '* ]] || return 0
     perl -0777 -ne 'print pack "f<*", map { $_ / 32768 } unpack "s<*"' \
         testdata/speech.pcm testdata/continuous-speech.pcm > "${srcdir}/speech.f32"
     local tool model

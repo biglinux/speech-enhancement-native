@@ -23,6 +23,12 @@ fn run(tool: &str, args: &str) -> (i32, String) {
 /// Guards: contract: the exit status and what stderr or stdout says.
 #[test]
 fn arguments_decide_the_status() {
+    // The engine names what its CPU lacks before it opens a model.
+    let no_model = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        "/nonexistent/model"
+    } else {
+        "AVX2 and FMA"
+    };
     let cases: [(&str, &str, i32, &str); 13] = [
         (BUNDLE, "--help", 0, "usage"),
         (BUNDLE, "", 2, "CHECKPOINT and OUT"),
@@ -33,15 +39,10 @@ fn arguments_decide_the_status() {
             "/nonexistent/checkpoint",
         ),
         (ENHANCE, "--help", 0, "usage"),
-        (ENHANCE, "", 1, "/nonexistent/model"),
+        (ENHANCE, "", 1, no_model),
         (ENHANCE, "--model", 2, "--model needs a value"),
         (ENHANCE, "--lookahead 10", 2, "0, 20 or 40"),
-        (
-            ENHANCE,
-            "--lookahead 40 --pause --threads 32",
-            1,
-            "/nonexistent/model",
-        ),
+        (ENHANCE, "--lookahead 40 --pause --threads 32", 1, no_model),
         (ENHANCE, "--threads 0", 2, "1 to 32"),
         (ENHANCE, "--vulkan --threads 2", 2, "--threads"),
         (ENHANCE, "--vulkan-device --pause", 2, "--vulkan-device"),
