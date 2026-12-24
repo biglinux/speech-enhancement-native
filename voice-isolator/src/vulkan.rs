@@ -27,8 +27,8 @@ fn slots(window: usize) -> usize {
 }
 
 /// Frames the attention sees on `device`. An integrated GPU reads the past from
-/// the memory the processor uses too, and slowly: it sees half of [`WINDOW`],
-/// which speech in noise came out of as well.
+/// the memory the processor uses too, and slowly: it sees half of [`WINDOW`], at
+/// almost no loss of quality (`docs/voice-isolator.md`).
 fn history(device: &Device) -> usize {
     if device.integrated() {
         WINDOW / 2
@@ -36,6 +36,7 @@ fn history(device: &Device) -> usize {
         WINDOW
     }
 }
+
 /// Frames of the time convolution's inputs, as `TAIL` of the shaders.
 const TAIL: usize = 16;
 /// Tokens and rows one workgroup of a product takes, and the columns of one of
@@ -519,10 +520,10 @@ impl Backbone {
 struct Memory {
     /// What the passes of a call hand on, laid out as [`Parts`].
     passes: Buffer,
-    /// What each block keeps between calls: the attention's keys, as many
-    /// values ([`past_size`]) and both's scales, `[band][head][slot][2]` floats; or the time
-    /// Mamba's [`PAST_INPUTS`] and states, `[band][INNER][STATES]` floats. A buffer
-    /// each: one that does not fit the GPU's own memory goes outside it whole.
+    /// What each block keeps between calls: the attention's keys, as many values
+    /// ([`past_size`]) and the scales of the two, `[band][head][slot][2]` floats; or
+    /// the time Mamba's [`PAST_INPUTS`] and states, `[band][INNER][STATES]` floats. A
+    /// buffer each: one that does not fit the GPU's own memory goes outside it whole.
     kept: Vec<Buffer>,
 }
 

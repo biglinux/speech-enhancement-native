@@ -6,8 +6,8 @@
 // window, in one reading of the past; each output loses its component along the
 // frame's own value. `LOADS` says whether the loops that load unroll: on an AMD
 // GPU that takes so many registers that a quarter of the invocations run at once
-// and some spill, for three times the time; an NVIDIA one takes nine times as
-// long without.
+// and some spill, for several times the time; an NVIDIA one takes about nine times
+// as long without.
 const uint FRAMES = 8;
 const uint SLOTS_EACH = SLOTS / 256 + 1;
 layout(local_size_x = 256) in;

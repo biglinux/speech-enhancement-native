@@ -1,15 +1,16 @@
 """SNR of the native engine's output against the upstream PyTorch stream.
 
     fidelity.py --model denoiser_realtime.safetensors \\
-        --engine target/release/voice-isolator-enhance [--source DIR] AUDIO.wav...
+        --engine target/release/voice-isolator-enhance [--source DIR] \\
+        [--seconds N] AUDIO.wav...
 
 Each recording, 48 kHz mono, runs through `Stream` of `inworld-voice-isolation`
 in float32 on the CPU, pushed 20 ms at a time at a look-ahead of 20 ms, and
 through the engine; the SNR of the engine's output against the reference's is
-printed per file, then the mean and the minimum. `--source` names the `src`
-directory of a voice-isolator checkout, whose inference modules are loaded
-without the package's `__init__` and its torchaudio import; without it the
-installed package is used.
+printed per file, then the mean and the minimum. `--seconds` takes only the start
+of each file. `--source` names the `src` directory of a voice-isolator checkout,
+whose inference modules are loaded without the package's `__init__` and its
+torchaudio import; without it the installed package is used.
 """
 
 from __future__ import annotations

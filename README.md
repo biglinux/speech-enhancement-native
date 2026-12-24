@@ -49,9 +49,10 @@ sudo pacman -S deepfilternet3-native
   port named `latency`, which PipeWire's filter-chain adds to the node latency; for
   a `_deferred` label it does so
   [only once the stream starts again](docs/deferred-plugins.md).
-- **Live hosts.** The engines but the limiter also come as `<label>_deferred`, which
-  runs the model on a worker thread, so a slow model never makes the audio server
-  late ([how](docs/deferred-plugins.md)).
+- **Live hosts.** DeepFilterNet3, DPDFNet, VoxLock's two capture plugins and the Voice
+  Isolator also come as `<label>_deferred`, which runs the model on a worker thread,
+  so a slow model never makes the audio server late
+  ([how](docs/deferred-plugins.md)).
 
 ## CPU cost
 

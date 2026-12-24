@@ -38,7 +38,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 // Port indices are public contract: hosts address controls by index, so new ports
-// are only appended.
+// are only appended. The deferred twin's delayed outputs come after them all, so a
+// new port moves those: hosts connect them by name.
 const PORT_COUNT: usize = 13;
 /// 48 kHz input to output: the low-pass of each resampler and the stream's delay.
 const LATENCY: usize = LPF_DELAY + 3 * DELAY + LPF_DELAY;

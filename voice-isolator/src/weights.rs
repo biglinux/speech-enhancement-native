@@ -1,8 +1,9 @@
 //! The checkpoint's tensors as the engine computes with them: every matrix of
-//! the backbone and the band layers as int8 rows ([`Linear`]), the rest in f32.
-//! The backbone's matrices take uint8 activations, int16 without AVX-VNNI, after a
-//! Hadamard rotation of their inputs, their rows rotated to match; the band layers, whose inputs
-//! are no power of two wide or lose most to 8 bits, take int16.
+//! the backbone, the band encoders and the decoder heads as int8 rows ([`Linear`]),
+//! the rest in f32. The backbone's matrices take uint8 activations, int16 without
+//! AVX-VNNI, after a Hadamard rotation of their inputs, their rows rotated to match;
+//! those of the encoders and heads, whose inputs are no power of two wide or lose
+//! most to 8 bits, take int16.
 
 use crate::{BANDS, CONV, DT_RANK, FFN, INNER, LOOKAHEADS, STATES, WIDTH, band_edges};
 use ops::linear::Linear;

@@ -35,7 +35,7 @@ quantized, which keeps every product: the rotation spreads a vector's peaks
 over all its values, so 8-bit activations of it lose no more than 16-bit ones
 of the plain vector. They are uint8, asymmetric per vector, which AVX-VNNI's
 `vpdpbusd` multiplies at twice the int16 rate; a CPU without AVX-VNNI takes
-int16 activations of the rotated vectors, as fast as before, and its output
+int16 activations of the rotated vectors, at half that rate, and its output
 differs slightly. The band encoders and decoders keep int16 activations: their
 inputs are no power of two wide, and they lose most to 8 bits. The time
 attention keeps each band's keys and values of the last 1200 frames as int8
@@ -149,7 +149,7 @@ each mixing phase reads tokens another core wrote. The scan's states and decays 
 eight channels at a time, and the step weights 32 at a time, off the 4 KiB
 strides whose loads waited on the stores before them. A stream holds about
 320 MB once 12 s have passed: the weights, 61 MB and shared by the streams of
-a model, and the attention's keys and values, 242 MB.
+a model, and the attention's keys and values with their scales and sums, 249 MB.
 
 Two streams at once need more fast cores than the six of the i5-13400: a 40 ms call
 of each takes 43 to 51 ms at the median, at ordinary priority, so neither keeps up.
@@ -225,7 +225,7 @@ with 7 compute units, is 65 to 70% busy. Four things decide the speed there:
   cannot keep a SIMD unit busy: 1 workgroup of multiplications takes 134 us, 36
   take 153. 4 tokens an invocation, in 64 registers, beat 8 and 12.
 - Registers. A loop unrolled until it holds all 256 of them leaves one wave a
-  SIMD unit, waiting for memory: the attention took nine times as long.
+  SIMD unit, waiting for memory: the attention took several times as long.
 - Banks of the shared memory. Invocations that read 128 bytes apart meet in one
   bank and queue: side by side, the products took a third less.
 - Addresses. Each computed 64-bit address costs as much as several
@@ -254,7 +254,7 @@ first stream's memory is therefore taken before the weights', in a buffer for ea
 attention block, 60 MB, so that a desktop that leaves room for some of them slows
 down only the rest: 7% off a call with 321 to 431 MB taken by others.
 
-NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
+NVIDIA's compiler wants the opposite of the second: `attend.comp` takes 1.3 ms a
 call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both
 ways.
 
@@ -291,7 +291,7 @@ the worker: a run sleeps until the GPU is done, which no audio thread may do.
 The worker's queue adds the host block, the least run and as long again for its
 computing: 80 ms over the host block, 40 ms under the 20 ms label. With 10 ms
 for the computing, which takes 26 ms for a 40 ms run, the voice broke up for a
-few milliseconds again and again on a worker that kept up.
+few milliseconds at a time on a worker that kept up.
 
 The first five ports are DPDFNet's, so a host drives either through the same
 ones.
