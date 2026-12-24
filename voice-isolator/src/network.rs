@@ -889,11 +889,11 @@ unsafe fn decode(c: &Call, r: Range<usize>, s: &mut ThreadScratch) {
         }
         let normed = &mut s.normed[..WIDTH];
         layer_norm(x, &band.head_norm.weight, &band.head_norm.bias, normed);
-        band.head1
-            .apply(normed, WIDTH, &mut s.hidden, WIDTH, 1, &mut s.work);
+        let [hidden, outputs] = &w.heads[b];
+        hidden.apply(normed, WIDTH, &mut s.hidden, WIDTH, 1, &mut s.work);
         gelu(&mut s.hidden);
         let rows_p = (4 * bins).next_multiple_of(8);
-        band.head2.apply(
+        outputs.apply(
             &s.hidden,
             WIDTH,
             &mut s.head[..rows_p],

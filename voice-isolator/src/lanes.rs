@@ -131,7 +131,7 @@ pub fn gelu(x: &mut [f32]) {
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub fn exp8_nonpositive(x: __m256) -> __m256 {
-    let x = _mm256_max_ps(x, _mm256_set1_ps(-87.0));
+    let x = _mm256_max_ps(_mm256_set1_ps(-87.0), x);
     let r = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
         x,
         _mm256_set1_ps(std::f32::consts::LOG2_E),
@@ -152,7 +152,7 @@ pub fn exp8_nonpositive(x: __m256) -> __m256 {
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub fn exp8_cubic(x: __m256) -> __m256 {
-    let x = _mm256_max_ps(x, _mm256_set1_ps(-86.6));
+    let x = _mm256_max_ps(_mm256_set1_ps(-86.6), x);
     let log2_e = _mm256_set1_ps(std::f32::consts::LOG2_E);
     // At 1.5 · 2²³ the sum rounds to an integer, held in its low bits.
     let magic = _mm256_set1_ps(12_582_912.0);
@@ -195,7 +195,7 @@ pub fn softplus8(v: __m256) -> __m256 {
     ] {
         p = _mm256_fmadd_ps(p, y, _mm256_set1_ps(c));
     }
-    let small = _mm256_fmadd_ps(p, y, _mm256_max_ps(v, _mm256_setzero_ps()));
+    let small = _mm256_fmadd_ps(p, y, _mm256_max_ps(_mm256_setzero_ps(), v));
     let big = _mm256_cmp_ps::<_CMP_GT_OQ>(v, _mm256_set1_ps(20.0));
     _mm256_blendv_ps(small, v, big)
 }
@@ -267,6 +267,26 @@ mod tests {
             let want = f64::from(x.max(-86.6)).exp();
             assert!((f64::from(y) / want - 1.0).abs() < 8e-5, "exp({x}) = {y}");
         }
+    }
+
+    /// Guards: recovery: the stream restarts the network on a NaN it can see.
+    #[test]
+    fn nan_stays_nan() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let nan = [f32::NAN; 8];
+        let (mut e, mut c, mut p) = (nan, nan, nan);
+        // SAFETY: the CPU has AVX2 and FMA.
+        unsafe {
+            map_lanes(&mut e, |v| exp8_nonpositive(v));
+            map_lanes(&mut c, |v| exp8_cubic(v));
+            map_lanes(&mut p, |v| softplus8(v));
+        }
+        assert!(
+            [e, c, p].iter().flatten().all(|v| v.is_nan()),
+            "{e:?} {c:?} {p:?}"
+        );
     }
 
     #[test]
