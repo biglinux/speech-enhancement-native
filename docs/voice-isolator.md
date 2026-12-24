@@ -262,7 +262,8 @@ There is no fallback to the CPU. Without such a GPU `load_vulkan` returns an
 error; if the GPU fails later, or does not answer within 2 s, the input passes
 as it is until `Stream::reset`, and `Stream::failed` tells. Where the driver lost
 the GPU it keeps passing until every stream and the model on that GPU are gone.
-`voice-isolator-enhance` stops there with status 1.
+`voice-isolator-enhance` stops there with status 1; in a pipeline, `set -o pipefail`
+keeps that status, without which the shorter file the encoder finished looks whole.
 
 `glslc` (the `shaderc` package) compiles the shaders of
 `voice-isolator/shaders` as the crate builds. `voice-isolator-enhance --vulkan`

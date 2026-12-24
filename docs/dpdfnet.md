@@ -296,8 +296,9 @@ cargo run --release -p dpdfnet-native --example benchmark -- BUNDLE [SECONDS]
 python dpdfnet/tools/check_abi.py --bundle BUNDLE
 ```
 
-The integration tests run on the shipped bundle, or on the one in
-`DPDFNET_TEST_MODEL`. The export tools have tests of their own:
+The streaming and whole-recording tests run on the bundle in `DPDFNET_TEST_MODEL`
+when it is set; the others always take the shipped one. The export tools have tests
+of their own:
 
 ```sh
 DPDFNET_TEST_MODEL=/path/to/bundle cargo test --release -p dpdfnet-native
