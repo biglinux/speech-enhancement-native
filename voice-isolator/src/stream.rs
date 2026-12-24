@@ -174,8 +174,8 @@ impl Stream {
         N_FFT - 1 + HOP * self.lookahead
     }
 
-    /// Starts a new stream at look-ahead index `lookahead`, keeping the
-    /// buffers.
+    /// Starts a new stream at look-ahead index `lookahead`, keeping the buffers and
+    /// what the voice detector last heard.
     ///
     /// # Panics
     /// If `lookahead` is not an index of [`LOOKAHEADS`].

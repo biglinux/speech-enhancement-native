@@ -17,8 +17,8 @@ BigLinux has the packages below in its repositories, one per engine:
 sudo pacman -S deepfilternet3-native
 ```
 
-`voice-isolator-native` is not there yet: [build](#build) it with
-`pkgbuild/PKGBUILD`.
+`voice-isolator-native` is only in the testing repository for now; on stable,
+[build](#build) it with `pkgbuild/PKGBUILD`.
 
 ## Packages
 
