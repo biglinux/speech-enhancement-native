@@ -69,7 +69,8 @@ fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) ->
 /// `samples` (each at least 3 s), on `threads` threads.
 ///
 /// # Errors
-/// What [`Model::embed`] and [`isolate`] refuse.
+/// If `audio` holds a sample that is not finite or beyond ±1e10, or for what
+/// [`Model::embed`] and [`isolate`] refuse.
 ///
 /// # Panics
 /// If `voices` and `samples` differ in length.
@@ -81,6 +82,7 @@ pub fn diarize(
     threads: usize,
 ) -> Result<Diarization, String> {
     assert_eq!(voices.len(), samples.len());
+    crate::check_samples("the recording", audio)?;
     let known = samples
         .iter()
         .map(|s| model.embed(s))
@@ -460,6 +462,22 @@ mod tests {
             found.tracks,
             [vec![0.0; audio.len()], vec![0.0; audio.len()]]
         );
+    }
+
+    #[test]
+    fn unusable_recordings_are_refused() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_embedder();
+        let sample = synthetic_speech(crate::VOICE_LEN);
+        let voice = model.enroll(&sample).unwrap();
+        for wrong in [f32::NAN, 1.1 * crate::MAX_SAMPLE] {
+            let mut audio = speech_between_silences(1);
+            audio[100] = wrong;
+            let found = diarize(&model, std::slice::from_ref(&voice), &[&sample], &audio, 2);
+            assert!(found.is_err(), "{wrong}");
+        }
     }
 
     // A speaker nobody enrolled keeps no name, even beside the enrolled ones.

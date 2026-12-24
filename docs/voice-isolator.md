@@ -35,7 +35,7 @@ quantized, which keeps every product: the rotation spreads a vector's peaks
 over all its values, so 8-bit activations of it lose no more than 16-bit ones
 of the plain vector. They are uint8, asymmetric per vector, which AVX-VNNI's
 `vpdpbusd` multiplies at twice the int16 rate; a CPU without AVX-VNNI takes
-int16 activations of the rotated vectors, as fast as before, and its output
+int16 activations of the rotated vectors, at half that rate, and its output
 differs slightly. The band encoders and decoders keep int16 activations: their
 inputs are no power of two wide, and they lose most to 8 bits. The time
 attention keeps each band's keys and values of the last 1200 frames as int8
@@ -117,13 +117,15 @@ mixing step to the next block's, is one phase of token ranges, one range per
 thread, whose int8 products share each weight load among the range's tokens;
 each mixing step is a phase of its own, by band for the time attention and the
 time Mamba (46 tasks), by frame and head for the attention across bands and by
-frame and direction for the Mamba across bands. Every thread is pinned to a
-physical core of its own, fastest first, the caller to the first during each
-call: unpinned, the scheduler put two threads on the hardware threads of one
-core, and four threads ran 10 ms blocks slower than two. The workers follow the
-caller's real-time priority and flush denormals as it does. No sum runs in
-another order with another split, so the output does not depend on the
-threads.
+frame and direction for the Mamba across bands. The threads are kept together
+on one hardware thread of each fast core, the caller during each call: free to
+run anywhere, two of them met on the hardware threads of one core, and four
+threads ran 10 ms blocks slower than two. More threads than fast cores take
+slower ones too. Which core each takes is the scheduler's choice, so that a
+real-time thread moves off one that another stream, or the audio server, keeps
+busy. The workers follow the caller's real-time priority and flush denormals as
+it does. No sum runs in another order with another split, so the output does
+not depend on the threads.
 
 On the i5-13400, once the 12 s window is full, CPU time per minute of audio by
 `perf stat`, with other processes on 0.6 to 3 cores:
@@ -147,7 +149,10 @@ each mixing phase reads tokens another core wrote. The scan's states and decays 
 eight channels at a time, and the step weights 32 at a time, off the 4 KiB
 strides whose loads waited on the stores before them. A stream holds about
 320 MB once 12 s have passed: the weights, 61 MB and shared by the streams of
-a model, and the attention's keys and values, 242 MB.
+a model, and the attention's keys and values with their scales and sums, 249 MB.
+
+Two streams at once need more fast cores than the six of the i5-13400: a 40 ms call
+of each takes 43 to 51 ms at the median, at ordinary priority, so neither keeps up.
 
 `voice-isolator-enhance` streams raw f32 48 kHz mono from stdin to stdout;
 `--threads` sets its threads, by default one per core of the fastest kind, at
@@ -155,13 +160,18 @@ most 8, and `--lookahead` 0, 20 or 40 ms:
 
 ```sh
 ffmpeg -i in.m4a -ar 48000 -ac 1 -f f32le - |
-    voice-isolator-enhance --model model.safetensors | ffmpeg -f f32le -ar 48000 -i - out.flac
+    voice-isolator-enhance | ffmpeg -f f32le -ar 48000 -i - out.flac
 ```
 
+It loads the model the [plugin](#plugin) does unless `--model` names the release
+checkpoint or a bundle. Both commands end with status 0 when done, 1 when the work
+failed and 2 for a usage error, the reason on stderr.
+
 `voice-isolator-bundle CHECKPOINT OUT` writes the engine's model file, 61 MB
-against the checkpoint's 233 MB: the matrices as the int8 rows the engine
-quantizes them to, the backbone's rotated (`.qr`), the rest and the metadata
-unchanged. The engine refuses a bundle of unrotated backbone rows by name.
+against the checkpoint's 233 MB, and refuses another model's checkpoint: the
+matrices as the int8 rows the engine quantizes them to, the backbone's rotated
+(`.qr`), the rest and the metadata unchanged. The engine refuses a bundle of
+unrotated backbone rows by name.
 
 ## On a GPU
 
@@ -179,10 +189,10 @@ A call is one submission of about 110 steps over 7 compute shaders, waited
 for by `poll` on the fence's descriptor: NVIDIA's `vkWaitForFences` spins. The
 weights are shared by the streams of a model.
 
-It needs Vulkan 1.3, 16-bit floats in storage and arithmetic, bytes in storage,
-full subgroups of 4 to 64 invocations with arithmetic and quad operations,
-buffer device addresses and `VK_KHR_external_fence_fd`,
-and a CPU with F16C. It prefers a discrete GPU to an integrated one. It has run
+It needs Vulkan 1.3, 64-bit integers, 16-bit floats in storage and arithmetic,
+bytes in storage, full subgroups of 4 to 64 invocations with arithmetic and quad
+operations, buffer device addresses and `VK_KHR_external_fence_fd`, and a CPU
+with F16C. It prefers a discrete GPU to an integrated one. It has run
 on a GTX 1660 Ti with NVIDIA's driver and on a Ryzen 7 5700U's Radeon with
 Mesa's. On the GTX 1660 Ti, at 30 ms a call:
 
@@ -215,7 +225,7 @@ with 7 compute units, is 65 to 70% busy. Four things decide the speed there:
   cannot keep a SIMD unit busy: 1 workgroup of multiplications takes 134 us, 36
   take 153. 4 tokens an invocation, in 64 registers, beat 8 and 12.
 - Registers. A loop unrolled until it holds all 256 of them leaves one wave a
-  SIMD unit, waiting for memory: the attention took nine times as long.
+  SIMD unit, waiting for memory: the attention took several times as long.
 - Banks of the shared memory. Invocations that read 128 bytes apart meet in one
   bank and queue: side by side, the products took a third less.
 - Addresses. Each computed 64-bit address costs as much as several
@@ -244,13 +254,16 @@ first stream's memory is therefore taken before the weights', in a buffer for ea
 attention block, 60 MB, so that a desktop that leaves room for some of them slows
 down only the rest: 7% off a call with 321 to 431 MB taken by others.
 
-NVIDIA's compiler wants the opposite of the first: `attend.comp` takes 1.3 ms a
+NVIDIA's compiler wants the opposite of the second: `attend.comp` takes 1.3 ms a
 call on the GTX 1660 Ti with its loops unrolled and 11 without. It is built both
 ways.
 
 There is no fallback to the CPU. Without such a GPU `load_vulkan` returns an
 error; if the GPU fails later, or does not answer within 2 s, the input passes
-as it is until `Stream::reset`, and `Stream::failed` tells.
+as it is until `Stream::reset`, and `Stream::failed` tells. Where the driver lost
+the GPU it keeps passing until every stream and the model on that GPU are gone.
+`voice-isolator-enhance` stops there with status 1; in a pipeline, `set -o pipefail`
+keeps that status, without which the shorter file the encoder finished looks whole.
 
 `glslc` (the `shaderc` package) compiles the shaders of
 `voice-isolator/shaders` as the crate builds. `voice-isolator-enhance --vulkan`
@@ -260,11 +273,11 @@ the GPU or says why there is none, without a model.
 ## Plugin
 
 `libvoice_isolator.so` holds the LADSPA plugin `voice_isolator_native` for 48
-kHz mono and `voice_isolator_native_deferred`, which runs it on a worker thread
-(README) at least 40 ms at a time and up to 80 ms when behind. Use the deferred
-label for live audio: a call of one frame keeps four P-cores busy for about
-7 ms of its 10, which a host's audio thread does not have. The output is silent
-for the latency, then the stream's output that late.
+kHz mono and `voice_isolator_native_deferred`, which runs it on a
+[worker thread](deferred-plugins.md) at least 40 ms at a time and up to 80 ms
+when behind. Use the deferred label for live audio: a call of one frame keeps
+four P-cores busy for about 7 ms of its 10, which a host's audio thread does not
+have. The output is silent for the latency, then the stream's output that late.
 
 `voice_isolator_native_deferred_20ms` is the same plugin at least 20 ms at a
 time, for 40 ms less delay. On the i5-13400 with four threads, 20 ms
@@ -279,7 +292,7 @@ the worker: a run sleeps until the GPU is done, which no audio thread may do.
 The worker's queue adds the host block, the least run and as long again for its
 computing: 80 ms over the host block, 40 ms under the 20 ms label. With 10 ms
 for the computing, which takes 26 ms for a 40 ms run, the voice broke up for a
-few milliseconds again and again on a worker that kept up.
+few milliseconds at a time on a worker that kept up.
 
 The first five ports are DPDFNet's, so a host drives either through the same
 ones.
@@ -289,9 +302,9 @@ ones.
 | 0 `Input`, 1 `Output` | audio | |
 | 2 `Attenuation Limit (dB)` | control in | 0 to 100: the output is the voice and what the model removes that many dB down. 100 (default) keeps the voice alone, 0 passes the input; read every run, without a ramp |
 | 3 `latency` | control out | 2047 + 480 × look-ahead frames: 3007 samples (62.6 ms) at 20 ms |
-| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate` |
+| 4 `Processing fault` | control out | 1 after a panic: the input passes through unprocessed until `cleanup`; or once the GPU failed: until `activate`, or, when the driver lost the GPU, until the process has cleaned up every instance on it |
 | 5 `Look-ahead (0 none, 1 20 ms, 2 40 ms)` | control in | 1 by default. A change starts the stream again at the new latency |
-| 6 `Pause in silence` | control in | 0 by default. On, the network [rests while nobody speaks](#pause-in-silence); read every run |
+| 6 `Pause in silence` | control in | 0 by default. On, from 0.5, the network [rests while nobody speaks](#pause-in-silence); read every run |
 
 ### Pause in silence
 

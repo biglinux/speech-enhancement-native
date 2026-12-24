@@ -99,8 +99,8 @@ pub struct Stream {
 impl Stream {
     /// A stream at look-ahead index `lookahead` of [`LOOKAHEADS`], computing up
     /// to `capacity` frames per call on `threads` threads, the caller's among
-    /// them, each on a physical core of its own, fastest first; a model on a
-    /// GPU runs there, on the caller's thread alone.
+    /// them, kept on one hardware thread of each fast core; a model on a GPU
+    /// runs there, on the caller's thread alone.
     ///
     /// # Errors
     /// If the GPU has no room for the stream.
@@ -174,8 +174,8 @@ impl Stream {
         N_FFT - 1 + HOP * self.lookahead
     }
 
-    /// Starts a new stream at look-ahead index `lookahead`, keeping the
-    /// buffers.
+    /// Starts a new stream at look-ahead index `lookahead`, keeping the buffers and
+    /// what the voice detector last heard.
     ///
     /// # Panics
     /// If `lookahead` is not an index of [`LOOKAHEADS`].
@@ -195,10 +195,19 @@ impl Stream {
     }
 
     /// Whether the GPU failed since the stream began: its frames pass dry until
-    /// [`Stream::reset`].
+    /// [`Stream::reset`], and after it too where the driver lost the GPU, until
+    /// every stream and the model on it are gone.
     #[must_use]
     pub fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// Makes the GPU's next call fail.
+    #[cfg(test)]
+    pub fn lose_gpu(&mut self) {
+        if let Engine::Gpu(gpu) = &mut self.network {
+            gpu.lost = true;
+        }
     }
 
     /// Keeps the background the network removes `db` below its level, 0 to
@@ -263,8 +272,9 @@ impl Stream {
     }
 
     /// Ends the stream: computes the frames over its last samples, zeros past
-    /// them, and appends every remaining output sample to `out`.
-    pub fn flush(mut self, model: &Model, out: &mut Vec<f32>) {
+    /// them, and appends every remaining output sample to `out`. Only
+    /// [`Stream::reset`] and [`Stream::failed`] may follow.
+    pub fn flush(&mut self, model: &Model, out: &mut Vec<f32>) {
         let total = self.audio_base + self.audio.len();
         self.advance(model, total / HOP + 1);
         let last = self.computed - 1;
@@ -303,7 +313,10 @@ impl Stream {
                 Engine::Gpu(gpu) => {
                     // SAFETY: as above.
                     if let Err(e) = unsafe { gpu.run(&model.weights, spectra, raw) } {
-                        eprintln!("voice-isolator: {e}; the input passes as it is");
+                        plugin_guard::log(
+                            c"voice-isolator",
+                            &format!("{e}; the input passes as it is"),
+                        );
                         self.failed = true;
                         raw.fill(0.0);
                     }

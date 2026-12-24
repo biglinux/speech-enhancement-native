@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 /// the top frequency, which also counts cores that firmware rates a step apart
 /// (favoured or preferred cores). Two threads on the hyperthreads of one core run
 /// the SIMD kernels at about half speed, and the scheduler, waking a thread near
-/// the thread that woke it, puts them there; so compute threads are pinned.
+/// the thread that woke it, puts them there; so compute threads are kept to these.
 pub fn by_speed() -> (Vec<usize>, usize) {
     let mut cores: BTreeMap<String, (u64, Vec<usize>)> = BTreeMap::new();
     for cpu in allowed_cpus() {
@@ -33,7 +33,7 @@ pub fn by_speed() -> (Vec<usize>, usize) {
     (order, fast)
 }
 
-/// CPUs this process may run on.
+/// CPUs the calling thread may run on.
 fn allowed_cpus() -> Vec<usize> {
     // SAFETY: cpu_set_t is a plain bit array, all zeroes is the empty set, the
     // kernel writes at most the size passed, and every index is below CPU_SETSIZE.
@@ -48,39 +48,50 @@ fn allowed_cpus() -> Vec<usize> {
     }
 }
 
-/// The calling thread kept on one CPU until this is dropped, which gives it back
-/// the CPUs it had, so that threads it spawns later do not inherit the pin.
-pub struct Pinned(Option<libc::cpu_set_t>);
+/// The calling thread kept on some CPUs until this is dropped, which gives it back
+/// the CPUs it had, so that threads it spawns later do not inherit the pin. Not
+/// `Send`: dropped on another thread, it would move that one.
+#[must_use]
+pub struct Pinned {
+    before: Option<libc::cpu_set_t>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
 
 impl Pinned {
     /// On failure the thread stays where it was.
-    pub fn new(cpu: usize) -> Self {
+    pub fn new(cpus: &[usize]) -> Self {
         // SAFETY: as in `allowed_cpus`; the kernel writes at most the size passed.
         let mut old: libc::cpu_set_t = unsafe { std::mem::zeroed() };
         // SAFETY: `old` is a valid, writable `cpu_set_t` of the size passed.
         let ok = unsafe {
             libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut old) == 0
         };
-        pin(cpu);
-        Self(ok.then_some(old))
+        pin(cpus);
+        Self {
+            before: ok.then_some(old),
+            _not_send: std::marker::PhantomData,
+        }
     }
 }
 
 impl Drop for Pinned {
     fn drop(&mut self) {
-        if let Some(old) = &self.0 {
+        if let Some(old) = &self.before {
             // SAFETY: `old` is the valid set read in `new`, for the same thread.
             unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), old) };
         }
     }
 }
 
-/// Keeps the calling thread on one CPU; on failure it stays where it was.
-pub fn pin(cpu: usize) {
-    // SAFETY: as in `allowed_cpus`; `cpu` came from the allowed set.
+/// Keeps the calling thread on `cpus`, of [`by_speed`]; on failure, as with none, it
+/// stays where it was.
+pub fn pin(cpus: &[usize]) {
+    // SAFETY: as in `allowed_cpus`; each CPU came from the allowed set.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(cpu, &mut set);
+        for &cpu in cpus {
+            libc::CPU_SET(cpu, &mut set);
+        }
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
     }
 }

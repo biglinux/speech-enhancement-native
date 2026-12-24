@@ -6,11 +6,19 @@ LADSPA and PipeWire plugins for BigLinux.
 The models come from their authors: DeepFilterNet3 (Schröter et al.), DPDFNet
 (Ceva), GTCRN-AEC (LocalVQE), Silero VAD (Silero Team), FireRedVAD
 (FireRedTeam), VoxLock (Arbaz Siddiqui), pyannote's segmentation (CNRS) and the
-Voice Isolator (Inworld AI). This repository reimplements their inference path without ONNX Runtime, OpenVINO or PyTorch.
-Recurrent weights are int8 with int16 activations (W8A16), and the kernels are
-chosen at runtime for the CPU: scalar, SSE4.1, AVX or AVX2+FMA. The int8 matrix
-products accumulate exactly in integers, so their result does not depend on the
-tier.
+Voice Isolator (Inworld AI). This repository reimplements their inference path
+without ONNX Runtime, OpenVINO or PyTorch.
+
+## Install
+
+BigLinux has the packages below in its repositories, one per engine:
+
+```sh
+sudo pacman -S deepfilternet3-native
+```
+
+`voice-isolator-native` is only in the testing repository for now; on stable,
+[build](#build) it with `pkgbuild/PKGBUILD`.
 
 ## Packages
 
@@ -27,38 +35,32 @@ tier.
 | `voice-isolator-native` | Inworld Voice Isolator v1 realtime voice isolation ([which label](docs/voice-isolator.md#plugin)) | `/usr/lib/ladspa/libvoice_isolator.so` | `voice_isolator_native`, `voice_isolator_vulkan_deferred` |
 | | The same model over whole recordings | `/usr/bin/voice-isolator-enhance` | |
 
-All plugins take mono at 48 kHz (the limiter at any rate) and accept any host
-block size. They run on any x86-64 CPU, except VoxLock and the Voice Isolator,
-which need AVX2 and FMA. The DeepFilterNet3
-and DPDFNet plugins include a voice gate that mutes the output while nobody
-speaks, with Silero or, by choice, FireRedVAD as its detector, at one of five
-sensitivity levels. It raises the latency of every engine to 66 ms, from 40 ms
-for DeepFilterNet3 and 60 ms for DPDFNet
-([details](docs/deepfilternet3.md#voice-gate)). It is on by default in the
-DeepFilterNet3 plugin and off in DPDFNet, where it costs nothing until a host
-turns it on ([controls](docs/dpdfnet.md#voice-gate)).
-Each LADSPA plugin reports its delay, in samples, on an output control port
-named `latency`, which PipeWire's filter-chain adds to the node latency; a
-deferred plugin below reports the delay it starts with.
-
-DPDFNet, DeepFilterNet3, VoxLock's capture plugins and the Voice Isolator also
-come as `<label>_deferred` for live hosts such as PipeWire's filter-chain: the model
-runs on a worker thread of its own
-([plugin-deferred](plugin-deferred/src/lib.rs)) and the host's audio thread
-only copies samples, so a model late under load delays the voice instead of
-making the audio server's cycle late. The delay starts the largest host block
-and 20 ms over the model's own (50 ms for VoxLock and 80 ms for the Voice
-Isolator, which run on 40 ms at a time), grows while the worker is behind, and
-returns in quiet stretches once the worker has kept up through 5 s of sound; `latency` adds that starting
-delay. A VoxLock worker behind runs every 10 ms block waiting, up to 80 ms, at
-once, which costs it less per second, and past 60 ms behind VoxLock rests its
-separator until it catches up. One more audio output per audio input,
-`Input (delayed)`, carries that input as late as the output, for a plugin
-after it that compares the two (VoxLock's `Raw`). The worker takes real-time
-priority 1, by itself or through RTKit. Hosts that run a plugin faster than
-real time, ffmpeg and mpv, keep the plain labels.
+- **Input.** Every plugin takes mono at 48 kHz (the limiter 8 to 384 kHz) in host
+  blocks of any size.
+- **CPU.** They run on any x86-64 CPU, except VoxLock and the Voice Isolator, which
+  need AVX2 and FMA.
+- **Limiter.** It holds peaks under `Ceiling (dB)` (-20 to 0, default -5), looks
+  ahead 3 ms and lets the gain recover over `Release (s)` (0.01 to 2, default 1.5).
+- **Voice gate.** DeepFilterNet3, DPDFNet and `voxlock_native_raw` can attenuate the
+  output while nobody speaks, with Silero or FireRedVAD as the detector
+  ([details](docs/deepfilternet3.md#voice-gate)). It is on by default in
+  DeepFilterNet3 only, and raises the latency of both denoisers to 66 ms.
+- **Latency.** Each LADSPA plugin reports its delay, in samples, on an output control
+  port named `latency`, which PipeWire's filter-chain adds to the node latency; for
+  a `_deferred` label it does so
+  [only once the stream starts again](docs/deferred-plugins.md).
+- **Live hosts.** DeepFilterNet3, DPDFNet, VoxLock's two capture plugins and the Voice
+  Isolator also come as `<label>_deferred`, which runs the model on a worker thread,
+  so a slow model never makes the audio server late
+  ([how](docs/deferred-plugins.md)).
 
 ## CPU cost
+
+Kernels are chosen for the CPU at runtime: scalar, SSE4.1, AVX, AVX2 with FMA, and
+AVX-VNNI for 8-bit activations. DeepFilterNet3 and DPDFNet use int8 weights with
+int16 activations, GTCRN-AEC runs in f32, and VoxLock and the Voice Isolator also use
+8-bit activations, coarser or replaced by int16 without AVX-VNNI, so the output of
+those two differs slightly between CPUs.
 
 CPU seconds per minute of audio, one core, measured with `perf stat`
 ([method](docs/performance.md)):
@@ -70,7 +72,7 @@ CPU seconds per minute of audio, one core, measured with `perf stat`
 | GTCRN-AEC (16 kHz core) | 1.2 | 7.2 |
 | Voice gate with Silero, added to any engine | 0.33 | not measured |
 | Voice gate with FireRedVAD, added to any engine | 0.55 | not measured |
-| VoxLock ([by block size](docs/voxlock.md#engine)) | 23 | does not run (no AVX2) |
+| VoxLock ([by block size](docs/voxlock.md#engine)) | 19 | does not run (no AVX2) |
 | Voice Isolator, 80 ms a call ([on several threads](docs/voice-isolator.md#engine)) | 113 | does not run (no AVX2) |
 
 ## Build
@@ -102,11 +104,13 @@ models are in the repository.
 ```text
 ops/              int8/SIMD kernels and layers, the safetensors reader and
                   resampler shared by all engines
-plugin-guard/     what every plugin does at its C entry points: catch a panic,
-                  pass the input through, clean the host's samples
+plugin-guard/     the plugins' C entry points: the LADSPA interface, the panic that
+                  turns an instance into a pass-through, the policy for samples
+plugin-deferred/  a LADSPA plugin run on a worker thread, and the threads one
+                  model call shares
 deepfilternet3/   DeepFilterNet3 engine, its LADSPA plugin crate, CLI and
                   benchmark, weight quantizer
-silero-vad/       Silero VAD and the voice gate of the denoiser plugins
+silero-vad/       Silero VAD and the voice gate of the plugins
 firered-vad/      FireRedVAD: the AED behind dpdfnet-enhance --speech-only and the
                   streaming model the voice gate can use instead of Silero
 limiter-ladspa/   peak limiter
@@ -133,6 +137,7 @@ docs/             design notes per engine and performance method
 - [VoxLock](docs/voxlock.md)
 - [pyannote segmentation](docs/pyannote-segmentation.md)
 - [Voice Isolator](docs/voice-isolator.md)
+- [Plugins on a worker thread](docs/deferred-plugins.md)
 - [Performance and numerical rules](docs/performance.md)
 
 ## License

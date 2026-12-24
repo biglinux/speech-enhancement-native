@@ -22,7 +22,7 @@ mod vulkan;
 mod weights;
 
 use ops::safetensors::Tensors;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use stream::{MAX_FRAMES, Stream};
@@ -151,8 +151,8 @@ impl Model {
     /// [`Model::load`] onto a GPU, where its streams run.
     ///
     /// # Errors
-    /// As [`Model::load`], and if there is no GPU with what the network needs,
-    /// Vulkan 1.3 and 16-bit floats among it, or its memory is short.
+    /// As [`Model::load`], and if the CPU lacks F16C, there is no GPU with what the
+    /// network needs, Vulkan 1.3 and 16-bit floats among it, or its memory is short.
     pub fn load_vulkan(path: &Path) -> Result<Self, String> {
         Self::on_gpu(&open(path)?)
     }
@@ -173,6 +173,16 @@ impl Model {
 pub fn vulkan_device() -> Result<String, String> {
     check_cpu()?;
     vulkan::device_name()
+}
+
+/// The model file the plugin runs, and the commands unless told another:
+/// `$VOICE_ISOLATOR_NATIVE_MODEL`, else the installed one.
+#[must_use]
+pub fn default_model() -> PathBuf {
+    std::env::var_os("VOICE_ISOLATOR_NATIVE_MODEL").map_or_else(
+        || "/usr/share/voice-isolator-native/model.safetensors".into(),
+        PathBuf::from,
+    )
 }
 
 fn check_cpu() -> Result<(), String> {
@@ -196,8 +206,13 @@ fn open(path: &Path) -> Result<Tensors, String> {
 /// file gives the same output, and the rest as it is.
 ///
 /// # Errors
-/// If the checkpoint cannot be read or writing `out` fails.
+/// If the checkpoint cannot be read or is not one the engine loads, or writing
+/// `out` fails.
 pub fn write_bundle(checkpoint: &Path, out: &Path) -> Result<(), String> {
+    let t = Tensors::read(checkpoint)?;
+    check_config(&t)
+        .and_then(|()| weights::Weights::load(&t, true))
+        .map_err(|e| format!("{}: {e}", checkpoint.display()))?;
     ops::safetensors::write_bundle(checkpoint, out, weights::stored)
 }
 
@@ -348,6 +363,15 @@ mod tests {
         }
     }
 
+    #[test]
+    #[should_panic(expected = "(1..=MAX_FRAMES).contains(&capacity)")]
+    fn too_many_frames_refused() {
+        if skipped() {
+            panic!("(1..=MAX_FRAMES).contains(&capacity)");
+        }
+        let _ = Stream::new(&synthetic_model(), 1, MAX_FRAMES + 1, 1);
+    }
+
     // A reset stream gives what a new one does.
     #[test]
     fn reset_starts_over() {
@@ -435,5 +459,119 @@ mod tests {
         assert!(!s.failed());
         s.flush(&model, &mut again);
         assert_eq!(again, stream(&model, input, input.len(), 4, 1));
+    }
+
+    // One failed call is enough: the GPU is not asked again, and the frames of the
+    // failed call and all later ones pass as they came, until a reset.
+    #[test]
+    fn lost_gpu_passes_the_input_until_reset() {
+        let Some(model) = synthetic_gpu_model() else {
+            return;
+        };
+        let input = &noisy_speech()[..48_000];
+        let mut s = Stream::new(&model, 1, 4, 1).unwrap();
+        let mut out = Vec::new();
+        s.push(&model, &input[..24_000], &mut out);
+        s.lose_gpu();
+        // Four frames a call: one alone would hardly reach past the last good ones.
+        for piece in input[24_000..].chunks(4 * HOP) {
+            s.push(&model, piece, &mut out);
+        }
+        assert!(s.failed());
+        // No frame computed before the loss reaches this far.
+        for k in 24_000..out.len() {
+            assert!((out[k] - input[k]).abs() < 1e-5, "sample {k}");
+        }
+        s.reset(1);
+        assert!(!s.failed());
+        let mut again = Vec::new();
+        s.push(&model, input, &mut again);
+        s.flush(&model, &mut again);
+        assert_eq!(again, stream(&model, input, input.len(), 4, 1));
+    }
+
+    /// A safetensors file of f32 tensors in a new private directory.
+    fn checkpoint(name: &str, config: &str, tensors: &[(&str, &[usize], &[f32])]) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut header = serde_json::json!({"__metadata__": {"config": config}});
+        let mut data = Vec::new();
+        for (tensor, shape, values) in tensors {
+            let start = data.len();
+            data.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+            header[tensor] = serde_json::json!({
+                "dtype": "F32", "shape": shape, "data_offsets": [start, data.len()],
+            });
+        }
+        let header = header.to_string();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&data);
+        let dir = std::env::temp_dir().join(format!("isolator-{name}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        std::fs::write(&path, file).unwrap();
+        path
+    }
+
+    #[test]
+    fn other_architecture_refused() {
+        let config = |changed: &str| {
+            let keys = CONFIG.iter().map(|&(key, want)| {
+                let value = if key == changed { "\"other\"" } else { want };
+                format!("\"{key}\":{value}")
+            });
+            format!("{{{}}}", keys.collect::<Vec<_>>().join(","))
+        };
+        let check = |changed: &str| {
+            let path = checkpoint("config", &config(changed), &[]);
+            let checked = check_config(&Tensors::read(&path).unwrap());
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            checked
+        };
+        assert_eq!(check(""), Ok(()));
+        for (key, _) in CONFIG {
+            assert!(check(key).is_err_and(|e| e.contains(key)), "{key}");
+        }
+    }
+
+    // Each matrix is stored as its layer reads it: the backbone's rotated, the band
+    // layers' not, and what no product reads in f32.
+    #[test]
+    fn bundle_stores_the_engines_rows() {
+        let row = [0.5f32, -1.0, 0.25, 2.0, 0.0, -0.75, 1.5, 3.0];
+        let shape: &[usize] = &[1, 8];
+        let kept = [
+            "blocks.1.time_mamba.forward_blocks.dt_proj.weight",
+            "denoise_decoder.condition.weight",
+            "lookahead_embedding.weight",
+        ];
+        let rotated = [
+            "blocks.0.band_transformer.self_attn.in_proj_weight",
+            "blocks.0.time_transformer.attn.qkv.weight",
+            "blocks.1.freq_mamba.output_proj.weight",
+        ];
+        let plain = ["denoise_decoder.heads.0.1.weight", "encoders.0.1.weight"];
+        let all = kept.iter().chain(&rotated).chain(&plain);
+        let tensors: Vec<_> = all.map(|&name| (name, shape, &row[..])).collect();
+        let path = checkpoint("bundle", "{}", &tensors);
+        let out = path.with_file_name("bundle.safetensors");
+        let refused = write_bundle(&path, &out).is_err() && !out.exists();
+        let written = ops::safetensors::write_bundle(&path, &out, weights::stored);
+        let t = Tensors::read(&out);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(refused, "not a checkpoint of the engine's");
+        written.unwrap();
+        let t = t.unwrap();
+        for name in kept {
+            assert_eq!(t.get(name, shape).as_deref(), Ok(&row[..]), "{name}");
+        }
+        for name in rotated {
+            assert!(t.int8_rotated(name, shape).is_ok(), "{name}");
+            assert!(t.get(name, shape).is_err(), "{name} in f32");
+        }
+        for name in plain {
+            assert!(t.int8(name, shape).is_ok(), "{name}");
+            assert!(t.get(name, shape).is_err(), "{name} in f32");
+        }
     }
 }

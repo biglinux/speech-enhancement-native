@@ -118,6 +118,8 @@ struct Call<'a> {
     frames: usize,
     position: u64,
     lookahead: usize,
+    /// Each frame's.
+    rotations: &'a [Rotation],
     x: Shared,
     normed: Shared,
     /// `[token][WIDE]`.
@@ -137,6 +139,7 @@ pub struct Network {
     position: u64,
     capacity: usize,
     lookahead: usize,
+    rotations: Vec<Rotation>,
     x: Vec<f32>,
     normed: Vec<f32>,
     wide: Vec<f32>,
@@ -148,18 +151,21 @@ pub struct Network {
     /// Whether the team may ask RTKit for the caller's priority: on no host's
     /// audio thread.
     may_block: bool,
-    /// The CPU the caller takes during each call, beside the pinned workers.
-    caller_cpu: Option<usize>,
+    /// The CPUs the threads run on, the caller during each call.
+    cores: Vec<usize>,
 }
 
 impl Network {
     /// A stream from its first frame, computing up to `capacity` frames per call
     /// at look-ahead index `lookahead` of [`crate::LOOKAHEADS`], on `threads`
-    /// threads: the caller and `threads - 1` workers, each kept on a physical
-    /// core of its own, fastest first, the caller on the first during each
-    /// call. The scheduler, waking a thread near the one that woke it, would put
-    /// two on the hardware threads of one core, where each runs the products at
-    /// about half speed, and a token range on a slower core holds up its phase.
+    /// threads: the caller and `threads - 1` workers, kept together on one
+    /// hardware thread of each fast core, the caller during each call. The
+    /// scheduler, waking a thread near the one that woke it, would put two on the
+    /// hardware threads of one core, where each runs the products at about half
+    /// speed, and a token range on a slower core holds up its phase. Which core
+    /// each takes is the scheduler's choice, so that a stream leaves the cores that
+    /// another keeps busy. More threads than fast cores take the next CPUs of
+    /// [`ops::cpus::by_speed`] too, and one alone runs anywhere.
     pub fn new(weights: &Weights, capacity: usize, lookahead: usize, threads: usize) -> Self {
         let tokens = capacity * BANDS;
         let carried = weights
@@ -185,18 +191,19 @@ impl Network {
             .collect();
         let vectors = tokens.max(BANDS);
         let threads = threads.max(1);
-        let cpus = ops::cpus::by_speed().0;
-        let team = match cpus.split_first() {
-            Some((_, workers)) if !workers.is_empty() => {
-                Team::pinned(threads - 1, "voice-isolator", workers)
-            }
-            _ => Team::new(threads - 1, "voice-isolator"),
+        let (mut cores, fast) = ops::cpus::by_speed();
+        cores.truncate(threads.max(fast));
+        let team = {
+            // Started under it, the workers inherit it.
+            let _kept = ops::cpus::Pinned::new(&cores);
+            Team::new(threads - 1, "voice-isolator")
         };
         Self {
             carried,
             position: 0,
             capacity,
             lookahead,
+            rotations: Vec::with_capacity(capacity),
             x: vec![0.0; tokens * WIDTH],
             normed: vec![0.0; tokens * WIDTH],
             wide: vec![0.0; tokens * WIDE],
@@ -225,7 +232,7 @@ impl Network {
                 .collect(),
             team,
             may_block: false,
-            caller_cpu: cpus.first().copied(),
+            cores,
         }
     }
 
@@ -287,15 +294,19 @@ impl Network {
         assert!((1..=self.capacity).contains(&frames) && raw.len() >= frames * BINS * 4);
         self.team.follow_caller(self.may_block);
         // Kept for the call only, so threads the caller starts later are not
-        // pinned there.
-        let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
+        // kept there. One alone goes where the scheduler puts it.
+        let _kept = (self.threads.len() > 1).then(|| ops::cpus::Pinned::new(&self.cores));
         let tokens = frames * BANDS;
+        self.rotations.clear();
+        self.rotations
+            .extend((self.position..).take(frames).map(Rotation::at));
         let call = Call {
             weights,
             spectra,
             frames,
             position: self.position,
             lookahead: self.lookahead,
+            rotations: &self.rotations,
             x: Shared::new(&mut self.x),
             normed: Shared::new(&mut self.normed),
             wide: Shared::new(&mut self.wide),
@@ -305,7 +316,7 @@ impl Network {
             raw: Shared::new(raw),
         };
         let threads = &self.threads;
-        let team = &self.team;
+        let team = &mut self.team;
         // One range per thread: each streams the weights of every product, so
         // more ranges would only read them more often.
         let per_task = tokens
@@ -550,7 +561,7 @@ unsafe fn time_attention(c: &Call, b: usize, past: &mut AttentionPast, s: &mut T
         let qkv = unsafe { c.wide.part(t * WIDE..t * WIDE + 3 * WIDTH) };
         let (query, rest) = qkv.split_at_mut(WIDTH);
         let (key, value) = rest.split_at_mut(WIDTH);
-        let rotation = Rotation::at(p);
+        let rotation = &c.rotations[f];
         rotation.apply(query);
         rotation.apply(key);
         past.write(p, key, value);
@@ -568,8 +579,8 @@ unsafe fn time_attention(c: &Call, b: usize, past: &mut AttentionPast, s: &mut T
     for f in 0..c.frames {
         let t = f * BANDS + b;
         let out = &mut s.attended[f * WIDTH..(f + 1) * WIDTH];
-        // SAFETY: token `t` is band `b`'s; no task writes the values now.
-        let value = unsafe { &c.wide.all()[t * WIDE + 2 * WIDTH..t * WIDE + 3 * WIDTH] };
+        // SAFETY: token `t` is band `b`'s.
+        let value = unsafe { c.wide.part(t * WIDE + 2 * WIDTH..t * WIDE + 3 * WIDTH) };
         exclusive(out, value);
         // SAFETY: token `t` is band `b`'s.
         unsafe { c.attended.part(t * WIDTH..(t + 1) * WIDTH) }.copy_from_slice(out);
@@ -878,11 +889,11 @@ unsafe fn decode(c: &Call, r: Range<usize>, s: &mut ThreadScratch) {
         }
         let normed = &mut s.normed[..WIDTH];
         layer_norm(x, &band.head_norm.weight, &band.head_norm.bias, normed);
-        band.head1
-            .apply(normed, WIDTH, &mut s.hidden, WIDTH, 1, &mut s.work);
+        let [hidden, outputs] = &w.heads[b];
+        hidden.apply(normed, WIDTH, &mut s.hidden, WIDTH, 1, &mut s.work);
         gelu(&mut s.hidden);
         let rows_p = (4 * bins).next_multiple_of(8);
-        band.head2.apply(
+        outputs.apply(
             &s.hidden,
             WIDTH,
             &mut s.head[..rows_p],

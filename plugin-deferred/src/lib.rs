@@ -40,20 +40,17 @@
 //! [`team`] spreads one model call over threads that follow the caller's
 //! real-time priority.
 
+use plugin_guard::ladspa::{Descriptor, Hint, PORT_AUDIO, PORT_INPUT, PORT_OUTPUT};
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::thread::{JoinHandle, Thread};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod realtime;
 pub mod team;
 pub use realtime::Realtime;
-
-const PORT_INPUT: c_int = 0x1;
-const PORT_OUTPUT: c_int = 0x2;
-const PORT_AUDIO: c_int = 0x8;
 
 /// Frames the worker hands the inner plugin at once: 10 ms.
 pub const WORK_BLOCK: usize = 480;
@@ -75,44 +72,12 @@ const MAX_BLOCK: usize = 8192;
 /// The longest a worker that is behind computes without sleeping.
 pub const BLOCK_AT_LEAST: Duration = Duration::from_millis(50);
 
-/// LADSPA 1.1's port range hint.
-#[repr(C)]
-pub struct Hint {
-    descriptor: c_int,
-    lower: f32,
-    upper: f32,
-}
-
-/// LADSPA 1.1's descriptor, which every plugin of this repository declares
-/// with this layout.
-#[repr(C)]
-pub struct Descriptor {
-    pub unique_id: c_ulong,
-    pub label: *const c_char,
-    pub properties: c_int,
-    pub name: *const c_char,
-    pub maker: *const c_char,
-    pub copyright: *const c_char,
-    pub port_count: c_ulong,
-    pub port_descriptors: *const c_int,
-    pub port_names: *const *const c_char,
-    pub port_range_hints: *const Hint,
-    pub implementation_data: *mut c_void,
-    pub instantiate: Option<unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void>,
-    pub connect_port: Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut f32)>,
-    pub activate: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub run: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    pub run_adding: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    pub set_run_adding_gain: Option<unsafe extern "C" fn(*mut c_void, f32)>,
-    pub deactivate: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub cleanup: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
 /// An inner plugin and the descriptor that publishes it deferred. The
 /// descriptor comes first, so the host's pointer to it is one to this.
 #[repr(C)]
 pub struct Deferred {
     desc: Descriptor,
+    label: &'static CStr,
     inner: &'static Descriptor,
     audio_in: Vec<usize>,
     audio_out: Vec<usize>,
@@ -162,8 +127,8 @@ pub struct Pacing {
     /// 200 ms, as nothing makes a run block.
     pub most_blocks: usize,
     /// Called on the worker before each inner run with the inner instance and
-    /// the frames of input overdue: waiting past the least run and the current
-    /// host block.
+    /// the frames of input overdue: waiting past the least run and the largest
+    /// host block yet, which the delay covers.
     pub before_run: Option<unsafe fn(*mut c_void, usize)>,
 }
 
@@ -208,7 +173,7 @@ pub unsafe fn wrap(
             (
                 *inner.port_descriptors.add(port),
                 CStr::from_ptr(*inner.port_names.add(port)),
-                &*inner.port_range_hints.add(port),
+                *inner.port_range_hints.add(port),
             )
         };
         match (kind & PORT_AUDIO != 0, kind & PORT_INPUT != 0) {
@@ -224,22 +189,14 @@ pub unsafe fn wrap(
         }
         kinds.push(kind);
         strings.push(name.to_owned());
-        hints.push(Hint {
-            descriptor: hint.descriptor,
-            lower: hint.lower,
-            upper: hint.upper,
-        });
+        hints.push(hint);
     }
     for &port in &audio_in {
         let mut delayed = strings[port].as_bytes().to_vec();
         delayed.extend_from_slice(b" (delayed)");
         strings.push(CString::new(delayed).expect("port names hold no NUL"));
         kinds.push(PORT_OUTPUT | PORT_AUDIO);
-        hints.push(Hint {
-            descriptor: 0,
-            lower: 0.0,
-            upper: 0.0,
-        });
+        hints.push(Hint::NONE);
     }
     let names: Vec<*const c_char> = strings.iter().map(|name| name.as_ptr()).collect();
     let least_blocks = pacing.least_blocks.clamp(1, BATCH_BLOCKS);
@@ -270,6 +227,7 @@ pub unsafe fn wrap(
     };
     Deferred {
         desc,
+        label,
         inner,
         audio_in,
         audio_out,
@@ -368,18 +326,9 @@ struct Shared {
     /// The host's input controls, NaN while unconnected.
     control_in: Vec<AtomicU32>,
     control_out: Vec<AtomicU32>,
-    /// The current host block.
-    host_block: AtomicUsize,
-    /// The worker, to wake, once it runs.
-    thread: OnceLock<Thread>,
-}
-
-impl Shared {
-    fn wake(&self) {
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
-        }
-    }
+    /// Frames of delay the host's side starts with and keeps, stored before the
+    /// frames of the block that widened it.
+    slack: AtomicUsize,
 }
 
 struct Instance {
@@ -392,7 +341,6 @@ struct Instance {
     generation: u32,
     /// Whether the outbox was cut to `generation`'s first sample.
     synced: bool,
-    slack: usize,
     lead_in: usize,
     /// Frames of sound played since the worker was last late.
     steady: usize,
@@ -437,9 +385,11 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
     let (Some(inner_instantiate), Some(_), Some(_)) =
         (w.inner.instantiate, w.inner.connect_port, w.inner.run)
     else {
+        plugin_guard::log(w.label, "the plugin lacks an entry point");
         return std::ptr::null_mut();
     };
     if w.audio_in.is_empty() {
+        plugin_guard::log(w.label, "the plugin has no audio input");
         return std::ptr::null_mut();
     }
     // SAFETY: the inner descriptor's own entry point, with its descriptor.
@@ -471,7 +421,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         reset_at: AtomicUsize::new(0),
         out_generation: AtomicU32::new(u32::MAX),
         out_reset_at: AtomicUsize::new(0),
-        host_block: AtomicUsize::new(0),
+        slack: AtomicUsize::new(0),
         audio_in_connected: w.audio_in.iter().map(|_| AtomicBool::new(true)).collect(),
         control_in: w
             .control_in
@@ -479,23 +429,23 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
             .map(|_| AtomicU32::new(f32::NAN.to_bits()))
             .collect(),
         control_out: w.control_out.iter().map(|_| AtomicU32::new(0)).collect(),
-        thread: OnceLock::new(),
     });
     let thread = {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("deferred".into())
-            .spawn(move || {
-                let _ = shared.thread.set(std::thread::current());
-                work(&shared, worker);
-            })
+            .spawn(move || work(&shared, worker))
     };
-    let Ok(thread) = thread else {
-        if let Some(inner_cleanup) = w.inner.cleanup {
-            // SAFETY: the worker never started, so the instance is unused.
-            unsafe { inner_cleanup(handle) };
+    let thread = match thread {
+        Ok(thread) => thread,
+        Err(error) => {
+            plugin_guard::log(w.label, &format!("cannot start its worker: {error}"));
+            if let Some(inner_cleanup) = w.inner.cleanup {
+                // SAFETY: the worker never started, so the instance is unused.
+                unsafe { inner_cleanup(handle) };
+            }
+            return std::ptr::null_mut();
         }
-        return std::ptr::null_mut();
     };
     let channels_out = w.audio_out.len() + w.audio_in.len();
     let instance = Box::new(Instance {
@@ -506,7 +456,6 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, rate: c_ulong) -> *mut
         inner_handle: handle,
         generation: 0,
         synced: false,
-        slack: 0,
         lead_in: 0,
         steady: 0,
         started: false,
@@ -537,7 +486,7 @@ unsafe extern "C" fn activate(h: *mut c_void) {
     instance.generation = s.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     instance.synced = false;
     instance.started = false;
-    instance.shared.wake();
+    instance.wake();
 }
 
 unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
@@ -546,44 +495,50 @@ unsafe extern "C" fn run(h: *mut c_void, n: c_ulong) {
         return;
     };
     let n = n as usize;
+    if n > 0 {
+        instance.widen(n);
+    }
     let mut start = 0;
-    // A run of no frames says nothing of the host's block size.
-    let mut queued = n > 0;
     while start < n {
         let len = MAX_BLOCK.min(n - start);
         // SAFETY: the host connects audio buffers of at least `n` samples.
-        queued &= unsafe { instance.block(start, len) };
+        unsafe { instance.block(start, len) };
         start += len;
-    }
-    // The whole run's size, once all of it is queued, so a worker that sees
-    // a new size sees its frames too.
-    let s = &*instance.shared;
-    if queued && n != s.host_block.load(Ordering::Relaxed) {
-        s.host_block.store(n, Ordering::Release);
     }
 }
 
 impl Instance {
-    /// Frames `start..start + n` of the host's buffers; whether the inbox
-    /// took them.
+    fn wake(&self) {
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
+    /// The slack for a run of `n` frames. The outbox must hold a whole host block
+    /// of output before the worker can have seen its input, so a larger block
+    /// widens the slack at once.
+    fn widen(&mut self, n: usize) {
+        let slack = n + self.w.least + self.w.compute;
+        let before = self.shared.slack.load(Ordering::Relaxed);
+        if !self.started {
+            self.lead_in = slack;
+            self.started = true;
+        } else if slack > before {
+            self.lead_in += slack - before;
+        } else {
+            return;
+        }
+        self.shared.slack.store(slack, Ordering::Relaxed);
+    }
+
+    /// Frames `start..start + n` of the host's buffers.
     ///
     /// # Safety
     /// The host's connected audio buffers hold `start + n` samples, its
     /// control ports one each.
-    unsafe fn block(&mut self, start: usize, n: usize) -> bool {
+    unsafe fn block(&mut self, start: usize, n: usize) {
         let w = self.w;
         let s = &*self.shared;
-        // The outbox must hold a whole host block of output before the worker
-        // can have seen its input, so a larger block widens the slack at once.
-        let slack = n + w.least + w.compute;
-        if !self.started {
-            self.slack = slack;
-            self.lead_in = slack;
-            self.started = true;
-        } else if slack > self.slack {
-            self.lead_in += slack - self.slack;
-            self.slack = slack;
-        }
         for (slot, &port) in s.control_in.iter().zip(&w.control_in) {
             let p = self.host[port];
             let value = if p.is_null() {
@@ -610,9 +565,9 @@ impl Instance {
             }
         }
         // A full inbox means a worker seconds behind: what does not fit is lost.
-        let queued = s.inbox.push(&self.frames_in[..n * channels_in]);
+        s.inbox.push(&self.frames_in[..n * channels_in]);
         if s.inbox.len() >= w.least * channels_in {
-            s.wake();
+            self.wake();
         }
 
         let processed = w.audio_out.len();
@@ -667,18 +622,18 @@ impl Instance {
             }
             let mut value = f32::from_bits(slot.load(Ordering::Relaxed));
             if Some(k) == w.latency {
-                value += self.slack as f32;
+                value += s.slack.load(Ordering::Relaxed) as f32;
             }
             // SAFETY: a connected control port points to one float.
             unsafe { *p = value };
         }
 
         if !self.synced {
-            return queued;
+            return;
         }
         let behind = s.inbox.len() / channels_in + s.outbox.len() / channels_out + self.lead_in;
         // Behind by more than the slack and the hop in the worker's hands.
-        let over = behind.saturating_sub(self.slack + WORK_BLOCK);
+        let over = behind.saturating_sub(s.slack.load(Ordering::Relaxed) + WORK_BLOCK);
         if over > MAX_DELAY {
             s.outbox.skip((over - MAX_DELAY / 2) * channels_out);
         } else if over > 0 && quiet && self.steady > SETTLE {
@@ -688,7 +643,6 @@ impl Instance {
                 s.outbox.skip(k * channels_out);
             }
         }
-        queued
     }
 }
 
@@ -767,17 +721,20 @@ fn work(s: &Shared, mut worker: Worker) {
             }
             active = true;
         }
-        // Hopelessly behind: the oldest goes unprocessed, so the delay
-        // stays bounded.
+        // Hopelessly behind: the oldest goes unprocessed, so the delay stays
+        // bounded. A worker that keeps up may have the whole slack waiting.
         let mut waiting = s.inbox.len() / channels_in;
-        if waiting > MAX_DELAY {
+        // Read after the frames, which the queue publishes with it.
+        let slack = s.slack.load(Ordering::Relaxed);
+        if waiting > MAX_DELAY.max(slack + MAX_DELAY / 2) {
             // An `activate` since the loop's top: the new stream's frames may
             // be among the oldest here, and its reset decides what goes.
             if s.generation.load(Ordering::Acquire) != generation {
                 continue;
             }
-            s.inbox.skip((waiting - MAX_DELAY / 2) * channels_in);
-            waiting = MAX_DELAY / 2;
+            let kept = slack.max(MAX_DELAY / 2);
+            s.inbox.skip((waiting - kept) * channels_in);
+            waiting = kept;
         }
         if waiting < w.least {
             // A wake-up token left by an earlier `unpark` returns at once
@@ -808,12 +765,10 @@ fn work(s: &Shared, mut worker: Worker) {
             busy_since = Instant::now();
         }
         rested = false;
-        // Read after the rest, which a host block may have arrived in. The
-        // block size first: a new one never comes without its frames, and an
-        // old one is off by the change in size, for this run alone.
-        let host_block = s.host_block.load(Ordering::Acquire);
+        // Counted after the rest, which a host block may have arrived in, and
+        // before the slack, as above.
         let queued = s.inbox.len() / channels_in;
-        let overdue = queued.saturating_sub(w.least + host_block);
+        let overdue = (queued + w.compute).saturating_sub(s.slack.load(Ordering::Relaxed));
         let frames_in = &mut frames_in[..n * channels_in];
         let frames_out = &mut frames_out[..n * channels_out];
         s.inbox.peek(frames_in);
@@ -896,7 +851,7 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
     // SAFETY: the host calls cleanup once with a handle from `instantiate`.
     let mut instance = unsafe { Box::from_raw(h.cast::<Instance>()) };
     instance.shared.stop.store(true, Ordering::Release);
-    instance.shared.wake();
+    instance.wake();
     if let Some(worker) = instance.worker.take() {
         let _ = worker.join();
     }
@@ -911,7 +866,7 @@ unsafe extern "C" fn cleanup(h: *mut c_void) {
 /// Returns the heap freed so far to the system. glibc raises its mmap
 /// threshold after a large free, so a model's weights and buffers freed by
 /// a plugin would otherwise stay in its host for good. It walks the whole
-/// heap: call it on the host's main thread, after a model goes.
+/// heap: call it off the audio thread, after a model or its weights go.
 pub fn release_freed() {
     // SAFETY: malloc_trim only releases free memory and is thread-safe.
     #[expect(clippy::disallowed_methods, reason = "the owner of the call")]

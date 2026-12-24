@@ -63,6 +63,7 @@ dependencies = [
  "dfn3-plugin",
  "ops",
  "plugin-deferred",
+ "plugin-guard",
  "silero-vad",
 ]
 

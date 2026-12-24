@@ -3,14 +3,18 @@
 //! The scale is `max|x| / 16383`: 14-bit activations keep the int32 sum of up to
 //! 1024 int8 × int16 products exact (127·16383·1024 < 2^31). The SIMD paths round
 //! half away from zero by truncating and comparing the fraction, which reproduces
-//! `f32::round`, so every tier emits the reference's bits. Input that is not
-//! finite, or whose scale has no finite reciprocal, takes the reference.
+//! `f32::round`, so every tier emits the reference's bits. Input whose scale has no
+//! finite reciprocal takes the reference.
 
 use crate::simd_tier;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-/// Quantizes `x` into `out[..x.len()]` and returns the scale.
+/// Quantizes `x` into `out[..x.len()]` and returns the scale: NaN where a value is not
+/// finite, so the product it scales is NaN too and an engine sees its state is lost.
+///
+/// # Panics
+/// If `out` is shorter than `x`.
 pub fn quantize_i16(x: &[f32], out: &mut [i16]) -> f32 {
     quantize_on(simd_tier(), x, out)
 }
@@ -27,9 +31,13 @@ fn quantize_on(tier: u8, x: &[f32], out: &mut [i16]) -> f32 {
             // SAFETY: tier 1 means SSE4.1.
             unsafe { abs_max_sse(x) }
         };
+        if !amax.is_finite() {
+            out[..x.len()].fill(0);
+            return f32::NAN;
+        }
         let scale = if amax > 0.0 { amax / 16383.0 } else { 1.0 };
         let inv = 1.0 / scale;
-        if amax.is_finite() && inv.is_finite() {
+        if inv.is_finite() {
             match tier {
                 // SAFETY: tier 3 means AVX2; `out` holds `x.len()` values.
                 3 => unsafe { quantize_avx2(x, out, inv) },
@@ -48,6 +56,10 @@ fn quantize_on(tier: u8, x: &[f32], out: &mut [i16]) -> f32 {
 /// The scalar quantizer that defines every SIMD path's result.
 fn quantize_reference(x: &[f32], out: &mut [i16]) -> f32 {
     assert!(out.len() >= x.len(), "quantize_i16: output too short");
+    if !x.iter().all(|v| v.is_finite()) {
+        out[..x.len()].fill(0);
+        return f32::NAN;
+    }
     let amax = x.iter().fold(0f32, |a, &v| a.max(v.abs()));
     let scale = if amax > 0.0 { amax / 16383.0 } else { 1.0 };
     if scale == 0.0 {
@@ -65,8 +77,8 @@ fn quantize_reference(x: &[f32], out: &mut [i16]) -> f32 {
     scale
 }
 
-/// `max|x|`, or NaN if any value is not finite. Over finite values `max` is
-/// order-independent, so this equals the reference fold.
+/// `max|x|`, or a value that is not finite if one of `x` is not. Over finite values
+/// `max` is order-independent, so this equals the reference fold.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 fn abs_max_avx(x: &[f32]) -> f32 {
@@ -289,11 +301,25 @@ mod tests {
             vec![f32::NAN, 1.0],
             vec![f32::INFINITY, -1.0],
             vec![f32::NEG_INFINITY],
+            [vec![0.5; 37], vec![f32::NAN], vec![0.5; 4]].concat(),
             vec![1e-40, -1e-40, 0.0],
             vec![],
             vec![-0.0; 512],
         ] {
             check_every_tier(&x);
+        }
+    }
+
+    #[test]
+    fn non_finite_input_gives_nan_scale() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in [3, 40] {
+                let mut x = [0.5; 41];
+                x[at] = bad;
+                let mut q = [7; 41];
+                assert!(quantize_i16(&x, &mut q).is_nan(), "{bad} at {at}");
+                assert_eq!(q, [0; 41]);
+            }
         }
     }
 

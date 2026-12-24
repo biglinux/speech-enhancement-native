@@ -27,8 +27,8 @@ fn slots(window: usize) -> usize {
 }
 
 /// Frames the attention sees on `device`. An integrated GPU reads the past from
-/// the memory the processor uses too, and slowly: it sees half of [`WINDOW`],
-/// which speech in noise came out of as well.
+/// the memory the processor uses too, and slowly: it sees half of [`WINDOW`], at
+/// almost no loss of quality (`docs/voice-isolator.md`).
 fn history(device: &Device) -> usize {
     if device.integrated() {
         WINDOW / 2
@@ -36,6 +36,7 @@ fn history(device: &Device) -> usize {
         WINDOW
     }
 }
+
 /// Frames of the time convolution's inputs, as `TAIL` of the shaders.
 const TAIL: usize = 16;
 /// Tokens and rows one workgroup of a product takes, and the columns of one of
@@ -519,10 +520,10 @@ impl Backbone {
 struct Memory {
     /// What the passes of a call hand on, laid out as [`Parts`].
     passes: Buffer,
-    /// What each block keeps between calls: the attention's keys, as many
-    /// values ([`past_size`]) and both's scales, `[band][head][slot][2]` floats; or the time
-    /// Mamba's [`PAST_INPUTS`] and states, `[band][INNER][STATES]` floats. A buffer
-    /// each: one that does not fit the GPU's own memory goes outside it whole.
+    /// What each block keeps between calls: the attention's keys, as many values
+    /// ([`past_size`]) and the scales of the two, `[band][head][slot][2]` floats; or
+    /// the time Mamba's [`PAST_INPUTS`] and states, `[band][INNER][STATES]` floats. A
+    /// buffer each: one that does not fit the GPU's own memory goes outside it whole.
     kept: Vec<Buffer>,
 }
 
@@ -572,8 +573,7 @@ struct Parts {
 impl Parts {
     fn plan(capacity: usize) -> (Self, usize) {
         let mut rooms = Rooms::default();
-        // A product reads eight tokens at a time, and writes those there are.
-        let tokens = (capacity * BANDS).next_multiple_of(8);
+        let tokens = capacity * BANDS;
         let mut halves = |width: usize| rooms.take(tokens * width * HALF);
         let parts = Self {
             normed: halves(WIDTH),
@@ -608,6 +608,9 @@ pub struct Gpu {
     work: Work,
     encoded: Vec<f32>,
     normed: Vec<f32>,
+    /// Makes the next call fail as a lost device does.
+    #[cfg(test)]
+    pub lost: bool,
     /// The band tokens, `[token][WIDTH]`.
     tokens: Vec<f32>,
 }
@@ -665,6 +668,8 @@ impl Gpu {
             lookahead,
             work: Work::new(1, 2 * MAX_BAND, WIDTH),
             encoded: vec![0.0; 2 * MAX_BAND],
+            #[cfg(test)]
+            lost: false,
             normed: vec![0.0; 2 * MAX_BAND],
             tokens: vec![0.0; tokens * WIDTH],
         })
@@ -699,6 +704,11 @@ impl Gpu {
     ) -> Result<(), String> {
         let frames = spectra.len() / BINS;
         assert!((1..=self.capacity).contains(&frames) && raw.len() >= frames * BINS * 4);
+        #[cfg(test)]
+        if std::mem::take(&mut self.lost) {
+            return Err("injected fault".into());
+        }
+        self.commands.idle()?;
         let p = self.position;
         let window = self.backbone.window;
         self.upload.write(

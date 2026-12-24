@@ -1,6 +1,8 @@
 //! Denoise a WAV file with an engine, or time the engine per hop.
 
-use dfn3_plugin::{Denoiser, HOP, Network, SR, atten_lim_from_db};
+use dfn3_plugin::{Denoiser, FFT, HOP, Network, SR, atten_lim_from_db};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -9,18 +11,25 @@ const HOP_MS: f64 = HOP as f64 * 1000.0 / SR as f64;
 
 /// Runs the command line of the CLI called `name` over engine `N`.
 pub fn main<N: Network>(name: &str) -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("denoise") if (3..=8).contains(&args.len()) => denoise::<N>(&args[1..]),
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let usage = format!(
+        "usage: {name} denoise IN.wav OUT.wav [POST_FILTER_BETA [ATTEN_DB [MIN_DB [MAX_DB_ERB [MAX_DB_DF]]]]]\n       {name} bench\n\
+         IN.wav is 48 kHz mono, 16-bit PCM or 32-bit float; OUT.wav is 32-bit float."
+    );
+    let result = match args.first().and_then(|command| command.to_str()) {
+        Some("-h" | "--help") => {
+            println!("{usage}");
+            Ok(())
+        }
+        Some("denoise") if (3..=8).contains(&args.len()) => {
+            denoise::<N>(Path::new(&args[1]), Path::new(&args[2]), &args[3..])
+        }
         Some("bench") if args.len() == 1 => {
             bench::<N>();
             Ok(())
         }
         _ => {
-            eprintln!(
-                "usage: {name} denoise IN.wav OUT.wav [POST_FILTER_BETA [ATTEN_DB [MIN_DB [MAX_DB_ERB [MAX_DB_DF]]]]]\n       {name} bench\n\
-                 IN.wav is 48 kHz mono, 16-bit PCM or 32-bit float; OUT.wav is 32-bit float."
-            );
+            eprintln!("{usage}");
             return ExitCode::from(2);
         }
     };
@@ -33,14 +42,22 @@ pub fn main<N: Network>(name: &str) -> ExitCode {
     }
 }
 
-fn denoise<N: Network>(args: &[String]) -> Result<(), String> {
-    let bytes = std::fs::read(&args[0]).map_err(|e| format!("{}: {e}", args[0]))?;
-    let x = read_wav(&bytes).map_err(|e| format!("{}: {e}", args[0]))?;
+/// A control's value on the command line.
+fn control(arg: &OsStr) -> Result<f32, String> {
+    arg.to_str()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f32| v.is_finite())
+        .ok_or_else(|| format!("{}: not a finite number", arg.display()))
+}
+
+fn denoise<N: Network>(input: &Path, output: &Path, controls: &[OsString]) -> Result<(), String> {
+    let bytes = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let x = read_wav(&bytes).map_err(|e| format!("{}: {e}", input.display()))?;
     let mut eng = Denoiser::<N>::new();
-    let mut controls = Vec::new();
-    for a in &args[2..] {
-        controls.push(a.parse::<f32>().map_err(|e| format!("{a}: {e}"))?);
-    }
+    let controls: Vec<f32> = controls
+        .iter()
+        .map(|a| control(a))
+        .collect::<Result<_, _>>()?;
     let mut controls = controls.into_iter();
     if let Some(v) = controls.next() {
         eng.post_filter_beta = v;
@@ -58,21 +75,11 @@ fn denoise<N: Network>(args: &[String]) -> Result<(), String> {
         eng.max_db_df = v;
     }
 
-    // No warm-up: the engine is stateful and every hop is part of the output.
-    let hops = x.len() / HOP;
-    let mut out = vec![0.0f32; hops * HOP];
-    let mut ms = Vec::with_capacity(hops);
+    let mut ms = Vec::with_capacity(x.len() / HOP + 1);
     // Which stages ran, by the same LSNR ladder as `Denoiser::process`.
     let (mut full, mut erb_only, mut skip_all, mut zeros) = (0, 0, 0, 0);
-    for (input, output) in x
-        .as_chunks::<HOP>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<HOP>().0)
-    {
-        let t = Instant::now();
-        eng.process(input, output);
-        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    let out = enhance(&mut eng, &x, |eng, seconds| {
+        ms.push(seconds * 1e3);
         if eng.lsnr < eng.min_db {
             zeros += 1;
         } else if eng.lsnr > eng.max_db_erb {
@@ -82,8 +89,9 @@ fn denoise<N: Network>(args: &[String]) -> Result<(), String> {
         } else {
             full += 1;
         }
-    }
-    std::fs::write(&args[1], wav_f32(&out)).map_err(|e| format!("{}: {e}", args[1]))?;
+    });
+    std::fs::write(output, wav_f32(&out)).map_err(|e| format!("{}: {e}", output.display()))?;
+    let hops = ms.len();
     if hops == 0 {
         return Ok(());
     }
@@ -103,6 +111,36 @@ fn denoise<N: Network>(args: &[String]) -> Result<(), String> {
         pct(zeros)
     );
     Ok(())
+}
+
+/// `x` through `eng`, each output sample at its input's place: silence after `x`
+/// brings out the end the engine still holds. `after_hop` gets the engine and the
+/// seconds each hop took.
+fn enhance<N: Network>(
+    eng: &mut Denoiser<N>,
+    x: &[f32],
+    mut after_hop: impl FnMut(&Denoiser<N>, f64),
+) -> Vec<f32> {
+    if x.is_empty() {
+        return Vec::new();
+    }
+    let delay = FFT - HOP + N::LOOKAHEAD * HOP;
+    let mut padded = x.to_vec();
+    padded.resize((x.len() + delay).next_multiple_of(HOP), 0.0);
+    let mut out = vec![0.0f32; padded.len()];
+    for (input, output) in padded
+        .as_chunks::<HOP>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<HOP>().0)
+    {
+        let t = Instant::now();
+        eng.process(input, output);
+        after_hop(eng, t.elapsed().as_secs_f64());
+    }
+    out.drain(..delay);
+    out.truncate(x.len());
+    out
 }
 
 fn bench<N: Network>() {
@@ -212,4 +250,35 @@ fn wav_f32(samples: &[f32]) -> Vec<u8> {
         b.extend_from_slice(&s.to_le_bytes());
     }
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At attenuation 0 the engine's output is its input, late: aligned, it is the
+    /// input itself, to its last sample.
+    #[test]
+    fn output_keeps_place_and_length() {
+        let x: Vec<f32> = (0..HOP * 20 + 127)
+            .map(|i| 0.2 * (i as f32 * 0.05).sin())
+            .collect();
+        let mut eng = Denoiser::<dfn3_ladspa::Dfn3Network>::new();
+        eng.atten_lim = atten_lim_from_db(0.0);
+        let out = enhance(&mut eng, &x, |_, _| ());
+        assert_eq!(out.len(), x.len());
+        let worst = out
+            .iter()
+            .zip(&x)
+            .fold(0.0f32, |a, (y, x)| a.max((y - x).abs()));
+        assert!(worst < 1e-4, "off by {worst}");
+    }
+
+    #[test]
+    fn controls_must_be_finite() {
+        assert_eq!(control(OsStr::new("-10")), Ok(-10.0));
+        for refused in ["nan", "inf", "x", ""] {
+            assert!(control(OsStr::new(refused)).is_err(), "{refused:?}");
+        }
+    }
 }

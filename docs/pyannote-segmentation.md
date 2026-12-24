@@ -32,5 +32,9 @@ class. `tools/reference.py` writes that fixture.
 One window takes 0.1 s on one core of the i5-13400; `voxlock-diarize` segments
 17.5 minutes, a window every 2.5 s, in 7 s on 8 threads of the Ryzen 7 5700U.
 
-    python3 tools/export_weights.py model.onnx ../model/segmentation-3.0.bin
-    python3 tools/reference.py model.onnx ../tests/fixtures/expected.f32
+The weights and that fixture, from `pyannote-segmentation/`:
+
+```sh
+python3 tools/export_weights.py model.onnx model/segmentation-3.0.bin
+python3 tools/reference.py model.onnx tests/fixtures/expected.f32
+```

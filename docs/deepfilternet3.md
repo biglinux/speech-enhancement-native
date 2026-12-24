@@ -41,9 +41,9 @@ but it already spends under 2% of a core on DeepFilterNet3.
 - Replaces NaN/Inf and subnormal input samples with silence and clamps samples
   beyond ±8 (+18 dBFS), so a corrupt sample cannot poison the network state. A
   non-finite control value counts as unconnected.
-- Checks every hop: one whose output or LSNR is not finite resets the engine and
-  passes that hop's input through, so the output is always finite and the
-  network starts over instead of staying poisoned.
+- Checks every hop: one that leaves a non-finite output, LSNR or carried state
+  resets the engine and passes that hop's input through, so the output is always
+  finite and the network starts over instead of staying poisoned.
 - Catches a panic at every entry point (`plugin-guard`): the instance then
   passes its input through unprocessed until `cleanup`, reports 0 on `latency`
   and keeps a fault file for BigSound in `$XDG_RUNTIME_DIR/bigsound/faults`.
@@ -92,7 +92,7 @@ applies the port hints starts from.
 
 ## Voice gate
 
-The plugin runs a voice detector on the raw input and attenuate the denoised
+The plugin runs a voice detector on the raw input and attenuates the denoised
 output while it hears no speech. It removes the noise bursts the denoiser lets
 through when nobody talks. The detector is Silero VAD (`silero-vad/`, a native
 f32 port of the 16 kHz model) unless the Voice detector control chooses
@@ -175,7 +175,8 @@ the same recording, without the gate, its residual is a constant floor near
 
 ## PipeWire example
 
-A virtual microphone with DeepFilterNet3 on a worker thread (README), in
+A virtual microphone with DeepFilterNet3 on a
+[worker thread](deferred-plugins.md), in
 `~/.config/pipewire/pipewire.conf.d/99-deepfilternet.conf`:
 
 ```ini
@@ -221,7 +222,7 @@ target/release/dfn3_cli bench
 It uses the embedded weights; `DFN3_WEIGHTS` at build time embeds another blob.
 `denoise` takes optional post-filter beta, attenuation limit, Min SNR gate,
 Skip-all and Skip-DF values after the file names. The input must be 48 kHz mono,
-16-bit PCM or 32-bit float.
+16-bit PCM or 32-bit float; the output has its length, each sample in its place.
 
 `deepfilternet3/dfn3-ladspa/fuzz` (nightly toolchain, outside the workspace)
 fuzzes the plugin's `run()` as a host drives it, with any block size, in-place

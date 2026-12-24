@@ -38,8 +38,7 @@ impl Rotation {
         let mut cos = [0.0; HEAD_DIM / 2];
         let mut sin = [0.0; HEAD_DIM / 2];
         for (i, f) in frequencies().into_iter().enumerate() {
-            // In f64, whose angle stays exact to well under 1e-6 rad for
-            // centuries of frames.
+            // In f64, whose angle stays within 1e-6 rad for years of frames.
             let (s, c) = (position as f64 * f).sin_cos();
             cos[i] = c as f32;
             sin[i] = s as f32;
@@ -165,6 +164,9 @@ impl AttentionPast {
     /// that exist, into `out`, `[frame][WIDTH]`. Every frame's key must be
     /// written.
     ///
+    /// # Panics
+    /// If `frames` is 0, or `self` or `s` was made for fewer.
+    ///
     /// # Safety
     /// The CPU must support AVX2 and FMA.
     #[target_feature(enable = "avx2,fma")]
@@ -176,6 +178,7 @@ impl AttentionPast {
         out: &mut [f32],
         s: &mut AttendScratch,
     ) {
+        assert!(frames > 0 && WINDOW + frames <= self.slots);
         let last = first + frames as u64 - 1;
         let start = first.saturating_sub(WINDOW as u64 - 1) / GROUP as u64 * GROUP as u64;
         let span = (last + 1 - start) as usize;
@@ -261,7 +264,8 @@ struct Head<'a> {
 }
 
 impl Head<'_> {
-    /// The slot `i` positions after the first group's start, `i < slots`.
+    /// The slot `i` positions after the first group's start, less than two rings
+    /// on: a call's groups end up to one past the ring, on slots its window masks.
     #[inline]
     fn slot(&self, i: usize) -> usize {
         let slot = self.first_slot + i;
@@ -381,7 +385,7 @@ impl Head<'_> {
     ///
     /// # Safety
     /// The CPU must support AVX2 and AVX-VNNI; `rows` must hold `groups` groups
-    /// at each query's row, and the ring as many.
+    /// at each query's row, and the ring all but the last of them.
     #[target_feature(enable = "avx2,fma,avxvnni")]
     unsafe fn scores_vnni(
         &self,
@@ -540,7 +544,7 @@ impl Head<'_> {
     ///
     /// # Safety
     /// The CPU must support AVX2 and AVX-VNNI; `low` and `high` must hold
-    /// `groups` groups at each query's row, and the ring as many.
+    /// `groups` groups at each query's row, and the ring all but the last of them.
     #[target_feature(enable = "avx2,fma,avxvnni")]
     unsafe fn weighted_sums_vnni(
         &self,
@@ -795,6 +799,21 @@ mod tests {
             let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&out[0]), bits(&out[1]), "frames from {first}");
         }
+    }
+
+    /// Past the ring, the kernels would read keys that are not there.
+    #[test]
+    #[should_panic(expected = "assertion failed: frames > 0 && WINDOW + frames <= self.slots")]
+    fn more_frames_than_ring_refused() {
+        if !(ops::simd_levels().avx2 && is_x86_feature_detected!("fma")) {
+            panic!("assertion failed: frames > 0 && WINDOW + frames <= self.slots");
+        }
+        let frames = 4 * GROUP;
+        let past = AttentionPast::new(1);
+        let (queries, mut out) = (vec![0.0; frames * WIDTH], vec![0.0; frames * WIDTH]);
+        let mut scratch = AttendScratch::new(frames);
+        // SAFETY: the CPU has AVX2 and FMA.
+        unsafe { past.attend(0, frames, &queries, &mut out, &mut scratch) };
     }
 
     // Against softmax attention in f64 over the stored keys and values, each

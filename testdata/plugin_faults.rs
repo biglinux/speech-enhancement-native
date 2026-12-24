@@ -9,8 +9,9 @@
 //! would report it, and a panic that escapes the guard aborts the child, which
 //! fails the test instead of the whole binary.
 
+use plugin_guard::ladspa::{self, Descriptor, PORT_AUDIO, PORT_INPUT};
 use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_ulong, c_void};
+use std::ffi::{CStr, c_ulong};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -42,16 +43,19 @@ pub fn hit(state: &mut [f32]) {
 /// A plugin as its tests hand it to the checks.
 pub struct Plugin {
     /// Its `ladspa_descriptor` entry.
-    pub descriptor: *const c_void,
+    pub descriptor: &'static Descriptor,
     /// Builds a guarded instance instead of the descriptor's `instantiate`, for a
     /// plugin whose model is a file the tests do not have.
-    pub instantiate: Option<fn() -> *mut c_void>,
+    pub instantiate: Option<fn() -> ladspa::Handle>,
     /// Control values, by port; the other input controls get their hint's default.
     pub controls: &'static [(c_ulong, f32)],
     /// Environment of the child process, such as a model's path.
     pub env: &'static [(&'static str, &'static str)],
     /// 10 ms blocks after a poisoned one within which the output is normal again.
     pub recovery_blocks: usize,
+    /// Greatest difference from an unpoisoned instance then, as a share of its level:
+    /// above what a restarted model leaves, below what a state still NaN does.
+    pub recovery_error: f32,
 }
 
 /// The host's block: 10 ms at 48 kHz.
@@ -63,72 +67,29 @@ pub trait Instance {
     /// Runs one block of at most `BLOCK` samples; returns its output.
     fn run(&mut self, x: &[f32]) -> Vec<f32>;
     fn activate(&mut self);
+    /// Runs one block with the audio input unconnected and one with the output,
+    /// where the host may leave a port so.
+    fn run_unconnected(&mut self) {}
+    /// Runs `x` with every control far out of its range, for a plugin with controls.
+    fn run_extreme_controls(&mut self, _x: &[f32]) {}
     /// The label the instance's fault file holds.
     fn label(&self) -> &'static CStr;
 }
 const CHILD: &str = "PLUGIN_FAULTS_CHILD";
 
-#[repr(C)]
-struct Hint {
-    descriptor: i32,
-    lower: f32,
-    upper: f32,
-}
-
-/// `LADSPA_Descriptor` as a host reads it.
-#[repr(C)]
-struct Descriptor {
-    unique_id: c_ulong,
-    label: *const c_char,
-    properties: i32,
-    name: *const c_char,
-    maker: *const c_char,
-    copyright: *const c_char,
-    port_count: c_ulong,
-    port_descriptors: *const i32,
-    port_names: *const *const c_char,
-    port_range_hints: *const Hint,
-    implementation_data: *mut c_void,
-    instantiate: Option<unsafe extern "C" fn(*const Descriptor, c_ulong) -> *mut c_void>,
-    connect_port: Option<unsafe extern "C" fn(*mut c_void, c_ulong, *mut f32)>,
-    activate: Option<unsafe extern "C" fn(*mut c_void)>,
-    run: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    run_adding: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
-    set_run_adding_gain: Option<unsafe extern "C" fn(*mut c_void, f32)>,
-    deactivate: Option<unsafe extern "C" fn(*mut c_void)>,
-    cleanup: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
-/// The value a host that applies the hints starts a control at (ladspa.h).
-fn hint_default(h: &Hint) -> f32 {
-    let (l, u) = (h.lower, h.upper);
-    match h.descriptor & 0x3C0 {
-        0x40 => l,
-        0x80 => 0.75 * l + 0.25 * u,
-        0xC0 => 0.5 * l + 0.5 * u,
-        0x100 => 0.25 * l + 0.75 * u,
-        0x140 => u,
-        0x240 => 1.0,
-        0x280 => 100.0,
-        0x2C0 => 440.0,
-        _ => 0.0,
-    }
-}
-
 /// One instance, every port connected, activated.
 struct Host {
     d: &'static Descriptor,
-    h: *mut c_void,
+    h: ladspa::Handle,
     // Boxed so the buffers stay put while connected.
-    _controls: Box<[f32]>,
+    controls: Box<[f32]>,
     input: Box<[f32; BLOCK]>,
     output: Box<[f32; BLOCK]>,
 }
 
 impl Host {
     fn new(plugin: &Plugin) -> Self {
-        // SAFETY: a plugin's descriptor is a static `LADSPA_Descriptor`.
-        let d = unsafe { &*plugin.descriptor.cast::<Descriptor>() };
+        let d = plugin.descriptor;
         let h = match plugin.instantiate {
             Some(instantiate) => instantiate(),
             // SAFETY: `d` is the plugin's own descriptor.
@@ -147,7 +108,7 @@ impl Host {
                     &*d.port_range_hints.add(port),
                 )
             };
-            let (is_input, is_audio) = (kind & 0x1 != 0, kind & 0x8 != 0);
+            let (is_input, is_audio) = (kind & PORT_INPUT != 0, kind & PORT_AUDIO != 0);
             let buffer = match (is_audio, is_input) {
                 (true, true) => input.as_mut_ptr(),
                 (true, false) => output.as_mut_ptr(),
@@ -156,7 +117,7 @@ impl Host {
                         .controls
                         .iter()
                         .find(|&&(p, _)| p as usize == port)
-                        .map_or_else(|| hint_default(hint), |&(_, v)| v);
+                        .map_or_else(|| hint.default_value().unwrap_or(0.0), |&(_, v)| v);
                     &raw mut controls[port]
                 }
             };
@@ -166,7 +127,7 @@ impl Host {
         let mut host = Self {
             d,
             h,
-            _controls: controls,
+            controls,
             input,
             output,
         };
@@ -176,6 +137,18 @@ impl Host {
 }
 
 impl Instance for Host {
+    fn run_extreme_controls(&mut self, x: &[f32]) {
+        for value in [-1e9, 1e9] {
+            self.activate();
+            for block in x.as_chunks::<BLOCK>().0 {
+                // Each time, as a run writes the output controls again.
+                self.controls.fill(value);
+                let y = self.run(block);
+                assert!(y.iter().all(|v| v.is_finite()), "controls at {value}");
+            }
+        }
+    }
+
     fn activate(&mut self) {
         // SAFETY: `h` is live until drop.
         unsafe { self.d.activate.unwrap()(self.h) };
@@ -186,6 +159,22 @@ impl Instance for Host {
         // SAFETY: `h` is live, and the connected buffers hold `BLOCK` samples.
         unsafe { self.d.run.unwrap()(self.h, x.len() as c_ulong) };
         self.output[..x.len()].to_vec()
+    }
+
+    fn run_unconnected(&mut self) {
+        let connect = self.d.connect_port.unwrap();
+        for (port, buffer) in [
+            (ladspa::INPUT, self.input.as_mut_ptr()),
+            (ladspa::OUTPUT, self.output.as_mut_ptr()),
+        ] {
+            // SAFETY: `h` is live, `run` takes null for a port left unconnected,
+            // and the buffers hold `BLOCK` samples and outlive `h`.
+            unsafe {
+                connect(self.h, port as c_ulong, std::ptr::null_mut());
+                self.d.run.unwrap()(self.h, BLOCK as c_ulong);
+                connect(self.h, port as c_ulong, buffer);
+            }
+        }
     }
 
     fn label(&self) -> &'static CStr {
@@ -309,7 +298,9 @@ pub fn panic_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl F
 }
 
 /// NaN, ±Inf, subnormal, huge and full-scale square input never make the output
-/// non-finite or fail the instance, and the model keeps running.
+/// non-finite or fail the instance, and the model keeps running; an unconnected
+/// audio port neither crashes the host nor fails the instance, and neither does a
+/// control far out of its range.
 pub fn hostile_input_stays_finite(plugin: &Plugin, test: &str) {
     hostile_contract(test, plugin.env, || Host::new(plugin));
 }
@@ -347,23 +338,24 @@ pub fn hostile_contract<I: Instance>(test: &str, env: &[(&str, &str)], new: impl
             let y = host.run(block);
             assert!(y.iter().all(|v| v.is_finite()), "block {k}");
         }
+        host.run_unconnected();
         let hits = HITS.get();
         let speech = noisy_speech(1);
         for block in speech.as_chunks::<BLOCK>().0 {
             host.run(block);
         }
         assert!(HITS.get() > hits, "the model stopped running");
+        host.run_extreme_controls(&speech);
         assert!(fault_files().is_empty(), "the instance failed");
     });
 }
 
 /// After NaN poisons the model's recurrent state the output stays finite and is
-/// normal again within `recovery_blocks`: its level within 6 dB of an unpoisoned
-/// instance's over the next second.
+/// normal again within `recovery_blocks`: over the next second it differs from an
+/// unpoisoned instance's by less than `recovery_error` of its level.
 pub fn poisoned_state_recovers(plugin: &Plugin, test: &str) {
-    poison_contract(test, plugin.env, plugin.recovery_blocks, || {
-        Host::new(plugin)
-    });
+    let (blocks, error) = (plugin.recovery_blocks, plugin.recovery_error);
+    poison_contract(test, plugin.env, blocks, error, || Host::new(plugin));
 }
 
 /// [`poisoned_state_recovers`] for any instance `new` builds.
@@ -371,6 +363,7 @@ pub fn poison_contract<I: Instance>(
     test: &str,
     env: &[(&str, &str)],
     recovery_blocks: usize,
+    recovery_error: f32,
     new: impl Fn() -> I,
 ) {
     in_child(test, env, || {
@@ -395,8 +388,13 @@ pub fn poison_contract<I: Instance>(
         let start = (poison_at + recovery_blocks) * BLOCK;
         let window = start..start + 100 * BLOCK;
         let rms = |y: &[f32]| (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
-        let ratio = rms(&poisoned[window.clone()]) / rms(&clean[window]);
-        assert!((0.5..=2.0).contains(&ratio), "level after recovery {ratio}");
+        let difference: Vec<f32> = poisoned[window.clone()]
+            .iter()
+            .zip(&clean[window.clone()])
+            .map(|(p, c)| p - c)
+            .collect();
+        let error = rms(&difference) / rms(&clean[window]);
+        assert!(error < recovery_error, "off the clean output by {error}");
         assert!(fault_files().is_empty(), "the instance failed");
     });
 }

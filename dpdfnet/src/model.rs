@@ -504,7 +504,7 @@ impl Model {
     }
     /// Whether the state carried from hop to hop is finite: the front's running
     /// means and every recurrent layer's state. A NaN there could hide behind the
-    /// int16 activations, which turn it into zero, and degrade every later hop.
+    /// gates' clamps, which turn it into a finite gate, and degrade every later hop.
     pub(crate) fn state_is_finite(&self) -> bool {
         let front = &self.front;
         front.mu.iter().chain(&front.s).all(|v| v.is_finite())

@@ -1,7 +1,7 @@
 //! Whether the enrolled speaker is talking, from the activations after the
 //! separator's second block: by then the network has told their voice from
-//! others', and the four blocks left can rest without it. A small GRU over all bands steps every
-//! fourth frame, 32 ms, on that frame alone, so it adds no delay.
+//! others', and the four blocks left can rest without it. A small GRU over all
+//! bands steps every fourth frame, 32 ms, on that frame alone, so it adds no delay.
 //! `tools/export_presence.py` writes its weights.
 
 use crate::{BANDS, FEAT, N_FFT};
@@ -80,6 +80,10 @@ pub struct Presence {
     /// Decides in the network's place, with the frames it has decided.
     #[cfg(test)]
     pub scripted: Option<(usize, Script)>,
+    /// Takes what the network hears at each step, the activations and the level, in
+    /// its place, and never tells of the speaker.
+    #[cfg(test)]
+    pub recorded: Option<Vec<f32>>,
 }
 
 impl Presence {
@@ -95,6 +99,8 @@ impl Presence {
             from_hidden: [0.0; GATES],
             #[cfg(test)]
             scripted: None,
+            #[cfg(test)]
+            recorded: None,
         }
     }
 
@@ -103,6 +109,8 @@ impl Presence {
         *self = Self {
             #[cfg(test)]
             scripted: self.scripted.map(|(_, present)| (0, present)),
+            #[cfg(test)]
+            recorded: self.recorded.take(),
             ..Self::new()
         };
     }
@@ -120,6 +128,15 @@ impl Presence {
         if let Some((frame, present)) = &mut self.scripted {
             *frame += 1;
             return present(*frame - 1);
+        }
+        #[cfg(test)]
+        if let Some(recorded) = &mut self.recorded {
+            if self.since_step == 0 {
+                (0..BANDS).for_each(|i| recorded.extend_from_slice(band(i)));
+                recorded.push(level(wav) - voice_level);
+            }
+            self.since_step = (self.since_step + 1) % STEP;
+            return false;
         }
         if self.since_step == 0 {
             // Activations that are not finite count as speech: the caller sees
@@ -185,12 +202,12 @@ mod tests {
     use super::*;
 
     /// The scores PyTorch's GRU and linear layers give for the same weights and
-    /// input, less the threshold.
+    /// input, less the threshold. The levels pass both ends of the range it takes.
     #[test]
     fn scores_match_pytorch() {
         let want = [
-            1.1790, 1.5187, 3.3734, 2.3530, 3.0612, 2.0234, 3.3786, 3.1648, 3.5926, 4.8873, 3.7489,
-            3.2606,
+            0.9370, 0.8912, 3.1202, 2.7844, 3.3570, 1.7234, 2.7570, 2.9123, 3.8768, 5.3149, 3.4005,
+            2.7221,
         ];
         let mut presence = Presence::new();
         for (t, want) in want.into_iter().enumerate() {
@@ -198,7 +215,7 @@ mod tests {
                 .map(|i| ((i * 37 + t * 101) % 97) as f32 / 8.0 - 6.0)
                 .collect();
             let band = |i: usize| &x[i * FEAT..(i + 1) * FEAT];
-            let got = presence.score(band, (t % 5) as f32 - 3.0).unwrap();
+            let got = presence.score(band, (t % 5) as f32 * 2.5 - 6.0).unwrap();
             assert!((got - want).abs() < 2e-3, "step {t}: {got} vs {want}");
         }
     }

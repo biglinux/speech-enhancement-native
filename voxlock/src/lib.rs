@@ -2,13 +2,14 @@
 //! speaker from a 16 kHz mixture and removes everyone and everything else.
 //!
 //! [`Model::load`] reads the release checkpoint (`model.safetensors` of
-//! `arbazsiddiqui/voxlock`) and quantizes its separator to W8A16 (see
-//! `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
-//! [`Separator`] runs the network a few frames at a time, on a worker thread too
-//! that `placement` keeps off the caller's core, and [`isolate`] a whole
-//! call. The cdylib is also the LADSPA plugin, which streams 48 kHz audio
-//! through it; `voice_source` is where its instances get their voice and keep
-//! one they learn.
+//! `arbazsiddiqui/voxlock`) and quantizes its separator to int8 weights with 8-bit
+//! or int16 activations by layer (see `docs/voxlock.md`). [`Model::enroll`] turns a
+//! voice sample into a [`Voice`]; [`Separator`] runs the network a few frames at a
+//! time, on a worker thread too that `placement` keeps off the caller's core, and
+//! [`isolate`] a whole call. `presence` hears whether the enrolled speaker talks,
+//! `math` is the separator's float math. The cdylib is also the LADSPA plugin, which
+//! streams 48 kHz audio through it (`stream`); `voice_source` is where its instances
+//! get their voice and keep one they learn.
 
 #![expect(
     clippy::needless_range_loop,
@@ -29,12 +30,13 @@ mod voice_source;
 use ops::safetensors::Tensors;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use bundle::write_bundle;
 pub use enroll::{EMBEDDING, MIN_EMBED, Voice};
 pub use separator::{MAX_FRAMES, Separator};
+pub use voice_source::read_voice;
 
 pub const SAMPLE_RATE: usize = 16000;
 /// The voice sample the network takes: 3 s.
@@ -43,6 +45,10 @@ pub const N_FFT: usize = 512;
 pub const HOP: usize = 128;
 /// Centre padding of the STFT, reflected at both ends of a call.
 const PAD: usize = N_FFT / 2;
+/// The largest sample of a recording. Audio stored as full-scale 32-bit integers is
+/// below it, and up to it no spectrum's power or sum of powers overflows `f32`, which
+/// later layers would read as silence or another voice.
+const MAX_SAMPLE: f32 = 1e10;
 const N_FREQ: usize = N_FFT / 2 + 1;
 const BAND_WIDTHS: [usize; BANDS] = [
     3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 16, 16, 16, 16, 16,
@@ -138,8 +144,9 @@ impl Model {
     /// sample gives its loudest 3 s within the first 30 s.
     ///
     /// # Errors
-    /// If `sample` is shorter than 3 s, or the enrollment weights cannot be read
-    /// again from the model file.
+    /// If `sample` is shorter than 3 s, silent, or holds a sample that is not finite
+    /// or beyond ±1e10, or the enrollment weights cannot be read again from the model
+    /// file.
     pub fn enroll(&self, sample: &[f32]) -> Result<Voice, String> {
         if sample.len() < VOICE_LEN {
             return Err(format!(
@@ -147,6 +154,7 @@ impl Model {
                 sample.len() as f32 / SAMPLE_RATE as f32
             ));
         }
+        check_samples("the voice sample", sample)?;
         let sample = if sample.len() == VOICE_LEN {
             sample
         } else {
@@ -169,7 +177,8 @@ impl Model {
     /// Needs a model from [`Model::load_with_embeddings`].
     ///
     /// # Errors
-    /// If the model has no embedding head or `audio` is shorter than [`MIN_EMBED`].
+    /// If the model has no embedding head, or `audio` is shorter than [`MIN_EMBED`] or
+    /// holds a sample that is not finite or beyond ±1e10.
     pub fn embed(&self, audio: &[f32]) -> Result<[f32; EMBEDDING], String> {
         match &self.enroll {
             EnrollWeights::Resident(w) => enroll::embed(w, &self.fft, audio),
@@ -177,6 +186,23 @@ impl Model {
                 Err("the model was loaded without the speaker embedding head".into())
             }
         }
+    }
+}
+
+/// Refuses `audio`, named `what`, unless every sample is a number up to ±1e10.
+///
+/// # Errors
+/// If a sample is not, with its index.
+pub fn check_samples(what: &str, audio: &[f32]) -> Result<(), String> {
+    match audio
+        .iter()
+        .position(|v| !v.is_finite() || v.abs() > MAX_SAMPLE)
+    {
+        Some(at) => Err(format!(
+            "{what} holds {} at sample {at}, which is no audio",
+            audio[at]
+        )),
+        None => Ok(()),
     }
 }
 
@@ -254,6 +280,13 @@ fn reflect_pad(x: &[f32]) -> Vec<f32> {
     out
 }
 
+/// The model file the plugin runs, and the commands unless told another:
+/// `$VOXLOCK_NATIVE_MODEL`, else the installed one.
+#[must_use]
+pub fn default_model() -> PathBuf {
+    ladspa::model_path(std::env::var_os("VOXLOCK_NATIVE_MODEL"))
+}
+
 /// Threads a whole recording takes by default: one per core of the fastest kind,
 /// at most 8, the most measured.
 pub fn default_threads() -> usize {
@@ -267,7 +300,8 @@ pub fn default_threads() -> usize {
 /// The whole call in, the speaker out, same length, on `threads` threads.
 ///
 /// # Errors
-/// If the call is not longer than the padding or holds a non-finite sample.
+/// If the call is not longer than the padding, or holds a sample that is not finite
+/// or beyond ±1e10.
 pub fn isolate(
     model: &Model,
     voice: &Voice,
@@ -277,9 +311,7 @@ pub fn isolate(
     if audio.len() <= PAD {
         return Err(format!("the call must be longer than {PAD} samples"));
     }
-    if !audio.iter().all(|v| v.is_finite()) {
-        return Err("the call holds a non-finite sample".into());
-    }
+    check_samples("the call", audio)?;
     let x = reflect_pad(audio);
     let frames = 1 + (x.len() - N_FFT) / HOP;
     let mut sum = vec![0.0f32; x.len()];
@@ -419,9 +451,9 @@ mod tests {
         let voice = model.enroll(&synthetic_speech(VOICE_LEN)).unwrap();
         let mut call = synthetic_speech(1000);
         assert!(isolate(&model, &voice, &call[..PAD], 1).is_err());
-        for hole in [f32::NAN, f32::NEG_INFINITY] {
-            call[500] = hole;
-            assert!(isolate(&model, &voice, &call, 1).is_err(), "{hole}");
+        for sample in [f32::NAN, f32::NEG_INFINITY, -1.1 * MAX_SAMPLE] {
+            call[500] = sample;
+            assert!(isolate(&model, &voice, &call, 1).is_err(), "{sample}");
         }
     }
 
@@ -454,8 +486,10 @@ mod tests {
         let mut speech = synthetic_speech(SAMPLE_RATE);
         assert!(synthetic_model().embed(&speech).is_err(), "no head");
         assert!(model.embed(&speech[..MIN_EMBED - 1]).is_err(), "too short");
-        speech[100] = f32::NAN;
-        assert!(model.embed(&speech).is_err(), "NaN");
+        for sample in [f32::NAN, 1.1 * MAX_SAMPLE] {
+            speech[100] = sample;
+            assert!(model.embed(&speech).is_err(), "{sample}");
+        }
     }
 
     // A model is built exactly where the CPU can run it, whichever CPU this is.
@@ -473,16 +507,35 @@ mod tests {
         let model = synthetic_model();
         let speech = synthetic_speech(VOICE_LEN);
         assert!(model.enroll(&speech).is_ok());
-        let holding = |v: f32| {
+        let holding = |at: usize, v: f32| {
             let mut sample = speech.clone();
-            sample[1000] = v;
+            sample[at] = v;
             sample
         };
+        // The loudest a recording may be still gives a usable print.
+        let square: Vec<f32> = (0..VOICE_LEN)
+            .map(|i| {
+                if i / 40 % 2 == 0 {
+                    MAX_SAMPLE
+                } else {
+                    -MAX_SAMPLE
+                }
+            })
+            .collect();
+        let loudest = model.enroll(&square).unwrap();
+        let output = isolate(&model, &loudest, &square[..5000], 1).unwrap();
+        assert!(ops::all_finite(&output));
         for (what, sample) in [
             ("too short", speech[..VOICE_LEN - 1].to_vec()),
             ("silent", vec![0.0; VOICE_LEN]),
-            ("NaN", holding(f32::NAN)),
-            ("infinite", holding(f32::INFINITY)),
+            ("almost silent", speech.iter().map(|v| v * 1e-22).collect()),
+            ("NaN", holding(1000, f32::NAN)),
+            ("infinite", holding(1000, f32::INFINITY)),
+            ("too large", holding(VOICE_LEN - 1, 1.1 * MAX_SAMPLE)),
+            (
+                "NaN outside the loudest 3 s",
+                [&speech[..], &[0.0; 1000], &[f32::NAN]].concat(),
+            ),
         ] {
             assert!(model.enroll(&sample).is_err(), "{what}");
         }

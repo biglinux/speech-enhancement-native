@@ -12,7 +12,7 @@ use crate::presence::Presence;
 use crate::{BAND_WIDTHS, BANDS, BLOCKS, FEAT, GAIN, HEADS, HIDDEN, HOP, Model, N_FFT, N_FREQ};
 use ops::linear::{Int8, Linear, Work};
 use ops::safetensors::Tensors;
-use plugin_deferred::team::{caller_priority, share_priority};
+use plugin_deferred::team::{caller_priority, futex_wait, futex_wake, share_priority};
 use plugin_guard::no_unwind;
 use realfft::num_complex::Complex;
 use std::arch::x86_64::*;
@@ -523,43 +523,11 @@ impl Job<'_> {
             }
             self.sleepers.fetch_add(1, Ordering::AcqRel);
             if self.finished[p].load(Ordering::Acquire) < tasks {
-                futex_wait(&self.progress, seen);
+                // `failed` is raised without a wake.
+                futex_wait(&self.progress, seen, Some(Duration::from_millis(1)));
             }
             self.sleepers.fetch_sub(1, Ordering::AcqRel);
         }
-    }
-}
-
-/// Sleeps while `word` holds `seen`, at most a millisecond, so a missed wake or
-/// a failure flag costs no more.
-fn futex_wait(word: &AtomicU32, seen: u32) {
-    let timeout = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000,
-    };
-    // SAFETY: `word` is a live, aligned u32 and `timeout` a valid timespec; the
-    // kernel only reads them. Any return, a wake, a timeout or a changed word,
-    // sends the caller back to its checks.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            seen,
-            &raw const timeout,
-        );
-    }
-}
-
-fn futex_wake(word: &AtomicU32) {
-    // SAFETY: `word` is a live, aligned u32.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            i32::MAX,
-        );
     }
 }
 
@@ -632,9 +600,11 @@ impl Separator {
     }
 
     /// For whole recordings: `threads` threads pinned one per physical core,
-    /// fastest first, the thread that calls [`Self::frames`] on the first during
-    /// each call, and batches of three frames per thread, so that each thread's
-    /// products keep the rows per weight load of two threads at [`MAX_FRAMES`].
+    /// fastest first, the thread that calls [`Self::frames`] on the first during each
+    /// call (one thread alone goes where the scheduler puts it, so that several
+    /// recordings at once do not share a core), and batches of three frames per
+    /// thread, so that each thread's products keep the rows per weight load of two
+    /// threads at [`MAX_FRAMES`].
     pub fn with_threads(model: &Model, threads: usize) -> Self {
         let threads = threads.max(1);
         let cpus = ops::cpus::by_speed().0;
@@ -644,7 +614,9 @@ impl Separator {
             MAX_FRAMES.max(3 * threads),
             &cpus[1.min(cpus.len())..],
         );
-        sep.caller_cpu = cpus.first().copied();
+        if threads > 1 {
+            sep.caller_cpu = cpus.first().copied();
+        }
         sep
     }
 
@@ -667,7 +639,7 @@ impl Separator {
                         // SAFETY: no preconditions.
                         mb.tid.store(unsafe { libc::gettid() }, Ordering::Release);
                         if let Some(cpu) = pin {
-                            ops::cpus::pin(cpu);
+                            ops::cpus::pin(&[cpu]);
                         }
                         serve(&mb, &mut scratch);
                     })
@@ -746,7 +718,9 @@ impl Separator {
     /// Separates `out.len() / 512` consecutive frames, at most [`Self::capacity`], for
     /// `voice`: `wav` holds them at a hop of 128 samples, and `out` receives each
     /// Hann-windowed output frame to overlap-add. Returns how many frames ran the
-    /// whole network, all of them unless [`Self::rest_absent`] is on.
+    /// whole network, all of them unless [`Self::rest_absent`] is on. Once the time
+    /// LSTMs' state is not finite, `out` is NaN until [`Self::reset`]: their gates
+    /// would turn it into a finite mask that is wrong for good.
     ///
     /// # Panics
     /// If `out` is not 1 to [`Self::capacity`] frames, `wav` does not hold them at
@@ -758,9 +732,11 @@ impl Separator {
                 && out.len() == k * N_FFT
                 && wav.len() == (k - 1) * HOP + N_FFT
         );
+        #[cfg(test)]
+        crate::ladspa::plugin_faults::hit(&mut self.h);
         // Kept beside its pinned workers for the call only, so that a separator
         // made later on this thread does not spawn its workers onto this CPU.
-        let _pinned = self.caller_cpu.map(ops::cpus::Pinned::new);
+        let _pinned = self.caller_cpu.map(|cpu| ops::cpus::Pinned::new(&[cpu]));
         // The workers follow the caller's priority as it changes: raised once
         // RTKit answers it, ordinary again once it gives real time up.
         let priority = caller_priority();
@@ -824,11 +800,11 @@ impl Separator {
         unsafe { work(scratch, &job) };
         handoff.finished = true;
         drop(handoff);
-        assert!(
-            !job.failed.load(Ordering::Acquire),
-            "the separator thread failed"
-        );
-        job.late.into_inner()
+        let late = job.late.into_inner();
+        if !(ops::all_finite(&self.h) && ops::all_finite(&self.c)) {
+            out.fill(f32::NAN);
+        }
+        late
     }
 }
 
@@ -898,8 +874,8 @@ impl Drop for Handoff<'_> {
 
 impl Drop for Separator {
     fn drop(&mut self) {
-        // Ended while their threads live, so no grant reaches an id a thread
-        // takes after them.
+        // Ended while their threads live, so the broker asks nothing for an id that
+        // another thread takes after them.
         self.claims.clear();
         for w in self.workers.drain(..) {
             w.mailbox.stop.store(true, Ordering::Release);
@@ -992,10 +968,6 @@ unsafe fn work(me: &mut Scratch, job: &Job) {
     for (p, phase) in ORDER.into_iter().enumerate() {
         let tasks = job.tasks(phase);
         loop {
-            assert!(
-                !job.failed.load(Ordering::Acquire),
-                "another separator thread failed"
-            );
             let task = job.claimed[p].fetch_add(1, Ordering::AcqRel);
             if task >= tasks {
                 break;
@@ -1600,9 +1572,65 @@ mod tests {
             });
             assert!(panicked, "call {call}");
         }
+        // The detector is one task: the thread without it waits for one that
+        // never finishes.
+        sep.rest_absent(true);
+        sep.script_presence(|_| panic!("injected fault"));
+        for call in 0..16 {
+            let panicked = std::thread::scope(|s| {
+                s.spawn(|| sep.frames(&model, &voice, &wav, &mut out))
+                    .join()
+                    .is_err()
+            });
+            assert!(panicked, "call {call}");
+        }
+        sep.rest_absent(false);
         sep.reset();
         sep.frames(&model, &voice, &wav, &mut out);
         assert_eq!(out, want);
+    }
+
+    // An infinite cell gives finite gates and so a finite, wrong mask: the state,
+    // not the output, shows it.
+    #[test]
+    fn infinite_cell_gives_nan_until_reset() {
+        if skipped() {
+            return;
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let wav = synthetic_speech(N_FFT);
+        let mut sep = Separator::new(&model);
+        let mut out = vec![0.0; N_FFT];
+        sep.c[HIDDEN / 2] = f32::INFINITY;
+        for call in 0..2 {
+            sep.frames(&model, &voice, &wav, &mut out);
+            assert!(out.iter().all(|v| v.is_nan()), "call {call}");
+        }
+        sep.reset();
+        sep.frames(&model, &voice, &wav, &mut out);
+        assert!(ops::all_finite(&out));
+    }
+
+    #[test]
+    #[should_panic(expected = "r.end <= self.len")]
+    fn part_past_the_plane_refused() {
+        let mut buffer = [0.0f32; 4];
+        // SAFETY: no other thread uses the plane.
+        unsafe { Plane::new(&mut buffer).part(2..5) };
+    }
+
+    #[test]
+    #[should_panic(expected = "(1..=self.capacity).contains(&k)")]
+    fn audio_past_the_frames_refused() {
+        if skipped() {
+            panic!("(1..=self.capacity).contains(&k)");
+        }
+        let model = synthetic_model();
+        let voice = model.enroll(&synthetic_speech(crate::VOICE_LEN)).unwrap();
+        let wav = synthetic_speech(N_FFT + HOP);
+        let mut out = vec![0.0; N_FFT];
+        Separator::new(&model).frames(&model, &voice, &wav, &mut out);
     }
 
     // A whole-recording separator pins its caller during a call only, so a
@@ -1704,6 +1732,64 @@ mod tests {
         assert_eq!(whole.1, frames);
         assert!(run(2, 5, Some(|_| true)) == whole);
         assert!(run(2, 5, Some(|_| false)) == (vec![0.0; frames * N_FFT], 0));
+    }
+
+    /// Writes what `tools/train_presence.py` learns from: what the presence detector
+    /// hears at each step of each `NAME.mix` of the directory, as f16 in `NAME.act`.
+    #[test]
+    #[ignore = "a training step: needs PRESENCE_SOUNDS, a directory of tools/presence_sounds.py"]
+    fn write_presence_activations() {
+        let sounds = std::env::var_os("PRESENCE_SOUNDS").expect("PRESENCE_SOUNDS is set");
+        let mixes: Vec<_> = std::fs::read_dir(sounds)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "mix"))
+            .collect();
+        assert!(!mixes.is_empty(), "PRESENCE_SOUNDS holds no .mix file");
+        let model = Model::load(&crate::default_model()).unwrap();
+        let read = |path: &std::path::Path| {
+            crate::read_f32le(std::fs::File::open(path).unwrap(), usize::MAX).unwrap()
+        };
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..crate::default_threads() {
+                scope.spawn(|| {
+                    while let Some(path) = mixes.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let voice = model.enroll(&read(&path.with_extension("enr"))).unwrap();
+                        let wav = crate::reflect_pad(&read(path));
+                        let mut sep = Separator::with_threads(&model, 1);
+                        // The blocks past the detector rest.
+                        sep.rest_absent(true);
+                        sep.presence.recorded = Some(Vec::new());
+                        let mut out = vec![0.0; MAX_FRAMES * N_FFT];
+                        let frames = 1 + (wav.len() - N_FFT) / HOP;
+                        for first in (0..frames).step_by(MAX_FRAMES) {
+                            let k = MAX_FRAMES.min(frames - first);
+                            let heard = &wav[first * HOP..][..(k - 1) * HOP + N_FFT];
+                            sep.frames(&model, &voice, heard, &mut out[..k * N_FFT]);
+                        }
+                        let activations = sep.presence.recorded.take().unwrap();
+                        let bytes: Vec<u8> = activations
+                            .iter()
+                            .flat_map(|&v| half(v).to_le_bytes())
+                            .collect();
+                        std::fs::write(path.with_extension("act"), bytes).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    /// The bits of `v` as an f16, rounded toward zero; what is too small gives zero
+    /// and what is too large the largest.
+    fn half(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = (bits >> 16) as u16 & 0x8000;
+        match (bits >> 23 & 0xff) as i32 - 112 {
+            ..=0 => sign,
+            exponent @ 1..=30 => sign | (exponent as u16) << 10 | (bits >> 13) as u16 & 0x3ff,
+            _ => sign | 0x7bff,
+        }
     }
 
     // The frames with the speaker hold the input's share, those without are the

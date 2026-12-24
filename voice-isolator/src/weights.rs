@@ -1,8 +1,9 @@
 //! The checkpoint's tensors as the engine computes with them: every matrix of
-//! the backbone and the band layers as int8 rows ([`Linear`]), the rest in f32.
-//! The backbone's matrices take uint8 activations after a Hadamard rotation
-//! of their inputs, their rows rotated to match; the band layers, whose inputs
-//! are no power of two wide or lose most to 8 bits, take int16.
+//! the backbone, the band encoders and the decoder heads as int8 rows ([`Linear`]),
+//! the rest in f32. The backbone's matrices take uint8 activations, int16 without
+//! AVX-VNNI, after a Hadamard rotation of their inputs, their rows rotated to match;
+//! those of the encoders and heads, whose inputs are no power of two wide or lose
+//! most to 8 bits, take int16.
 
 use crate::{BANDS, CONV, DT_RANK, FFN, INNER, LOOKAHEADS, STATES, WIDTH, band_edges};
 use ops::linear::Linear;
@@ -222,17 +223,13 @@ pub enum Block {
 }
 
 /// A band's encoder (norm over its interleaved real and imaginary parts, then a
-/// projection to a token) and its decoder head.
+/// projection to a token) and the norm its decoder head starts with.
 pub struct Band {
     pub start: usize,
     pub end: usize,
     pub norm: Norm,
     pub encode: Linear,
     pub head_norm: Norm,
-    pub head1: Linear,
-    /// `[bins][4]` outputs: the mask's real and imaginary parts, then the
-    /// residual's.
-    pub head2: Linear,
 }
 
 pub struct Weights {
@@ -242,6 +239,9 @@ pub struct Weights {
     /// `[LOOKAHEADS][WIDTH]`.
     pub lookahead_embedding: Vec<f32>,
     pub blocks: Vec<Block>,
+    /// Each band's decoder head: a hidden layer, then `[bins][4]` outputs, the
+    /// mask's real and imaginary parts and the residual's.
+    pub heads: Vec<[Linear; 2]>,
     /// The decoder's conditioning at its released controls, `1 + scale` and
     /// `shift`.
     pub decoder_scale: Vec<f32>,
@@ -252,9 +252,11 @@ pub struct Weights {
 pub const BLOCK_KINDS: [bool; 7] = [true, false, true, false, true, false, true];
 
 impl Weights {
-    /// The weights, without the blocks unless `backbone`: a GPU holds its own.
+    /// The weights, without the blocks and the heads unless `backbone`: a GPU holds
+    /// its own.
     pub fn load(t: &Tensors, backbone: bool) -> Result<Self, String> {
         let mut bands = Vec::with_capacity(BANDS);
+        let mut heads = Vec::new();
         for (b, (start, end)) in band_edges().into_iter().enumerate() {
             let inputs = 2 * (end - start);
             let bins = end - start;
@@ -264,21 +266,14 @@ impl Weights {
                 norm: Norm::load(t, &format!("encoders.{b}.0"), inputs)?,
                 encode: linear(t, &format!("encoders.{b}.1"), WIDTH, inputs, true)?,
                 head_norm: Norm::load(t, &format!("denoise_decoder.heads.{b}.0"), WIDTH)?,
-                head1: linear(
-                    t,
-                    &format!("denoise_decoder.heads.{b}.1"),
-                    WIDTH,
-                    WIDTH,
-                    true,
-                )?,
-                head2: linear(
-                    t,
-                    &format!("denoise_decoder.heads.{b}.3"),
-                    4 * bins,
-                    WIDTH,
-                    true,
-                )?,
             });
+            if backbone {
+                let layer = |i, outputs| {
+                    let name = format!("denoise_decoder.heads.{b}.{i}");
+                    linear(t, &name, outputs, WIDTH, true)
+                };
+                heads.push([layer(1, WIDTH)?, layer(3, 4 * bins)?]);
+            }
         }
         let mut blocks = Vec::with_capacity(BLOCK_KINDS.len());
         let kinds: &[bool] = if backbone { &BLOCK_KINDS } else { &[] };
@@ -304,6 +299,7 @@ impl Weights {
             band_embedding: t.get("band_embedding", &[BANDS, WIDTH])?,
             lookahead_embedding: t.get("lookahead_embedding.weight", &[LOOKAHEADS.len(), WIDTH])?,
             blocks,
+            heads,
             decoder_scale: conditioned[..WIDTH].iter().map(|s| 1.0 + s).collect(),
             decoder_shift: conditioned[WIDTH..].to_vec(),
         })

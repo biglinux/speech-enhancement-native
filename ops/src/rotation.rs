@@ -15,7 +15,8 @@ use std::sync::OnceLock;
 pub const MAX_LEN: usize = 4096;
 
 /// The sign bit of each value's `D` entry, from a fixed hash of its index, the
-/// same for every length.
+/// same for every length. Part of the bundle format: a file's `.qr` rows are stored
+/// turned by these signs, so another hash makes every installed model noise.
 fn signs() -> &'static [u32; MAX_LEN] {
     static SIGNS: OnceLock<[u32; MAX_LEN]> = OnceLock::new();
     SIGNS.get_or_init(|| {
@@ -72,8 +73,9 @@ pub fn rotate_rows(w: &mut [f32], cols: usize) {
 /// `x` rotated as [`rotate`] does, through `turned`, then quantized into
 /// `out[..x.len()]` as asymmetric uint8, `q = clamp(round(t / scale) + zero, 0,
 /// peak)` over the rotated values `t` before their `1/√n`, rounding half to even;
-/// returns `(scale / √n, zero)`, the scale of the rotated `x`. A range that is
-/// not finite gives a NaN scale, so the product it scales is NaN too.
+/// returns `(scale / √n, zero)`, the scale of the rotated `x`. The scale is
+/// [`crate::quantize_u8`]'s, constant and narrow ranges included, but a range that is
+/// not finite gives a NaN one, so the product it scales is NaN too.
 ///
 /// # Panics
 /// If `x.len()` is not a length [`rotate`] takes, or `turned` or `out` is
@@ -106,10 +108,9 @@ pub fn quantize_rotated(x: &[f32], turned: &mut [f32], out: &mut [u8], peak: u8)
         out.fill(0);
         return (f32::NAN, 0.0);
     }
-    let scale = if hi > lo {
-        (hi - lo) / f32::from(peak)
-    } else {
-        1.0
+    let Some(scale) = crate::quad::uint8_scale(lo, hi, f32::from(peak)) else {
+        out.fill(0);
+        return (0.0, 0.0);
     };
     let zero = (-lo / scale).round();
     let inv = 1.0 / scale;
@@ -131,20 +132,24 @@ fn quantize_scalar(t: &[f32], out: &mut [u8], inv: f32, zero: f32, peak: u8) {
     }
 }
 
+/// Whether vectors of `n` values can be rotated: a power of two from 8 to
+/// [`MAX_LEN`].
+pub(crate) fn takes(n: usize) -> bool {
+    (8..=MAX_LEN).contains(&n) && n.is_power_of_two()
+}
+
 fn check(n: usize) {
-    assert!(
-        (8..=MAX_LEN).contains(&n) && n.is_power_of_two(),
-        "rotate: {n} values"
-    );
+    assert!(takes(n), "rotate: {n} values");
 }
 
 /// `x ← H·D·x`, without the `1/√n`.
 fn turn(x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if crate::simd_levels().fma {
+        let p = x.as_mut_ptr();
         // SAFETY: `simd_levels` found AVX2 and FMA; every caller checked the
         // length.
-        unsafe { turn_avx2(x.as_ptr(), x.as_mut_ptr(), x.len()) };
+        unsafe { turn_avx2(p, p, x.len()) };
         return;
     }
     turn_scalar(x);
@@ -397,6 +402,48 @@ mod tests {
                 assert_eq!(got, (scale / (n as f32).sqrt(), zero), "{n}");
             }
         }
+    }
+
+    /// FNV-1a over the 4096 signs, as the installed bundles were written with.
+    /// Guards: persisted format.
+    #[test]
+    fn signs_keep_the_bundle_format() {
+        let hash = signs().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, s| {
+            (h ^ u64::from(s >> 31)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(hash, 0x6fc0_4337_d5c1_b763);
+    }
+
+    /// One value repeated comes back from its bytes, as it is and turned; a range
+    /// whose scale underflows counts as zero, denormals flushed or not.
+    #[test]
+    fn narrow_ranges_keep_their_value() {
+        let back = |q: u8, (scale, zero): (f32, f32)| (f32::from(q) - zero) * scale;
+        for value in [0.3f32, -0.3, 0.5, 2.0, 0.0, -0.0] {
+            let (x, mut q) = ([value; 16], [9u8; 16]);
+            let scale = crate::quantize_u8(&x, &mut q, 255);
+            for q in q {
+                assert!((back(q, scale) - value).abs() < 1e-6, "{value}: {q}");
+            }
+            // The values whose turn is `value` in every place.
+            let mut turned = [value; 16];
+            unrotate(&mut turned);
+            let scale = quantize_rotated(&turned, &mut [0.0; 16], &mut q, 255);
+            for q in q {
+                assert!((back(q, scale) - value).abs() < 1e-5, "{value} turned");
+            }
+        }
+        let tiny: Vec<f32> = vector(16, 3).iter().map(|v| v * 1e-37).collect();
+        let check = || {
+            let mut q = [9u8; 16];
+            let scale = crate::quantize_u8(&tiny, &mut q, 255);
+            assert_eq!((scale, q), ((0.0, 0.0), [0; 16]));
+            let scale = quantize_rotated(&tiny, &mut [0.0; 16], &mut q, 255);
+            assert_eq!((scale, q), ((0.0, 0.0), [0; 16]));
+        };
+        check();
+        let _denormals = crate::DenormalGuard::new();
+        check();
     }
 
     /// A NaN input gives a NaN scale, so the product it scales says so.
