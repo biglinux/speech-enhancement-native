@@ -3,12 +3,13 @@
 //!
 //! [`Model::load`] reads the release checkpoint (`model.safetensors` of
 //! `arbazsiddiqui/voxlock`) and quantizes its separator to int8 weights with 8-bit
-//! or int16 activations by layer (see `docs/voxlock.md`). [`Model::enroll`] turns a voice sample into a [`Voice`];
-//! [`Separator`] runs the network a few frames at a time, on a worker thread too
-//! that `placement` keeps off the caller's core, and [`isolate`] a whole
-//! call. The cdylib is also the LADSPA plugin, which streams 48 kHz audio
-//! through it; `voice_source` is where its instances get their voice and keep
-//! one they learn.
+//! or int16 activations by layer (see `docs/voxlock.md`). [`Model::enroll`] turns a
+//! voice sample into a [`Voice`]; [`Separator`] runs the network a few frames at a
+//! time, on a worker thread too that `placement` keeps off the caller's core, and
+//! [`isolate`] a whole call. `presence` hears whether the enrolled speaker talks,
+//! `math` is the separator's float math. The cdylib is also the LADSPA plugin, which
+//! streams 48 kHz audio through it (`stream`); `voice_source` is where its instances
+//! get their voice and keep one they learn.
 
 #![expect(
     clippy::needless_range_loop,
