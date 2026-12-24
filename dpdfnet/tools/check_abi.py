@@ -137,6 +137,7 @@ def main() -> None:
         "unsigned_long_size": C.sizeof(C.c_ulong),
     }
     if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

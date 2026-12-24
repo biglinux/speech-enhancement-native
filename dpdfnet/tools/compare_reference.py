@@ -139,6 +139,7 @@ def main() -> None:
         layers=rows,
     )
     if a.report:
+        a.report.parent.mkdir(parents=True, exist_ok=True)
         a.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     raise SystemExit(0 if report["passed"] else 1)
