@@ -86,30 +86,31 @@ impl Team {
             stop: AtomicBool::new(false),
             tids: (0..workers).map(|_| AtomicI32::new(0)).collect(),
         });
-        let threads = (1..=workers)
-            .map(|thread| {
-                let shared = Arc::clone(&shared);
-                std::thread::Builder::new()
-                    .name(name.into())
-                    .spawn(move || {
-                        // Tasks run with denormals flushed, as the numeric
-                        // callers run theirs: a decaying state would otherwise
-                        // slow the worker that met it a hundredfold.
-                        let _denormals = ops::DenormalGuard::new();
-                        // SAFETY: no preconditions.
-                        let tid = unsafe { libc::gettid() };
-                        shared.tids[thread - 1].store(tid, Ordering::Release);
-                        serve(&shared, thread);
-                    })
-                    .expect("start a team thread")
-            })
-            .collect();
-        Self {
+        // Whole before its threads start: if one cannot, the drop stops the others.
+        let mut team = Self {
             shared,
-            threads,
+            threads: Vec::with_capacity(workers),
             priority: None,
             claims: (0..workers).map(|_| None).collect(),
+        };
+        for thread in 1..=workers {
+            let shared = Arc::clone(&team.shared);
+            let handle = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    // Tasks run with denormals flushed, as the numeric
+                    // callers run theirs: a decaying state would otherwise
+                    // slow the worker that met it a hundredfold.
+                    let _denormals = ops::DenormalGuard::new();
+                    // SAFETY: no preconditions.
+                    let tid = unsafe { libc::gettid() };
+                    shared.tids[thread - 1].store(tid, Ordering::Release);
+                    serve(&shared, thread);
+                })
+                .expect("start a team thread");
+            team.threads.push(handle);
         }
+        team
     }
 
     /// Gives the workers the calling thread's real-time priority, or takes
