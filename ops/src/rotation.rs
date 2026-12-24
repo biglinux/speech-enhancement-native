@@ -132,11 +132,14 @@ fn quantize_scalar(t: &[f32], out: &mut [u8], inv: f32, zero: f32, peak: u8) {
     }
 }
 
+/// Whether vectors of `n` values can be rotated: a power of two from 8 to
+/// [`MAX_LEN`].
+pub(crate) fn takes(n: usize) -> bool {
+    (8..=MAX_LEN).contains(&n) && n.is_power_of_two()
+}
+
 fn check(n: usize) {
-    assert!(
-        (8..=MAX_LEN).contains(&n) && n.is_power_of_two(),
-        "rotate: {n} values"
-    );
+    assert!(takes(n), "rotate: {n} values");
 }
 
 /// `x ← H·D·x`, without the `1/√n`.

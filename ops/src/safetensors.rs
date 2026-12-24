@@ -163,14 +163,12 @@ impl Tensors {
     /// `name.scale`. A bundle's unrotated `name.q` is refused by name.
     ///
     /// # Errors
-    /// As [`Tensors::int8`] does.
-    ///
-    /// # Panics
-    /// If the matrix has a column count [`crate::rotation::rotate`] refuses.
+    /// As [`Tensors::int8`] does, and if the matrix has a column count
+    /// [`crate::rotation::rotate`] refuses.
     pub fn int8_rotated(&self, name: &str, shape: &[usize]) -> Result<Int8, String> {
         let (rows, cols) = (shape[0], value_count(name, &shape[1..])?);
-        if cols == 0 {
-            return Err(format!("tensor {name}: a matrix without columns"));
+        if !crate::rotation::takes(cols) {
+            return Err(format!("tensor {name}: rows of {cols} are not rotated"));
         }
         let q_name = format!("{name}.qr");
         if self.index.contains_key(&format!("{name}.q")) {
@@ -511,7 +509,8 @@ mod tests {
     }
 
     /// Rotated rows read from a checkpoint and from the bundle written of it
-    /// are the same bits; a bundle's unrotated rows are refused.
+    /// are the same bits; a bundle's unrotated rows and a width that does not rotate
+    /// are refused.
     #[test]
     fn rotated_rows_round_trip() {
         let w: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) / 4.0).collect();
@@ -543,6 +542,9 @@ mod tests {
         bytes.extend(0.5f32.to_le_bytes());
         let old = Tensors::parse(file(unrotated, &bytes)).unwrap();
         assert!(old.int8_rotated("a", &[1, 8]).is_err());
+        let narrow = r#"{"a":{"dtype":"F32","shape":[1,3],"data_offsets":[0,12]}}"#;
+        let narrow = Tensors::parse(file(narrow, &data[..12])).unwrap();
+        assert!(narrow.int8_rotated("a", &[1, 3]).is_err());
     }
 
     // A bundle's rows are read only as the engine writes them: positive finite
