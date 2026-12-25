@@ -26,7 +26,8 @@ const FADE: usize = 800;
 const MERGE: f32 = 0.6;
 /// Windows a cluster needs to stand for a speaker.
 const BIG: usize = 10;
-/// The least cosine of a known voice to the cluster it claims.
+/// The least cosine of a known voice to the cluster it claims, and to a window
+/// outside every such cluster.
 const CLAIM: f32 = 0.5;
 
 pub struct Diarization {
@@ -243,43 +244,48 @@ fn cos(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Names each embedding by the known voice it is nearest to, or `None` where it
-/// is nearer someone unknown, or, with no big cluster to stand for anyone
-/// unknown (a recording too short), less like the voice than [`CLAIM`]. The
-/// embeddings are clustered first; each known voice claims the big cluster
-/// most like it, and every other big cluster stands for an unknown speaker,
-/// however close to a known voice: with each window taking its nearest known
-/// voice, an AMI speaker not enrolled passed in a track at 0 dB.
+/// is nearer someone unknown, or, outside the clusters the known voices claim,
+/// less like the voice than [`CLAIM`]: a guest too brief for a big cluster has
+/// nothing else to stand for them. The embeddings are clustered first; each
+/// known voice claims the big cluster most like it, and every other big cluster
+/// stands for an unknown speaker, however close to a known voice: with each
+/// window taking its nearest known voice, an AMI speaker not enrolled passed in
+/// a track at 0 dB.
 fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usize>> {
-    let present: Vec<&Embedding> = embeddings.iter().flatten().collect();
-    let clusters = cluster(&present);
-    let big: Vec<&Vec<f32>> = clusters
+    let (at, present): (Vec<usize>, Vec<&Embedding>) = embeddings
         .iter()
-        .filter(|(_, n)| *n >= BIG)
-        .map(|(c, _)| c)
-        .collect();
+        .enumerate()
+        .filter_map(|(i, e)| Some((i, e.as_ref()?)))
+        .unzip();
+    let mut big = cluster(&present);
+    big.retain(|(_, members)| members.len() >= BIG);
     let mut claimed = vec![false; big.len()];
     for v in known {
-        let best = (0..big.len()).max_by(|&i, &j| cos(v, big[i]).total_cmp(&cos(v, big[j])));
-        if let Some(i) = best.filter(|&i| cos(v, big[i]) >= CLAIM) {
+        let best = (0..big.len()).max_by(|&i, &j| cos(v, &big[i].0).total_cmp(&cos(v, &big[j].0)));
+        if let Some(i) = best.filter(|&i| cos(v, &big[i].0) >= CLAIM) {
             claimed[i] = true;
         }
     }
-    let unknown: Vec<&Vec<f32>> = big
-        .iter()
-        .zip(&claimed)
-        .filter(|(_, c)| !**c)
-        .map(|(b, _)| *b)
-        .collect();
+    let mut unknown: Vec<&[f32]> = Vec::new();
+    let mut in_claimed = vec![false; embeddings.len()];
+    for ((centroid, members), claimed) in big.iter().zip(claimed) {
+        if claimed {
+            members.iter().for_each(|&m| in_claimed[at[m]] = true);
+        } else {
+            unknown.push(centroid);
+        }
+    }
     embeddings
         .iter()
-        .map(|e| {
+        .zip(in_claimed)
+        .map(|(e, in_claimed)| {
             let e = e.as_ref()?;
             let (best, sim) = known
                 .iter()
                 .enumerate()
                 .map(|(i, v)| (i, cos(e, v)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))?;
-            let floor = if big.is_empty() { CLAIM } else { f32::MIN };
+            let floor = if in_claimed { f32::MIN } else { CLAIM };
             let stranger = unknown.iter().map(|u| cos(e, u)).fold(floor, f32::max);
             (sim >= stranger).then_some(best)
         })
@@ -288,17 +294,20 @@ fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usi
 
 /// Centroid-linkage agglomerative clustering on cosine, merging while two
 /// clusters' centroids score [`MERGE`] or more: each cluster's unit centroid and
-/// size.
-fn cluster(embeddings: &[&Embedding]) -> Vec<(Vec<f32>, usize)> {
+/// the indices of its embeddings.
+fn cluster(embeddings: &[&Embedding]) -> Vec<(Vec<f32>, Vec<usize>)> {
     let unit = |v: &[f32]| {
         let norm = cos(v, v).sqrt();
         v.iter().map(|x| x / norm).collect::<Vec<f32>>()
     };
-    let mut sums: Vec<Option<(Vec<f32>, usize)>> =
-        embeddings.iter().map(|e| Some((e.to_vec(), 1))).collect();
+    let mut sums: Vec<Option<(Vec<f32>, Vec<usize>)>> = embeddings
+        .iter()
+        .enumerate()
+        .map(|(i, e)| Some((e.to_vec(), vec![i])))
+        .collect();
     let mut centroids: Vec<Vec<f32>> = embeddings.iter().map(|e| e.to_vec()).collect();
     // Each cluster's nearest other cluster, recomputed when it changes.
-    let nearest = |i: usize, centroids: &[Vec<f32>], sums: &[Option<(Vec<f32>, usize)>]| {
+    let nearest = |i: usize, centroids: &[Vec<f32>], sums: &[Option<(Vec<f32>, Vec<usize>)>]| {
         (0..centroids.len())
             .filter(|&j| j != i && sums[j].is_some())
             .map(|j| (cos(&centroids[i], &centroids[j]), j))
@@ -315,10 +324,10 @@ fn cluster(embeddings: &[&Embedding]) -> Vec<(Vec<f32>, usize)> {
         .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
         .filter(|(_, (sim, _))| *sim >= MERGE)
     {
-        let (sj, nj) = sums[j].take().expect("a live cluster");
-        let (si, ni) = sums[i].as_mut().expect("a live cluster");
+        let (sj, mut mj) = sums[j].take().expect("a live cluster");
+        let (si, mi) = sums[i].as_mut().expect("a live cluster");
         si.iter_mut().zip(&sj).for_each(|(a, b)| *a += b);
-        *ni += nj;
+        mi.append(&mut mj);
         centroids[i] = unit(si);
         near[j] = None;
         near[i] = nearest(i, &centroids, &sums);
@@ -336,7 +345,7 @@ fn cluster(embeddings: &[&Embedding]) -> Vec<(Vec<f32>, usize)> {
     }
     sums.into_iter()
         .zip(centroids)
-        .filter_map(|(s, c)| s.map(|(_, n)| (c, n)))
+        .filter_map(|(s, c)| s.map(|(_, members)| (c, members)))
         .collect()
 }
 
@@ -478,6 +487,16 @@ mod tests {
             let found = diarize(&model, std::slice::from_ref(&voice), &[&sample], &audio, 2);
             assert!(found.is_err(), "{wrong}");
         }
+    }
+
+    /// A guest too brief for a big cluster of their own, unlike the only voice enrolled.
+    #[test]
+    fn brief_guest_stays_unnamed() {
+        let mut all: Vec<Option<Embedding>> = around(0, 12, 1).into_iter().map(Some).collect();
+        all.extend(around(1, 3, 2).into_iter().map(Some));
+        let names = name(&[around(0, 1, 9)[0]], &all);
+        assert!(names[..12].iter().all(|n| *n == Some(0)));
+        assert!(names[12..].iter().all(Option::is_none));
     }
 
     // A speaker nobody enrolled keeps no name, even beside the enrolled ones.
