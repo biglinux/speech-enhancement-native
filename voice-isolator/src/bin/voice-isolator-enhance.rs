@@ -85,10 +85,7 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Work>, Stri
 
 fn run(work: Work) -> Result<(), String> {
     match work {
-        Work::NameDevice => {
-            println!("{}", voice_isolator::vulkan_device()?);
-            Ok(())
-        }
+        Work::NameDevice => ops::args::print_line(&voice_isolator::vulkan_device()?),
         Work::Enhance(options) => enhance(&options),
     }
 }
