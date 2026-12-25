@@ -76,7 +76,7 @@ fn unwritable_help_is_no_panic() {
 /// Guards: contract: the exit status and what stderr or stdout says.
 #[test]
 fn arguments_decide_the_status() {
-    let cases: [(&str, &str, i32, &str); 16] = [
+    let cases: [(&str, &str, i32, &str); 17] = [
         (BUNDLE, "--help", 0, "usage"),
         (BUNDLE, "", 2, "CHECKPOINT and OUT"),
         (
@@ -107,6 +107,12 @@ fn arguments_decide_the_status() {
             "--out /proc/none --voice ana=/dev/null",
             1,
             "/proc/none",
+        ),
+        (
+            DIARIZE,
+            "--out /proc/self --voice ana=/dev/null",
+            1,
+            "/proc/self",
         ),
     ];
     for (tool, args, status, says) in cases {

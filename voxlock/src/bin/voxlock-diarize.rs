@@ -5,8 +5,7 @@
 //!     voxlock-diarize --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -79,7 +78,12 @@ fn diarize(options: Options) -> Result<(), String> {
         .iter()
         .map(|(_, file)| voxlock::read_voice(file))
         .collect::<Result<Vec<_>, _>>()?;
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // Tried before the recording is read, since the tracks come after the long work.
+    let probe = out.join(format!(".voxlock-diarize.{}", std::process::id()));
+    std::fs::create_dir_all(&out)
+        .and_then(|()| File::create_new(&probe))
+        .and_then(|_| std::fs::remove_file(&probe))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
     let audio = voxlock::read_f32le(std::io::stdin().lock(), usize::MAX)
         .map_err(|e| format!("stdin: {e}"))?;
     if audio.is_empty() {
@@ -91,38 +95,17 @@ fn diarize(options: Options) -> Result<(), String> {
         .zip(&voices)
         .map(|(s, (name, _))| model.enroll(s).map_err(|e| format!("{name}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    // Opened before the long work, so that a folder that takes no files fails first.
-    let create = |name: &str| {
-        let path = out.join(name);
-        match File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-        {
-            Ok(file) => Ok((path, file)),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
-    };
-    let track_files = voices
-        .iter()
-        .map(|(name, _)| create(&format!("{name}.f32")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let table_file = create("turns.tsv")?;
     let refs: Vec<&[f32]> = samples.iter().map(Vec::as_slice).collect();
     let d = voxlock::diarize::diarize(&model, &enrolled, &refs, &audio, threads)?;
-    let write = |(path, mut file): (PathBuf, File), bytes: &[u8]| {
-        file.set_len(0)
-            .and_then(|()| file.write_all(bytes))
-            .map_err(|e| format!("{}: {e}", path.display()))
+    let write = |path: &Path, bytes: &[u8]| {
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     };
     let mut turns = Vec::new();
     // The last frame may reach past the end.
     let secs = |g: usize| (g * voxlock::diarize::FRAME).min(audio.len()) as f64 / 16000.0;
-    let found = track_files.into_iter().zip(d.tracks.iter().zip(&d.talks));
-    for ((name, _), (file, (track, talks))) in voices.iter().zip(found) {
+    for ((name, _), (track, talks)) in voices.iter().zip(d.tracks.iter().zip(&d.talks)) {
         let bytes: Vec<u8> = track.iter().flat_map(|v| v.to_le_bytes()).collect();
-        write(file, &bytes)?;
+        write(&out.join(format!("{name}.f32")), &bytes)?;
         let mut g = 0;
         while g < talks.len() {
             if !talks[g] {
@@ -141,7 +124,7 @@ fn diarize(options: Options) -> Result<(), String> {
         .iter()
         .map(|(a, b, name)| format!("{name}\t{a:.2}\t{b:.2}\n"))
         .collect();
-    write(table_file, table.as_bytes())
+    write(&out.join("turns.tsv"), table.as_bytes())
 }
 
 fn main() -> ExitCode {
