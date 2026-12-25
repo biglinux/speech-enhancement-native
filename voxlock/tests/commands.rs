@@ -42,6 +42,37 @@ fn bad_sample_is_the_calls() {
     assert!(said.contains("the call holds NaN at sample 7"), "{said}");
 }
 
+/// Guards: contract: a failed producer before the pipe is no silent recording.
+#[test]
+fn empty_recording_is_refused() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let voice = dir.join("empty-recording-voice.f32");
+    let tracks = dir.join("empty-recording-tracks");
+    let sample: Vec<u8> = (0..3 * 16_000).flat_map(|_| 0.1f32.to_le_bytes()).collect();
+    std::fs::write(&voice, sample).expect("the voice is written");
+    let args = format!("--voice ana={} --out {}", voice.display(), tracks.display());
+    let (code, output) = run(DIARIZE, &args);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("stdin holds no audio"), "{output}");
+}
+
+/// Guards: recovery: a reader that left early ends the help quietly, a full disk is reported.
+#[test]
+fn unwritable_help_is_no_panic() {
+    let full = std::fs::File::create("/dev/full").expect("/dev/full opens");
+    let (reader, closed) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    for (stdout, status) in [(Stdio::from(full), 1), (Stdio::from(closed), 0)] {
+        let out = Command::new(ISOLATE)
+            .arg("--help")
+            .stdout(stdout)
+            .output()
+            .expect("the command runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{said}");
+    }
+}
+
 /// Guards: contract: the exit status and what stderr or stdout says.
 #[test]
 fn arguments_decide_the_status() {
