@@ -1,4 +1,5 @@
 //! The commands' arguments: what they refuse, and with which status.
+use std::ffi::OsStr;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -8,9 +9,9 @@ const DIARIZE: &str = env!("CARGO_BIN_EXE_voxlock-diarize");
 
 /// The exit status and the output of `tool` with `args` and no input, where the
 /// default model does not exist.
-fn run(tool: &str, args: &str) -> (i32, String) {
+fn run(tool: &str, args: impl IntoIterator<Item: AsRef<OsStr>>) -> (i32, String) {
     let out = Command::new(tool)
-        .args(args.split_whitespace())
+        .args(args)
         .env("VOXLOCK_NATIVE_MODEL", "/nonexistent/model")
         .stdin(Stdio::null())
         .output()
@@ -42,10 +43,48 @@ fn bad_sample_is_the_calls() {
     assert!(said.contains("the call holds NaN at sample 7"), "{said}");
 }
 
+/// Guards: contract: a failed producer before the pipe is no silent recording.
+#[test]
+fn empty_recording_is_refused() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let voice = dir.join("empty-recording-voice.f32");
+    let tracks = dir.join("empty-recording-tracks");
+    let sample: Vec<u8> = (0..3 * 16_000).flat_map(|_| 0.1f32.to_le_bytes()).collect();
+    std::fs::write(&voice, sample).expect("the voice is written");
+    let mut named = std::ffi::OsString::from("ana=");
+    named.push(&voice);
+    let args = [
+        "--voice".as_ref(),
+        named.as_os_str(),
+        "--out".as_ref(),
+        tracks.as_os_str(),
+    ];
+    let (code, output) = run(DIARIZE, args);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("stdin holds no audio"), "{output}");
+}
+
+/// Guards: recovery: a reader that left early ends the help quietly, a full disk is reported.
+#[test]
+fn unwritable_help_is_no_panic() {
+    let full = std::fs::File::create("/dev/full").expect("/dev/full opens");
+    let (reader, closed) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    for (stdout, status) in [(Stdio::from(full), 1), (Stdio::from(closed), 0)] {
+        let out = Command::new(ISOLATE)
+            .arg("--help")
+            .stdout(stdout)
+            .output()
+            .expect("the command runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{said}");
+    }
+}
+
 /// Guards: contract: the exit status and what stderr or stdout says.
 #[test]
 fn arguments_decide_the_status() {
-    let cases: [(&str, &str, i32, &str); 16] = [
+    let cases: [(&str, &str, i32, &str); 17] = [
         (BUNDLE, "--help", 0, "usage"),
         (BUNDLE, "", 2, "CHECKPOINT and OUT"),
         (
@@ -77,9 +116,15 @@ fn arguments_decide_the_status() {
             1,
             "/proc/none",
         ),
+        (
+            DIARIZE,
+            "--out /proc/self --voice ana=/dev/null",
+            1,
+            "/proc/self",
+        ),
     ];
     for (tool, args, status, says) in cases {
-        let (code, output) = run(tool, args);
+        let (code, output) = run(tool, args.split_whitespace());
         assert_eq!(code, status, "{tool} {args}: {output}");
         assert!(output.contains(says), "{tool} {args}: {output}");
     }

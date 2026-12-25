@@ -3,6 +3,7 @@
 use std::env::ArgsOs;
 use std::ffi::OsString;
 use std::fmt::Display;
+use std::io::{ErrorKind, Write};
 use std::ops::RangeInclusive;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -35,27 +36,36 @@ pub fn number<T: FromStr + PartialOrd + Display>(
         })
 }
 
+/// Writes `text` and a line end to stdout. A reader that left early, as `head`
+/// does, is no error.
+///
+/// # Errors
+/// When stdout takes no more for another reason, such as a full disk.
+pub fn print_line(text: &str) -> Result<(), String> {
+    match writeln!(std::io::stdout(), "{text}") {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("stdout: {e}")),
+        _ => Ok(()),
+    }
+}
+
 /// Runs `tool` on this process's arguments: `parse` gives the options, `None` for
 /// `--help`, or what is wrong with them. The status is 0 after `work` or the help,
-/// 1 when `work` fails and 2 for a usage error.
+/// 1 when either fails and 2 for a usage error.
 pub fn run<O>(
     tool: &str,
     usage: &str,
     parse: impl FnOnce(&mut std::iter::Skip<ArgsOs>) -> Result<Option<O>, String>,
     work: impl FnOnce(O) -> Result<(), String>,
 ) -> ExitCode {
-    let options = match parse(&mut std::env::args_os().skip(1)) {
-        Ok(Some(options)) => options,
-        Ok(None) => {
-            println!("{usage}");
-            return ExitCode::SUCCESS;
-        }
+    let done = match parse(&mut std::env::args_os().skip(1)) {
+        Ok(Some(options)) => work(options),
+        Ok(None) => print_line(usage),
         Err(message) => {
             eprintln!("{tool}: {message}\nTry '{tool} --help'.");
             return ExitCode::from(2);
         }
     };
-    match work(options) {
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{tool}: {message}");

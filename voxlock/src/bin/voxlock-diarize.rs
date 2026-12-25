@@ -4,6 +4,8 @@
 //! ffmpeg -i meeting.m4a -ar 16000 -ac 1 -f f32le - |
 //!     voxlock-diarize --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -66,6 +68,19 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Options>, S
     }))
 }
 
+/// Makes and removes a file in `dir`. A name already there is left alone: it can
+/// be another user's link.
+fn try_writing(dir: &Path) -> std::io::Result<()> {
+    let mut k = 0u32;
+    loop {
+        let probe = dir.join(format!(".voxlock-diarize.{k}"));
+        match File::create_new(&probe) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => k += 1,
+            made => return made.and_then(|_| std::fs::remove_file(&probe)),
+        }
+    }
+}
+
 fn diarize(options: Options) -> Result<(), String> {
     let Options {
         model,
@@ -77,9 +92,15 @@ fn diarize(options: Options) -> Result<(), String> {
         .iter()
         .map(|(_, file)| voxlock::read_voice(file))
         .collect::<Result<Vec<_>, _>>()?;
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // Tried before the recording is read, since the tracks come after the long work.
+    std::fs::create_dir_all(&out)
+        .and_then(|()| try_writing(&out))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
     let audio = voxlock::read_f32le(std::io::stdin().lock(), usize::MAX)
         .map_err(|e| format!("stdin: {e}"))?;
+    if audio.is_empty() {
+        return Err("stdin holds no audio".into());
+    }
     let model = voxlock::Model::load_with_embeddings(&model)?;
     let enrolled = samples
         .iter()
@@ -92,7 +113,8 @@ fn diarize(options: Options) -> Result<(), String> {
         std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     };
     let mut turns = Vec::new();
-    let secs = |g: usize| (g * voxlock::diarize::FRAME) as f64 / 16000.0;
+    // The last frame may reach past the end.
+    let secs = |g: usize| (g * voxlock::diarize::FRAME).min(audio.len()) as f64 / 16000.0;
     for ((name, _), (track, talks)) in voices.iter().zip(d.tracks.iter().zip(&d.talks)) {
         let bytes: Vec<u8> = track.iter().flat_map(|v| v.to_le_bytes()).collect();
         write(&out.join(format!("{name}.f32")), &bytes)?;

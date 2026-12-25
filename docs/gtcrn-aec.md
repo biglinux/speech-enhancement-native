@@ -155,6 +155,9 @@ The GRUs stay f32. Together they are about 5% of the time; int8 would save about
   asks for blocks of 768 samples (`768/48000`) but accepts any block size,
   and the output is the same sample for sample whatever the block size:
   every decision happens on the pipeline's own hop and block boundaries.
+- Quantum: `module-echo-cancel` works in the plugin's blocks and leaves holes in the
+  microphone when the graph's quantum is above 768. Set `node.force-quantum = 768` in
+  its `capture.props` and `source.props` where the graph can run above that.
 - Properties: `gtcrn.model` sets the model path, default
   `/usr/share/gtcrn-aec-native/localvqe-pi-aec-v1-49k-f32.gguf`. A model that
   cannot be read or does not match the shipped model's tensors fails `init`

@@ -111,7 +111,8 @@ project is not affiliated with or endorsed by the upstream authors.
    matrix (ops/src/rotation.rs), every other tensor and the metadata unchanged
    (voice-isolator/src/lib.rs, write_bundle). The engine also reads the
    checkpoint itself and quantizes it the same way as it loads. Third-party
-   datasets used to train the model are credited in the upstream NOTICE.
+   datasets used to train the model are credited in the upstream NOTICE, copied
+   as voice-isolator/NOTICE-Inworld and installed by voice-isolator-native.
 
 9. Speaker presence detector
    Part of this repository's VoxLock engine, under the repository's license
