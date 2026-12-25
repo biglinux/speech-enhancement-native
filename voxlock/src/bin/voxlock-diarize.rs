@@ -68,6 +68,19 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Option<Options>, S
     }))
 }
 
+/// Makes and removes a file in `dir`. A name already there is left alone: it can
+/// be another user's link.
+fn try_writing(dir: &Path) -> std::io::Result<()> {
+    let mut k = 0u32;
+    loop {
+        let probe = dir.join(format!(".voxlock-diarize.{k}"));
+        match File::create_new(&probe) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => k += 1,
+            made => return made.and_then(|_| std::fs::remove_file(&probe)),
+        }
+    }
+}
+
 fn diarize(options: Options) -> Result<(), String> {
     let Options {
         model,
@@ -80,14 +93,8 @@ fn diarize(options: Options) -> Result<(), String> {
         .map(|(_, file)| voxlock::read_voice(file))
         .collect::<Result<Vec<_>, _>>()?;
     // Tried before the recording is read, since the tracks come after the long work.
-    let probe = out.join(format!(".voxlock-diarize.{}", std::process::id()));
     std::fs::create_dir_all(&out)
-        .and_then(|()| match File::create_new(&probe) {
-            Ok(_) => std::fs::remove_file(&probe),
-            // Left by an interrupted run, or another user's link: not ours to touch.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e),
-        })
+        .and_then(|()| try_writing(&out))
         .map_err(|e| format!("{}: {e}", out.display()))?;
     let audio = voxlock::read_f32le(std::io::stdin().lock(), usize::MAX)
         .map_err(|e| format!("stdin: {e}"))?;
