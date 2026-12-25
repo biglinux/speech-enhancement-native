@@ -42,8 +42,7 @@ pub fn number<T: FromStr + PartialOrd + Display>(
 /// # Errors
 /// When stdout takes no more for another reason, such as a full disk.
 pub fn print_line(text: &str) -> Result<(), String> {
-    let mut stdout = std::io::stdout().lock();
-    match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+    match writeln!(std::io::stdout(), "{text}") {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("stdout: {e}")),
         _ => Ok(()),
     }
