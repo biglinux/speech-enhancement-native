@@ -80,7 +80,7 @@ only appended, so existing indices stay valid.
 | Silence floor 60 Hz … 16 kHz (dB) | -200 | Optional per-band floor the output must exceed to leave silence; -200 disables it. |
 | Voice gate depth (dB) | 40 | Attenuation while the detector hears no speech ([voice gate](#voice-gate)); 0 is off, 60 or more mutes. On, it raises the latency to 66 ms. The depth follows live changes while the gate is on, 0 included; turning the gate on, and the latency either way, wait for the next activation. |
 | latency (output) | | The current input-to-output delay in samples: 1919 without the voice gate, 3168 with it. |
-| Voice detector (0 Silero, 1 FireRedVAD) | 0 | The voice gate's detector. Read when the plugin starts running, like the gate. |
+| Voice detector (0 Silero, 1 FireRedVAD) | 0 | The voice gate's detector. Read when the plugin starts running. |
 | Voice sensitivity (1 sensitive, 3 normal, 5 strict) | 3 | The speech probability that opens the voice gate ([voice gate](#voice-gate)): 1 opens on the faintest voice and lets more noise through, 5 only on a clear voice. Follows live changes. |
 
 The two skip thresholds default to 40 dB, the top of their range, so no stage

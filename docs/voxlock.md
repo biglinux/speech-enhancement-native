@@ -549,7 +549,7 @@ windows covering it, as pyannote does. A track is the recording itself where
 its speaker talks alone, VoxLock's extraction, with 1 s of lead-in, where they
 talk over someone, and silence elsewhere; `turns.tsv` lists each turn. On two
 AMI test meetings, with 4 s of each speaker as their sample, on 8 threads of the
-5700U:
+5700U, without that least cosine:
 
 | Meeting | Speakers | Missed | False alarm | Confusion | Diarization error | Time |
 |---|---|---|---|---|---|---|
@@ -573,9 +573,11 @@ and her speech passed in that track at 0.0 dB.
 Someone not enrolled who talks too little for a cluster of their own can still pass
 as an enrolled voice like theirs. An 8 s guest in a minute of one enrolled man was
 left out of his track for four voices of six and kept for two; without the least
-cosine, all six were in it, and the diarization error of three AMI meetings moved by
--0.5 to +0.7 points with it. In TS3003a, where one cluster holds all four speakers,
-enrolling only the three quiet ones gives them the 760 s in which the fourth talks.
+cosine, all six were in it. In a scoring apart from the table's, the least cosine
+moved the diarization error from 22.9% to 23.6% on ES2004a, from 23.5% to 23.0% on
+IS1009a and from 16.9% to 17.2% on TS3003a. In TS3003a, where one cluster holds all
+four speakers, enrolling only the three quiet ones gives them the 760 s in which the
+fourth talks.
 
 Live, only VoxLock fits. The segmentation needs 10 s windows and a
 bidirectional LSTM, and an embedding needs about 1.5 s of speech: over 1.5 s
