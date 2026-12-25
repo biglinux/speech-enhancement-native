@@ -244,20 +244,11 @@ fn cos(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Names each embedding by the known voice it is nearest to, or `None` where it
-/// is nearer someone unknown, or, outside the clusters the known voices claim,
+/// is nearer a big cluster no known voice claims, or, outside the claimed ones,
 /// less like the voice than [`CLAIM`]: a guest too brief for a big cluster has
-/// nothing else to stand for them. The embeddings are clustered first; each
-/// known voice claims the big cluster most like it, and every other big cluster
-/// stands for an unknown speaker, however close to a known voice: with each
-/// window taking its nearest known voice, an AMI speaker not enrolled passed in
-/// a track at 0 dB.
+/// nothing else to stand for them.
 fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usize>> {
-    let (at, present): (Vec<usize>, Vec<&Embedding>) = embeddings
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| Some((i, e.as_ref()?)))
-        .unzip();
-    let mut big = cluster(&present);
+    let mut big = cluster(embeddings);
     big.retain(|(_, members)| members.len() >= BIG);
     let mut claimed = vec![false; big.len()];
     for v in known {
@@ -270,7 +261,7 @@ fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usi
     let mut in_claimed = vec![false; embeddings.len()];
     for ((centroid, members), claimed) in big.iter().zip(claimed) {
         if claimed {
-            members.iter().for_each(|&m| in_claimed[at[m]] = true);
+            members.iter().for_each(|&m| in_claimed[m] = true);
         } else {
             unknown.push(centroid);
         }
@@ -295,7 +286,7 @@ fn name(known: &[Embedding], embeddings: &[Option<Embedding>]) -> Vec<Option<usi
 /// Centroid-linkage agglomerative clustering on cosine, merging while two
 /// clusters' centroids score [`MERGE`] or more: each cluster's unit centroid and
 /// the indices of its embeddings.
-fn cluster(embeddings: &[&Embedding]) -> Vec<(Vec<f32>, Vec<usize>)> {
+fn cluster(embeddings: &[Option<Embedding>]) -> Vec<(Vec<f32>, Vec<usize>)> {
     let unit = |v: &[f32]| {
         let norm = cos(v, v).sqrt();
         v.iter().map(|x| x / norm).collect::<Vec<f32>>()
@@ -303,9 +294,9 @@ fn cluster(embeddings: &[&Embedding]) -> Vec<(Vec<f32>, Vec<usize>)> {
     let mut sums: Vec<Option<(Vec<f32>, Vec<usize>)>> = embeddings
         .iter()
         .enumerate()
-        .map(|(i, e)| Some((e.to_vec(), vec![i])))
+        .filter_map(|(i, e)| e.map(|e| Some((e.to_vec(), vec![i]))))
         .collect();
-    let mut centroids: Vec<Vec<f32>> = embeddings.iter().map(|e| e.to_vec()).collect();
+    let mut centroids: Vec<Vec<f32>> = embeddings.iter().flatten().map(|e| e.to_vec()).collect();
     // Each cluster's nearest other cluster, recomputed when it changes.
     let nearest = |i: usize, centroids: &[Vec<f32>], sums: &[Option<(Vec<f32>, Vec<usize>)>]| {
         (0..centroids.len())
@@ -367,19 +358,6 @@ fn smooth(g: &[f32]) -> Vec<f32> {
 mod tests {
     use super::*;
     use crate::tests::{skipped, synthetic_embedder, synthetic_speech};
-
-    /// A recording too short for any big cluster names a window only as like
-    /// the enrolled voice as a claimed cluster must be: another speaker's stays
-    /// unnamed, the enrolled one's is named.
-    #[test]
-    fn short_recording_names_only_the_voice() {
-        let mut voice = [0.0f32; crate::EMBEDDING];
-        voice[0] = 1.0;
-        let mut other = [0.0f32; crate::EMBEDDING];
-        other[1] = 1.0;
-        let named = name(&[voice], &[Some(voice), Some(other), None]);
-        assert_eq!(named, [Some(0), None, None]);
-    }
 
     /// `n` unit vectors scattered around axis `axis`, deterministically.
     fn around(axis: usize, n: usize, seed: u32) -> Vec<Embedding> {
@@ -489,14 +467,24 @@ mod tests {
         }
     }
 
-    /// A guest too brief for a big cluster of their own, unlike the only voice enrolled.
+    /// The unit vector `degrees` away from the voice enrolled at 0.
+    fn turned(degrees: f32) -> Embedding {
+        let mut v = [0.0; crate::EMBEDDING];
+        (v[1], v[0]) = degrees.to_radians().sin_cos();
+        v
+    }
+
+    /// The window at 75 degrees is less like the voice than `CLAIM`, and in the
+    /// cluster the voice claims.
     #[test]
     fn brief_guest_stays_unnamed() {
-        let mut all: Vec<Option<Embedding>> = around(0, 12, 1).into_iter().map(Some).collect();
-        all.extend(around(1, 3, 2).into_iter().map(Some));
-        let names = name(&[around(0, 1, 9)[0]], &all);
-        assert!(names[..12].iter().all(|n| *n == Some(0)));
-        assert!(names[12..].iter().all(Option::is_none));
+        let mut all = vec![Some(turned(45.0)); 12];
+        all.extend([Some(turned(75.0)), None, Some(turned(120.0))]);
+        let mut expected = vec![Some(0); 13];
+        expected.extend([None, None]);
+        assert_eq!(name(&[turned(0.0)], &all), expected);
+        let short = [Some(turned(0.0)), Some(turned(90.0))];
+        assert_eq!(name(&[turned(0.0)], &short), [Some(0), None]);
     }
 
     // A speaker nobody enrolled keeps no name, even beside the enrolled ones.
