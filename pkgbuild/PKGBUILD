@@ -158,5 +158,7 @@ package_voice-isolator-native() {
     install -Dm644 "${srcdir}/voice-isolator-model.safetensors" \
         "${pkgdir}/usr/share/voice-isolator-native/model.safetensors"
     _licenses
+    install -Dm644 voice-isolator/NOTICE-Inworld \
+        "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE-Inworld"
     _detector_licenses
 }
