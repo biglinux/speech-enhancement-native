@@ -17,6 +17,8 @@ plain labels: the worker keeps time.
 | `voice_isolator_native_deferred`, `voice_isolator_vulkan_deferred` | 40 ms | the largest host block + 80 ms |
 | `voice_isolator_native_deferred_20ms` | 20 ms | the largest host block + 40 ms |
 
+- **Host block.** At most 32768 samples: the queues hold 131072 samples for all of a
+  label's channels, and longer blocks lose sound.
 - **Late worker.** The delay grows while the worker is behind, by up to about 200 ms;
   past that the oldest sound is skipped, never played. It returns to its
   starting value in quiet stretches, once the worker has kept up through 5 s of

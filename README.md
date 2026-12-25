@@ -36,7 +36,7 @@ sudo pacman -S deepfilternet3-native
 | | The same model over whole recordings | `/usr/bin/voice-isolator-enhance` | |
 
 - **Input.** Every plugin takes mono at 48 kHz (the limiter 8 to 384 kHz) in host
-  blocks of any size.
+  blocks of any size, up to 32768 samples for a `_deferred` label.
 - **CPU.** They run on any x86-64 CPU, except VoxLock and the Voice Isolator, which
   need AVX2 and FMA.
 - **Limiter.** It holds peaks under `Ceiling (dB)` (-20 to 0, default -5), looks

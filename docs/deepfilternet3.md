@@ -70,7 +70,7 @@ only appended, so existing indices stay valid.
 
 | Port | Default | Effect |
 |---|---:|---|
-| Attenuation Limit (dB) | 100 | Maximum noise reduction. 0 passes the input through. |
+| Attenuation Limit (dB) | 100 | Maximum noise reduction. 0 leaves the noise; the voice gate and the startup mute still act. |
 | Min SNR gate (dB) | -10 | Below this estimated SNR a frame is treated as noise only. |
 | Skip-all SNR (dB) | 40 | Above this SNR the enhancement stages are skipped. |
 | Skip-DF SNR (dB) | 40 | Above this SNR only the deep filter is skipped. |
@@ -78,7 +78,7 @@ only appended, so existing indices stay valid.
 | Post filter beta | 0 | DeepFilterNet post-filter strength; 0 is off. |
 | Startup mute (ms) | 1000 | Output muted while the model state settles. Set 0 for file processing. |
 | Silence floor 60 Hz … 16 kHz (dB) | -200 | Optional per-band floor the output must exceed to leave silence; -200 disables it. |
-| Voice gate depth (dB) | 40 | Attenuation while the detector hears no speech ([voice gate](#voice-gate)); 0 is off, 60 or more mutes. On, it raises the latency to 66 ms. Read when the plugin starts running; switching it on or off takes effect at the next activation. |
+| Voice gate depth (dB) | 40 | Attenuation while the detector hears no speech ([voice gate](#voice-gate)); 0 is off, 60 or more mutes. On, it raises the latency to 66 ms. The depth follows live changes while the gate is on, 0 included; turning the gate on, and the latency either way, wait for the next activation. |
 | latency (output) | | The current input-to-output delay in samples: 1919 without the voice gate, 3168 with it. |
 | Voice detector (0 Silero, 1 FireRedVAD) | 0 | The voice gate's detector. Read when the plugin starts running, like the gate. |
 | Voice sensitivity (1 sensitive, 3 normal, 5 strict) | 3 | The speech probability that opens the voice gate ([voice gate](#voice-gate)): 1 opens on the faintest voice and lets more noise through, 5 only on a clear voice. Follows live changes. |
@@ -111,7 +111,7 @@ is the same for both, and so is the latency.
 
 - A FireRedVAD chunk takes its most confident 10 ms frame. A decision covers
   32 ms of input, and each sample is gated by the decision about its own chunk
-  and the chunks up to 32 ms after it, so word onsets are kept.
+  and the chunks up to 32 ms after it, so most word onsets are kept.
 - The output is delayed until those decisions exist: the latency is 1919
   samples (40 ms) with the gate off and 3168 samples (66 ms) with it on, as for
   any engine that carries the gate. The gate is on by default.
@@ -126,9 +126,10 @@ is the same for both, and so is the latency.
 - Digital silence is never speech. Silero still hears its first second, so
   after a mute that short the room noise does not reopen the gate on the
   speech before it; FireRedVAD skips the silence and restarts when sound
-  returns, which opens the gate at once on the next words. After a second
-  of silence both detectors restart and run no inference until sound
-  returns.
+  returns. After a second of silence both detectors restart and run no
+  inference until sound returns, so the first word then can start late: by 14
+  ms with Silero and 24 ms with FireRedVAD on average over 14 phrases, 100 ms
+  at worst.
 - Cost, measured as in [performance](performance.md) on one minute of noisy
   speech through FFmpeg, on the i5-13400: Silero +0.33 s of CPU
   per minute (2.5 G instructions), FireRedVAD +0.55 s (1.6 G instructions; it

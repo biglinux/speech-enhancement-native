@@ -157,7 +157,7 @@ the `Processing fault` port, in this order:
 
 | Control | Default | Meaning |
 |---|---|---|
-| Voice gate depth (dB) | 0 | Attenuation while the detector hears no speech; 0 is off, 60 or more mutes. On, the latency is 3168 samples (66 ms). Read when the plugin starts running; switching it on or off takes effect at the next activation. |
+| Voice gate depth (dB) | 0 | Attenuation while the detector hears no speech; 0 is off, 60 or more mutes. On, the latency is 3168 samples (66 ms). The depth follows live changes while the gate is on, 0 included; turning the gate on, and the latency either way, wait for the next activation. |
 | Voice detector (0 Silero, 1 FireRedVAD) | 0 | The gate's detector, read when the plugin starts running. |
 | Voice sensitivity (1 sensitive, 3 normal, 5 strict) | 3 | The speech probability that opens the gate. Follows live changes. |
 

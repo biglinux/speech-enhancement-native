@@ -298,7 +298,8 @@ lowered by less than 10 dB, against 12% with none.
 
 ## Plugin
 
-`libvoxlock.so` holds three LADSPA plugins for 48 kHz mono:
+`libvoxlock.so` holds three LADSPA plugins for 48 kHz mono, and the first two again
+as `_deferred` labels on a [worker thread](deferred-plugins.md):
 
 | Label | Inputs | Voice |
 |---|---|---|
@@ -446,14 +447,16 @@ Speaker isolation of a film in mpv, in `mpv.conf`:
 af=lavfi=[aresample=48000,aformat=channel_layouts=mono,ladspa=file=/usr/lib/ladspa/libvoxlock.so:plugin=voxlock_native_media:latency=1]
 ```
 
-and of a whole file with ffmpeg, separating throughout (`c0=0`, the speech gate
-off):
+A whole file through ffmpeg needs a given voice: ffmpeg runs faster than the
+plugin learns one in the background, and can reach the end with nothing
+separated. With 3 to 30 s of the speaker, here from the 20th second, separating
+throughout (`c0=0`, the speech gate off):
 
 ```sh
-ffmpeg -i in.mkv -af 'aresample=48000,aformat=channel_layouts=mono,ladspa=file=/usr/lib/ladspa/libvoxlock.so:plugin=voxlock_native_media:latency=1:c=c0=0' out.flac
+ffmpeg -ss 20 -t 10 -i in.mkv -ar 16000 -ac 1 -f f32le voice.f32
+VOXLOCK_NATIVE_VOICE=voice.f32 ffmpeg -i in.mkv -af 'aresample=48000,aformat=channel_layouts=mono,ladspa=file=/usr/lib/ladspa/libvoxlock.so:plugin=voxlock_native:latency=1:c=c0=0' out.flac
 ```
 
-`voxlock_native` with `VOXLOCK_NATIVE_VOICE` takes a given voice instead, and
 `VOXLOCK_NATIVE_THREADS`, 1 to 32, separates on that many threads as
 `with_threads` does; it is for converters, never live audio, and a value out of
 range fails `instantiate`. Over a 132 s call on the 5700U, the ffmpeg chain
@@ -540,7 +543,8 @@ embeds each window's speakers' lone speech. The embeddings are clustered
 (centroid linkage, cosine 0.6); each known voice claims the cluster of 10 or more
 most like it, and every other such cluster stands for someone not enrolled. A
 window's speaker takes the known voice nearest its embedding, or no name when an
-unclaimed cluster is nearer, and each frame takes the mean speaker count of the
+unclaimed cluster is nearer or, outside the claimed clusters, when the cosine to
+that voice is below 0.5. Each frame takes the mean speaker count of the
 windows covering it, as pyannote does. A track is the recording itself where
 its speaker talks alone, VoxLock's extraction, with 1 s of lead-in, where they
 talk over someone, and silence elsewhere; `turns.tsv` lists each turn. On two
@@ -565,6 +569,13 @@ ES2004a the others stay at -11.0 to -36.2 dB in the two tracks. Naming each
 window by its nearest known voice alone gave FEE016's 159 windows to FEE013,
 whose voice is the nearest to hers (cosine 0.66 against 0.76 for FEE013's own),
 and her speech passed in that track at 0.0 dB.
+
+Someone not enrolled who talks too little for a cluster of their own can still pass
+as an enrolled voice like theirs. An 8 s guest in a minute of one enrolled man was
+left out of his track for four voices of six and kept for two; without the least
+cosine, all six were in it, and the diarization error of three AMI meetings moved by
+-0.5 to +0.7 points with it. In TS3003a, where one cluster holds all four speakers,
+enrolling only the three quiet ones gives them the 760 s in which the fourth talks.
 
 Live, only VoxLock fits. The segmentation needs 10 s windows and a
 bidirectional LSTM, and an embedding needs about 1.5 s of speech: over 1.5 s
