@@ -1,4 +1,5 @@
 //! The commands' arguments: what they refuse, and with which status.
+use std::ffi::OsStr;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -8,9 +9,9 @@ const DIARIZE: &str = env!("CARGO_BIN_EXE_voxlock-diarize");
 
 /// The exit status and the output of `tool` with `args` and no input, where the
 /// default model does not exist.
-fn run(tool: &str, args: &str) -> (i32, String) {
+fn run(tool: &str, args: impl IntoIterator<Item: AsRef<OsStr>>) -> (i32, String) {
     let out = Command::new(tool)
-        .args(args.split_whitespace())
+        .args(args)
         .env("VOXLOCK_NATIVE_MODEL", "/nonexistent/model")
         .stdin(Stdio::null())
         .output()
@@ -50,8 +51,15 @@ fn empty_recording_is_refused() {
     let tracks = dir.join("empty-recording-tracks");
     let sample: Vec<u8> = (0..3 * 16_000).flat_map(|_| 0.1f32.to_le_bytes()).collect();
     std::fs::write(&voice, sample).expect("the voice is written");
-    let args = format!("--voice ana={} --out {}", voice.display(), tracks.display());
-    let (code, output) = run(DIARIZE, &args);
+    let mut named = std::ffi::OsString::from("ana=");
+    named.push(&voice);
+    let args = [
+        "--voice".as_ref(),
+        named.as_os_str(),
+        "--out".as_ref(),
+        tracks.as_os_str(),
+    ];
+    let (code, output) = run(DIARIZE, args);
     assert_eq!(code, 1, "{output}");
     assert!(output.contains("stdin holds no audio"), "{output}");
 }
@@ -116,7 +124,7 @@ fn arguments_decide_the_status() {
         ),
     ];
     for (tool, args, status, says) in cases {
-        let (code, output) = run(tool, args);
+        let (code, output) = run(tool, args.split_whitespace());
         assert_eq!(code, status, "{tool} {args}: {output}");
         assert!(output.contains(says), "{tool} {args}: {output}");
     }
