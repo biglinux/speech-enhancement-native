@@ -4,6 +4,8 @@
 //! ffmpeg -i meeting.m4a -ar 16000 -ac 1 -f f32le - |
 //!     voxlock-diarize --voice ana=ana.f32 --voice rui=rui.f32 --out tracks
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -80,8 +82,12 @@ fn diarize(options: Options) -> Result<(), String> {
     // Tried before the recording is read, since the tracks come after the long work.
     let probe = out.join(format!(".voxlock-diarize.{}", std::process::id()));
     std::fs::create_dir_all(&out)
-        .and_then(|()| std::fs::write(&probe, []))
-        .and_then(|()| std::fs::remove_file(&probe))
+        .and_then(|()| match File::create_new(&probe) {
+            Ok(_) => std::fs::remove_file(&probe),
+            // Left by an interrupted run, or another user's link: not ours to touch.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        })
         .map_err(|e| format!("{}: {e}", out.display()))?;
     let audio = voxlock::read_f32le(std::io::stdin().lock(), usize::MAX)
         .map_err(|e| format!("stdin: {e}"))?;
